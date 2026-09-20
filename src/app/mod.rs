@@ -1,0 +1,692 @@
+//! Elm-style application: `Message`, `update`, `view`, `subscription`.
+
+pub mod state;
+pub mod styles;
+
+pub use state::{AppState, DiffTab};
+
+use crate::git::{self, DiffLine, FileStatus};
+use crate::ui::{commit_panel, diff_viewer, file_list};
+use iced::widget::{button, column, container, row, text};
+use iced::{Element, Fill, Subscription, Task, Theme};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// All UI events. Every variant is `Clone + Debug` for the iced runtime.
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Commit panel
+    CommitTitleChanged(String),
+    CommitBodyEdited(iced::widget::text_editor::Action),
+    CommitPressed,
+    DiscardPressed,
+    CancelDiscard,
+    // Change list
+    FileClicked(usize),
+    StageFile(usize),
+    UnstageFile(usize),
+    StageAll,
+    UnstageAll,
+    RefreshStatus,
+    // Repository picker
+    OpenRepo,
+    RepoPicked(Option<PathBuf>),
+    // Tabs / editor
+    TabSelected(usize),
+    TabClosed(usize),
+    ToggleEditor(usize),
+    FileEditorEdited(usize, iced::widget::text_editor::Action),
+    SaveFile(usize),
+    // Background results
+    StatusLoaded(Result<Vec<FileStatus>, String>),
+    DiffLoaded(PathBuf, Result<Vec<DiffLine>, String>),
+    FileContentLoaded(usize, Result<String, String>),
+    StageFinished(PathBuf, Result<(), String>),
+    UnstageFinished(PathBuf, Result<(), String>),
+    BulkStageFinished(Result<String, String>),
+    CommitFinished(Result<String, String>),
+    DiscardFinished(Result<(), String>),
+    SaveFinished(usize, Result<(), String>),
+    // Misc
+    Tick,
+    DismissBanner,
+}
+
+// ---------------------------------------------------------------------------
+// Background task helpers (git2 calls run in blocking threads)
+// ---------------------------------------------------------------------------
+
+fn status_task(repo_path: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::load_status(&repo_path)).await {
+                Ok(Ok(files)) => Message::StatusLoaded(Ok(files)),
+                Ok(Err(err)) => Message::StatusLoaded(Err(format!("{err:#}"))),
+                Err(err) => Message::StatusLoaded(Err(format!("status task failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
+}
+
+fn diff_task_for(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
+    let msg_path = rel_path.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::load_diff(&repo_path, &rel_path)).await {
+                Ok(Ok(lines)) => Message::DiffLoaded(msg_path, Ok(lines)),
+                Ok(Err(err)) => Message::DiffLoaded(msg_path, Err(format!("{err:#}"))),
+                Err(err) => Message::DiffLoaded(msg_path, Err(format!("diff task failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
+}
+
+fn file_content_task(repo_path: PathBuf, tab_index: usize, rel_path: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::load_file_content(&repo_path, &rel_path))
+                .await
+            {
+                Ok(Ok(content)) => Message::FileContentLoaded(tab_index, Ok(content)),
+                Ok(Err(err)) => Message::FileContentLoaded(tab_index, Err(format!("{err:#}"))),
+                Err(err) => {
+                    Message::FileContentLoaded(tab_index, Err(format!("load task failed: {err}")))
+                }
+            }
+        },
+        |msg| msg,
+    )
+}
+
+fn stage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
+    let msg_path = rel_path.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::stage_file(&repo_path, &rel_path)).await
+            {
+                Ok(Ok(())) => Message::StageFinished(msg_path, Ok(())),
+                Ok(Err(err)) => Message::StageFinished(msg_path, Err(format!("{err:#}"))),
+                Err(err) => Message::StageFinished(msg_path, Err(format!("stage failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
+}
+
+fn unstage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
+    let msg_path = rel_path.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::unstage_file(&repo_path, &rel_path))
+                .await
+            {
+                Ok(Ok(())) => Message::UnstageFinished(msg_path, Ok(())),
+                Ok(Err(err)) => Message::UnstageFinished(msg_path, Err(format!("{err:#}"))),
+                Err(err) => {
+                    Message::UnstageFinished(msg_path, Err(format!("unstage failed: {err}")))
+                }
+            }
+        },
+        |msg| msg,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Boot / update / view / subscription
+// ---------------------------------------------------------------------------
+
+/// Initial state + first status load.
+pub fn boot() -> (AppState, Task<Message>) {
+    let repo_path = git::default_repo_path();
+    log::info!("starting with repository {}", repo_path.display());
+    let state = AppState::new(repo_path);
+    (state, Task::done(Message::RefreshStatus))
+}
+
+pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
+    match message {
+        Message::CommitTitleChanged(title) => {
+            state.commit_title = title;
+            state.info = None;
+            Task::none()
+        }
+        Message::CommitBodyEdited(action) => {
+            state.commit_body.perform(action);
+            Task::none()
+        }
+        Message::CommitPressed => {
+            if !state.can_commit() {
+                state.error = Some("Add a commit title and stage at least one file.".to_string());
+                return Task::none();
+            }
+            state.busy = true;
+            state.error = None;
+            state.info = None;
+            let repo = state.repo_path.clone();
+            let title = state.commit_title.clone();
+            let body = state.commit_body.text();
+            Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || {
+                        git::create_commit(&repo, &title, &body)
+                    })
+                    .await
+                    {
+                        Ok(Ok(id)) => Message::CommitFinished(Ok(id)),
+                        Ok(Err(err)) => Message::CommitFinished(Err(format!("{err:#}"))),
+                        Err(err) => Message::CommitFinished(Err(format!("commit failed: {err}"))),
+                    }
+                },
+                |msg| msg,
+            )
+        }
+        Message::CommitFinished(result) => {
+            state.busy = false;
+            match result {
+                Ok(id) => {
+                    let short: String = id.chars().take(8).collect();
+                    state.info = Some(format!("Committed {short}"));
+                    state.commit_title.clear();
+                    state.commit_body = iced::widget::text_editor::Content::new();
+                    state.diff_cache.clear();
+                    state.tabs.clear();
+                    state.active_tab = None;
+                    log::info!("commit created: {id}");
+                    status_task(state.repo_path.clone())
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::DiscardPressed => {
+            if !state.confirm_discard {
+                state.confirm_discard = true;
+                state.info = Some("Press Discard again to confirm, or Cancel.".to_string());
+                return Task::none();
+            }
+            state.confirm_discard = false;
+            state.busy = true;
+            state.error = None;
+            state.info = None;
+            let repo = state.repo_path.clone();
+            Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || git::discard_all_changes(&repo)).await
+                    {
+                        Ok(Ok(())) => Message::DiscardFinished(Ok(())),
+                        Ok(Err(err)) => Message::DiscardFinished(Err(format!("{err:#}"))),
+                        Err(err) => Message::DiscardFinished(Err(format!("discard failed: {err}"))),
+                    }
+                },
+                |msg| msg,
+            )
+        }
+        Message::CancelDiscard => {
+            state.confirm_discard = false;
+            state.info = None;
+            Task::none()
+        }
+        Message::DiscardFinished(result) => {
+            state.busy = false;
+            match result {
+                Ok(()) => {
+                    state.info = Some("All changes discarded.".to_string());
+                    state.diff_cache.clear();
+                    log::warn!("all changes discarded in {}", state.repo_path.display());
+                    status_task(state.repo_path.clone())
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::FileClicked(index) => {
+            let path = match state.files.get(index) {
+                Some(f) => f.path.clone(),
+                None => return Task::none(),
+            };
+            if let Some(tab_index) = state.find_tab(&path) {
+                state.active_tab = Some(tab_index);
+                return Task::none();
+            }
+            // Serve from cache when available; otherwise load in background.
+            let mut tab = DiffTab::new(path.clone());
+            let mut tasks = Vec::new();
+            match state.diff_cache.get(&path) {
+                Some(cached) => {
+                    tab.diff_lines = cached.clone();
+                    tab.diff_loaded = true;
+                }
+                None => {
+                    tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
+                }
+            }
+            tasks.push(file_content_task(
+                state.repo_path.clone(),
+                state.tabs.len(),
+                path,
+            ));
+            state.tabs.push(tab);
+            state.active_tab = Some(state.tabs.len().saturating_sub(1));
+            Task::batch(tasks)
+        }
+        Message::StageFile(index) => {
+            let path = match state.files.get(index) {
+                Some(f) => f.path.clone(),
+                None => return Task::none(),
+            };
+            state.busy = true;
+            state.error = None;
+            stage_task(state.repo_path.clone(), path)
+        }
+        Message::UnstageFile(index) => {
+            let path = match state.files.get(index) {
+                Some(f) => f.path.clone(),
+                None => return Task::none(),
+            };
+            state.busy = true;
+            state.error = None;
+            unstage_task(state.repo_path.clone(), path)
+        }
+        Message::StageAll => {
+            state.busy = true;
+            state.error = None;
+            let repo = state.repo_path.clone();
+            let files = state.files.clone();
+            Task::perform(
+                async move {
+                    let outcome =
+                        tokio::task::spawn_blocking(move || git::stage::stage_all(&repo, &files))
+                            .await;
+                    match outcome {
+                        Ok(Ok(n)) => Message::BulkStageFinished(Ok(format!("Staged {n} file(s)."))),
+                        Ok(Err(err)) => Message::BulkStageFinished(Err(format!("{err:#}"))),
+                        Err(err) => {
+                            Message::BulkStageFinished(Err(format!("stage all failed: {err}")))
+                        }
+                    }
+                },
+                |msg| msg,
+            )
+        }
+        Message::UnstageAll => {
+            state.busy = true;
+            state.error = None;
+            let repo = state.repo_path.clone();
+            let files = state.files.clone();
+            Task::perform(
+                async move {
+                    let outcome =
+                        tokio::task::spawn_blocking(move || git::stage::unstage_all(&repo, &files))
+                            .await;
+                    match outcome {
+                        Ok(Ok(n)) => {
+                            Message::BulkStageFinished(Ok(format!("Unstaged {n} file(s).")))
+                        }
+                        Ok(Err(err)) => Message::BulkStageFinished(Err(format!("{err:#}"))),
+                        Err(err) => {
+                            Message::BulkStageFinished(Err(format!("unstage all failed: {err}")))
+                        }
+                    }
+                },
+                |msg| msg,
+            )
+        }
+        Message::StageFinished(path, result) | Message::UnstageFinished(path, result) => {
+            state.busy = false;
+            match result {
+                Ok(()) => {
+                    state.diff_cache.remove(&path);
+                    // Refresh diff of the open tab for this file, if any.
+                    let mut tasks = vec![status_task(state.repo_path.clone())];
+                    if state.find_tab(&path).is_some() {
+                        tasks.push(diff_task_for(state.repo_path.clone(), path));
+                    }
+                    Task::batch(tasks)
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::BulkStageFinished(result) => {
+            state.busy = false;
+            match result {
+                Ok(info) => {
+                    state.info = Some(info);
+                    state.diff_cache.clear();
+                    let mut tasks = vec![status_task(state.repo_path.clone())];
+                    for tab in &state.tabs {
+                        tasks.push(diff_task_for(state.repo_path.clone(), tab.path.clone()));
+                    }
+                    Task::batch(tasks)
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::RefreshStatus => {
+            state.busy = true;
+            state.error = None;
+            status_task(state.repo_path.clone())
+        }
+        Message::StatusLoaded(result) => {
+            state.busy = false;
+            match result {
+                Ok(files) => {
+                    state.files = files;
+                    state.prune_cache();
+                    state.prune_tabs();
+                    Task::none()
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::DiffLoaded(path, result) => {
+            match result {
+                Ok(lines) => {
+                    state.diff_cache.insert(path.clone(), lines.clone());
+                    if let Some(tab_index) = state.find_tab(&path)
+                        && let Some(tab) = state.tabs.get_mut(tab_index)
+                    {
+                        tab.diff_lines = lines;
+                        tab.diff_loaded = true;
+                    }
+                }
+                Err(err) => {
+                    // Only surface the error when the tab is still open.
+                    if state.find_tab(&path).is_some() {
+                        state.error = Some(format!("diff failed: {err}"));
+                    }
+                    if let Some(tab_index) = state.find_tab(&path)
+                        && let Some(tab) = state.tabs.get_mut(tab_index)
+                    {
+                        tab.diff_loaded = true;
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::FileContentLoaded(tab_index, result) => {
+            match result {
+                Ok(content) => {
+                    if let Some(tab) = state.tabs.get_mut(tab_index) {
+                        tab.editor = iced::widget::text_editor::Content::with_text(&content);
+                        tab.editor_dirty = false;
+                        tab.content_loaded = true;
+                    }
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    if let Some(tab) = state.tabs.get_mut(tab_index) {
+                        tab.content_loaded = true;
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::ToggleEditor(tab_index) => {
+            let mut task = Task::none();
+            if let Some(tab) = state.tabs.get_mut(tab_index) {
+                tab.editor_visible = !tab.editor_visible;
+                if tab.editor_visible && !tab.content_loaded {
+                    task = file_content_task(state.repo_path.clone(), tab_index, tab.path.clone());
+                }
+            }
+            task
+        }
+        Message::FileEditorEdited(tab_index, action) => {
+            if let Some(tab) = state.tabs.get_mut(tab_index) {
+                tab.editor.perform(action);
+                tab.editor_dirty = true;
+            }
+            Task::none()
+        }
+        Message::SaveFile(tab_index) => {
+            let (path, content) = match state.tabs.get(tab_index) {
+                Some(tab) => (tab.path.clone(), tab.editor.text()),
+                None => return Task::none(),
+            };
+            state.busy = true;
+            state.error = None;
+            let repo = state.repo_path.clone();
+            Task::perform(
+                async move {
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        git::save_file_content(&repo, &path, &content)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok(())) => Message::SaveFinished(tab_index, Ok(())),
+                        Ok(Err(err)) => Message::SaveFinished(tab_index, Err(format!("{err:#}"))),
+                        Err(err) => {
+                            Message::SaveFinished(tab_index, Err(format!("save failed: {err}")))
+                        }
+                    }
+                },
+                |msg| msg,
+            )
+        }
+        Message::SaveFinished(tab_index, result) => {
+            state.busy = false;
+            match result {
+                Ok(()) => {
+                    if let Some(tab) = state.tabs.get_mut(tab_index) {
+                        tab.editor_dirty = false;
+                        let path = tab.path.clone();
+                        state.diff_cache.remove(&path);
+                        state.info = Some("File saved.".to_string());
+                        return Task::batch(vec![
+                            diff_task_for(state.repo_path.clone(), path.clone()),
+                            status_task(state.repo_path.clone()),
+                        ]);
+                    }
+                    Task::none()
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::OpenRepo => Task::perform(
+            async move {
+                let picked = match tokio::task::spawn_blocking(|| {
+                    rfd::FileDialog::new()
+                        .set_title("Open git repository")
+                        .pick_folder()
+                })
+                .await
+                {
+                    Ok(selection) => selection,
+                    Err(err) => {
+                        log::error!("folder picker task failed: {err}");
+                        None
+                    }
+                };
+                Message::RepoPicked(picked)
+            },
+            |msg| msg,
+        ),
+        Message::RepoPicked(picked) => {
+            let folder = match picked {
+                Some(p) => p,
+                None => return Task::none(),
+            };
+            match git::discover_repo(&folder) {
+                Ok(workdir) => {
+                    log::info!("switching repository to {}", workdir.display());
+                    state.repo_path = workdir;
+                    state.files.clear();
+                    state.tabs.clear();
+                    state.active_tab = None;
+                    state.diff_cache.clear();
+                    state.error = None;
+                    state.info = None;
+                    state.confirm_discard = false;
+                    state.busy = true;
+                    status_task(state.repo_path.clone())
+                }
+                Err(err) => {
+                    state.error = Some(format!("{err:#}"));
+                    Task::none()
+                }
+            }
+        }
+        Message::TabSelected(index) => {
+            if index < state.tabs.len() {
+                state.active_tab = Some(index);
+            }
+            Task::none()
+        }
+        Message::TabClosed(index) => {
+            if index < state.tabs.len() {
+                state.tabs.remove(index);
+                state.active_tab = match state.active_tab {
+                    Some(active) if active == index => {
+                        if state.tabs.is_empty() {
+                            None
+                        } else {
+                            Some(index.min(state.tabs.len().saturating_sub(1)))
+                        }
+                    }
+                    Some(active) if active > index => Some(active.saturating_sub(1)),
+                    other => other,
+                };
+            }
+            Task::none()
+        }
+        Message::Tick => {
+            // Silent polling refresh: never mark busy so buttons don't flicker.
+            if state.busy {
+                Task::none()
+            } else {
+                status_task(state.repo_path.clone())
+            }
+        }
+        Message::DismissBanner => {
+            state.error = None;
+            state.info = None;
+            state.confirm_discard = false;
+            Task::none()
+        }
+    }
+}
+
+/// Poll the repository every 2 seconds (cheap `git status`, no `notify`).
+pub fn subscription(_state: &AppState) -> Subscription<Message> {
+    iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)
+}
+
+pub fn theme(_state: &AppState) -> Theme {
+    Theme::TokyoNight
+}
+
+/// Top repository bar: current path, open-folder and refresh actions.
+fn repo_bar(state: &AppState) -> Element<'_, Message> {
+    let path = text(state.repo_path.to_string_lossy().into_owned()).size(13);
+    let open = button(text("Open repo...").size(12))
+        .on_press(Message::OpenRepo)
+        .padding([5, 12]);
+    let status = if state.busy {
+        text("Working...").size(12)
+    } else {
+        text(format!("{} file(s) changed", state.files.len())).size(12)
+    };
+    container(row![text("Repo:").size(13), path, open, status].spacing(10))
+        .padding([8, 10])
+        .width(Fill)
+        .into()
+}
+
+/// Red error / green info banners with a dismiss button.
+fn banner(state: &AppState) -> Option<Element<'_, Message>> {
+    if let Some(error) = &state.error {
+        let content = row![
+            text(format!("Error: {error}")).size(13),
+            button(text("Dismiss").size(12))
+                .on_press(Message::DismissBanner)
+                .padding([4, 10]),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        Some(
+            container(content)
+                .padding(8)
+                .width(Fill)
+                .style(styles::error_banner)
+                .into(),
+        )
+    } else if let Some(info) = &state.info {
+        let dismiss = if state.confirm_discard {
+            row![
+                button(text("Cancel").size(12))
+                    .on_press(Message::CancelDiscard)
+                    .padding([4, 10]),
+                button(text("Dismiss").size(12))
+                    .on_press(Message::DismissBanner)
+                    .padding([4, 10]),
+            ]
+            .spacing(6)
+        } else {
+            row![
+                button(text("Dismiss").size(12))
+                    .on_press(Message::DismissBanner)
+                    .padding([4, 10])
+            ]
+        };
+        let content = row![text(info).size(13), dismiss]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+        Some(
+            container(content)
+                .padding(8)
+                .width(Fill)
+                .style(styles::info_banner)
+                .into(),
+        )
+    } else {
+        None
+    }
+}
+
+pub fn view(state: &AppState) -> Element<'_, Message> {
+    let mut page = column![repo_bar(state)].spacing(6);
+
+    if let Some(b) = banner(state) {
+        page = page.push(b);
+    }
+
+    let left = column![
+        commit_panel::view(state),
+        file_list::view(&state.files, state.busy),
+    ]
+    .spacing(6)
+    .width(430);
+
+    let right = diff_viewer::view(&state.tabs, state.active_tab, state.busy);
+
+    page = page.push(row![left, right].spacing(6).height(Fill));
+
+    container(page).padding(8).width(Fill).height(Fill).into()
+}
+
+/// Build and run the iced application.
+pub fn run() -> iced::Result {
+    iced::application(boot, update, view)
+        .subscription(subscription)
+        .theme(theme)
+        .title("FGCommit — Git Commit GUI")
+        .run()
+}

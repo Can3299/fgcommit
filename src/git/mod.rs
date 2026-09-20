@@ -1,0 +1,39 @@
+//! Git operations backed exclusively by `git2` (libgit2 bindings).
+//!
+//! No system `git` binary is ever invoked. Every public function returns
+//! `anyhow::Result` so callers can surface errors in the UI.
+
+pub mod commit;
+pub mod diff;
+pub mod repository;
+pub mod stage;
+pub mod status;
+
+#[cfg(test)]
+mod workflow_tests;
+
+pub use commit::create_commit;
+pub use diff::{DiffLine, DiffLineKind, load_diff, load_file_content, save_file_content};
+pub use repository::{default_repo_path, discard_all_changes, discover_repo};
+pub use stage::{stage_file, unstage_file};
+pub use status::{FileChangeKind, FileStatus, load_status};
+
+use thiserror::Error;
+
+/// Typed errors for the git layer. They are converted into `anyhow::Error`
+/// at the call site so the UI only deals with message strings.
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("nothing staged to commit")]
+    NothingStaged,
+    #[error("commit title is empty")]
+    EmptyTitle,
+    #[error("git operation failed: {0}")]
+    Git(String),
+}
+
+impl From<git2::Error> for GitError {
+    fn from(err: git2::Error) -> Self {
+        GitError::Git(err.message().to_string())
+    }
+}

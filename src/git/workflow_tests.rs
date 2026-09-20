@@ -1,0 +1,119 @@
+//! End-to-end workflow tests against a temporary real repository.
+//!
+//! These tests drive the public `git` layer (status → stage → diff →
+//! commit → discard) using `git2` itself to create the fixture repo, so no
+//! system `git` binary is involved.
+
+use crate::git::{
+    FileChangeKind, create_commit, discard_all_changes, load_diff, load_file_content, load_status,
+    save_file_content, stage_file, unstage_file,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn init_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+    let repo_path = dir.path().to_path_buf();
+    git2::Repository::init(&repo_path).expect("test repo must init");
+    (dir, repo_path)
+}
+
+fn write_file(repo: &Path, name: &str, content: &str) {
+    let path = repo.join(name);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&path, content).expect("test file must be writable");
+}
+
+#[test]
+fn untracked_file_appears_in_status() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "hello.txt", "hello\n");
+
+    let files = load_status(&repo).expect("status must load");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, PathBuf::from("hello.txt"));
+    assert_eq!(files[0].kind, FileChangeKind::Untracked);
+    assert!(!files[0].staged);
+    assert!(files[0].unstaged);
+}
+
+#[test]
+fn stage_commit_modify_diff_discard_cycle() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "notes.txt", "line one\n");
+
+    // Stage + commit (first commit on empty HEAD must work).
+    stage_file(&repo, Path::new("notes.txt")).expect("stage must work");
+    let files = load_status(&repo).expect("status must load");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].staged);
+
+    let id = create_commit(&repo, "initial commit", "body here").expect("commit must work");
+    assert!(!id.is_empty());
+    let files = load_status(&repo).expect("status must load");
+    assert!(files.is_empty(), "clean after commit");
+
+    // Modify -> unstaged modified + non-empty diff.
+    write_file(&repo, "notes.txt", "line one\nline two\n");
+    let files = load_status(&repo).expect("status must load");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].kind, FileChangeKind::Modified);
+    assert!(!files[0].staged && files[0].unstaged);
+
+    let diff = load_diff(&repo, Path::new("notes.txt")).expect("diff must load");
+    assert!(
+        diff.iter()
+            .any(|l| matches!(l.kind, crate::git::DiffLineKind::Added))
+    );
+
+    // Stage then unstage.
+    stage_file(&repo, Path::new("notes.txt")).expect("stage must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(files[0].staged);
+    unstage_file(&repo, Path::new("notes.txt")).expect("unstage must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(!files[0].staged && files[0].unstaged);
+
+    // Edit via save_file_content, then discard everything.
+    save_file_content(&repo, Path::new("notes.txt"), "completely different\n")
+        .expect("save must work");
+    let content = load_file_content(&repo, Path::new("notes.txt")).expect("load must work");
+    assert_eq!(content, "completely different\n");
+    discard_all_changes(&repo).expect("discard must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(files.is_empty(), "clean after discard");
+    let content = load_file_content(&repo, Path::new("notes.txt")).expect("load must work");
+    assert_eq!(content, "line one\n", "discard restores HEAD content");
+}
+
+#[test]
+fn commit_rejects_empty_title_and_empty_index() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "a.txt", "x\n");
+    stage_file(&repo, Path::new("a.txt")).expect("stage must work");
+
+    let err = create_commit(&repo, "   ", "").expect_err("empty title must fail");
+    assert!(err.to_string().contains("empty"));
+
+    // Valid commit, then committing again with clean tree must fail.
+    create_commit(&repo, "first", "").expect("first commit must work");
+    let err = create_commit(&repo, "second", "").expect_err("empty commit must fail");
+    assert!(err.to_string().contains("staged"));
+}
+
+#[test]
+fn deleted_file_can_be_staged() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "gone.txt", "bye\n");
+    stage_file(&repo, Path::new("gone.txt")).expect("stage must work");
+    create_commit(&repo, "add", "").expect("commit must work");
+
+    fs::remove_file(repo.join("gone.txt")).expect("delete must work");
+    let files = load_status(&repo).expect("status must load");
+    assert_eq!(files[0].kind, FileChangeKind::Deleted);
+    stage_file(&repo, Path::new("gone.txt")).expect("staging a deletion must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(files[0].staged);
+}
