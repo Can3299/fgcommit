@@ -590,24 +590,39 @@ pub fn subscription(_state: &AppState) -> Subscription<Message> {
 }
 
 pub fn theme(_state: &AppState) -> Theme {
-    Theme::TokyoNight
+    Theme::Dark
 }
 
 /// Top repository bar: current path, open-folder and refresh actions.
 fn repo_bar(state: &AppState) -> Element<'_, Message> {
-    let path = text(state.repo_path.to_string_lossy().into_owned()).size(13);
+    let path = text(state.repo_path.to_string_lossy().into_owned())
+        .size(13)
+        .color(styles::text_primary());
     let open = button(text("Open repo...").size(12))
+        .style(styles::soft_button)
         .on_press(Message::OpenRepo)
-        .padding([5, 12]);
+        .padding([6, 12]);
     let status = if state.busy {
-        text("Working...").size(12)
+        text("Working...").size(12).color(styles::text_muted())
     } else {
-        text(format!("{} file(s) changed", state.files.len())).size(12)
+        text(format!("{} file(s) changed", state.files.len()))
+            .size(12)
+            .color(styles::text_muted())
     };
-    container(row![text("Repo:").size(13), path, open, status].spacing(10))
-        .padding([8, 10])
-        .width(Fill)
-        .into()
+    container(
+        row![
+            text("Repo:").size(13).color(styles::text_muted()),
+            path,
+            open,
+            status
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([10, 14])
+    .width(Fill)
+    .style(styles::card)
+    .into()
 }
 
 /// Red error / green info banners with a dismiss button.

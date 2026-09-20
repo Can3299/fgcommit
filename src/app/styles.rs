@@ -1,73 +1,312 @@
-//! Shared color constants and small style helpers.
+//! Modern dark styling: rounded cards, soft buttons, tinted badges.
+//!
+//! All colors are tuned for a near-black theme (`Theme::Dark`): slightly
+//! lifted surfaces, 1px soft borders, generous corner radii and an indigo
+//! accent. Widget styles are derived from the theme defaults and only
+//! override what is needed, so they keep working across theme tweaks.
 
-use iced::widget::{button, container};
+use iced::widget::{button, container, text_editor, text_input};
 use iced::{Background, Border, Color, Theme};
 
-/// Status badge colors (text on transparent badge).
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
+
+/// Card / panel surface on near-black backgrounds.
+pub fn surface() -> Color {
+    Color::from_rgb(0.105, 0.105, 0.135)
+}
+
+/// Slightly lifted surface for rows, tabs and hover states.
+pub fn surface_raised() -> Color {
+    Color::from_rgb(0.145, 0.145, 0.185)
+}
+
+/// Soft 1px border used by cards and inputs.
+pub fn border_color() -> Color {
+    Color::from_rgb(0.245, 0.245, 0.305)
+}
+
+/// Primary indigo accent.
+pub fn accent() -> Color {
+    Color::from_rgb(0.45, 0.50, 0.96)
+}
+
+/// Accent on hover.
+pub fn accent_hover() -> Color {
+    Color::from_rgb(0.55, 0.60, 1.0)
+}
+
+/// Accent while pressed.
+pub fn accent_pressed() -> Color {
+    Color::from_rgb(0.35, 0.39, 0.84)
+}
+
+/// Primary text on dark surfaces.
+pub fn text_primary() -> Color {
+    Color::from_rgb(0.93, 0.93, 0.96)
+}
+
+/// Dimmed secondary text.
+pub fn text_muted() -> Color {
+    Color::from_rgb(0.60, 0.62, 0.70)
+}
+
+/// Status badge text colors (bright enough for dark backgrounds).
 pub fn status_color(kind: crate::git::FileChangeKind) -> Color {
     match kind {
-        crate::git::FileChangeKind::Modified => Color::from_rgb(0.95, 0.75, 0.20),
-        crate::git::FileChangeKind::Added => Color::from_rgb(0.30, 0.85, 0.45),
-        crate::git::FileChangeKind::Deleted => Color::from_rgb(0.95, 0.35, 0.35),
-        crate::git::FileChangeKind::Renamed => Color::from_rgb(0.35, 0.65, 0.95),
-        crate::git::FileChangeKind::TypeChanged => Color::from_rgb(0.75, 0.55, 0.95),
-        crate::git::FileChangeKind::Untracked => Color::from_rgb(0.55, 0.80, 0.55),
+        crate::git::FileChangeKind::Modified => Color::from_rgb(1.0, 0.80, 0.30),
+        crate::git::FileChangeKind::Added => Color::from_rgb(0.35, 0.90, 0.50),
+        crate::git::FileChangeKind::Deleted => Color::from_rgb(1.0, 0.42, 0.42),
+        crate::git::FileChangeKind::Renamed => Color::from_rgb(0.42, 0.70, 1.0),
+        crate::git::FileChangeKind::TypeChanged => Color::from_rgb(0.78, 0.60, 1.0),
+        crate::git::FileChangeKind::Untracked => Color::from_rgb(0.60, 0.85, 0.60),
     }
 }
 
-/// Background for an added diff line.
-pub fn added_background() -> Background {
-    Background::Color(Color::from_rgba(0.16, 0.45, 0.25, 0.45))
+/// Soft tinted background behind a status badge (same hue, low alpha).
+pub fn status_tint(kind: crate::git::FileChangeKind) -> Background {
+    let tint = match kind {
+        crate::git::FileChangeKind::Modified => Color::from_rgba(1.0, 0.80, 0.30, 0.14),
+        crate::git::FileChangeKind::Added => Color::from_rgba(0.35, 0.90, 0.50, 0.14),
+        crate::git::FileChangeKind::Deleted => Color::from_rgba(1.0, 0.42, 0.42, 0.14),
+        crate::git::FileChangeKind::Renamed => Color::from_rgba(0.42, 0.70, 1.0, 0.14),
+        crate::git::FileChangeKind::TypeChanged => Color::from_rgba(0.78, 0.60, 1.0, 0.16),
+        crate::git::FileChangeKind::Untracked => Color::from_rgba(0.60, 0.85, 0.60, 0.14),
+    };
+    Background::Color(tint)
 }
 
-/// Background for a removed diff line.
+// ---------------------------------------------------------------------------
+// Containers
+// ---------------------------------------------------------------------------
+
+fn rounded_border(radius: f32) -> Border {
+    Border {
+        color: border_color(),
+        width: 1.0,
+        radius: radius.into(),
+    }
+}
+
+/// Large rounded card used for panels (commit box, file list, diff view).
+pub fn card(theme: &Theme) -> container::Style {
+    let mut style = container::rounded_box(theme);
+    style.background = Some(Background::Color(surface()));
+    style.border = rounded_border(12.0);
+    style.text_color = Some(text_primary());
+    style
+}
+
+/// Subtle row background for file entries.
+pub fn row_card(theme: &Theme) -> container::Style {
+    let mut style = container::rounded_box(theme);
+    style.background = Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.025)));
+    style.border = Border {
+        color: Color::from_rgba(1.0, 1.0, 1.0, 0.05),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style.text_color = Some(text_primary());
+    style
+}
+
+/// Pill badge behind a status letter.
+pub fn badge(theme: &Theme, kind: crate::git::FileChangeKind) -> container::Style {
+    let mut style = container::rounded_box(theme);
+    style.background = Some(status_tint(kind));
+    style.border = Border {
+        color: status_color(kind),
+        width: 1.0,
+        radius: 10.0.into(),
+    };
+    style.text_color = Some(status_color(kind));
+    style
+}
+
+/// Background for an added diff line (tuned for black theme).
+pub fn added_background() -> Background {
+    Background::Color(Color::from_rgba(0.15, 0.45, 0.26, 0.50))
+}
+
+/// Background for a removed diff line (tuned for black theme).
 pub fn removed_background() -> Background {
-    Background::Color(Color::from_rgba(0.55, 0.20, 0.20, 0.45))
+    Background::Color(Color::from_rgba(0.52, 0.18, 0.20, 0.50))
 }
 
 /// Background for a hunk header line.
 pub fn hunk_background() -> Background {
-    Background::Color(Color::from_rgba(0.25, 0.35, 0.55, 0.40))
+    Background::Color(Color::from_rgba(0.32, 0.38, 0.62, 0.38))
 }
 
-/// Style for the red error banner container.
+/// Rounded diff row with the given background.
+pub fn diff_row(background: Background) -> container::Style {
+    container::Style {
+        background: Some(background),
+        border: Border {
+            radius: 4.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Red error banner.
 pub fn error_banner(theme: &Theme) -> container::Style {
     let mut style = container::rounded_box(theme);
-    style.background = Some(Background::Color(Color::from_rgba(0.55, 0.16, 0.16, 0.90)));
+    style.background = Some(Background::Color(Color::from_rgba(0.50, 0.15, 0.17, 0.95)));
     style.border = Border {
-        color: Color::from_rgb(0.85, 0.30, 0.30),
+        color: Color::from_rgb(0.90, 0.35, 0.38),
         width: 1.0,
-        radius: 6.0.into(),
+        radius: 10.0.into(),
     };
     style.text_color = Some(Color::WHITE);
     style
 }
 
-/// Style for the green info banner container.
+/// Green info banner.
 pub fn info_banner(theme: &Theme) -> container::Style {
     let mut style = container::rounded_box(theme);
-    style.background = Some(Background::Color(Color::from_rgba(0.14, 0.40, 0.22, 0.90)));
+    style.background = Some(Background::Color(Color::from_rgba(0.13, 0.38, 0.22, 0.95)));
     style.border = Border {
-        color: Color::from_rgb(0.30, 0.70, 0.40),
+        color: Color::from_rgb(0.32, 0.72, 0.42),
         width: 1.0,
-        radius: 6.0.into(),
+        radius: 10.0.into(),
     };
     style.text_color = Some(Color::WHITE);
     style
 }
 
-/// Danger (red) button style for Discard.
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+/// Primary indigo action button (Commit, Save).
+pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    let background = match status {
+        button::Status::Hovered => accent_hover(),
+        button::Status::Pressed => accent_pressed(),
+        button::Status::Disabled => Color::from_rgb(0.28, 0.28, 0.34),
+        button::Status::Active => accent(),
+    };
+    style.background = Some(Background::Color(background));
+    style.text_color = Color::WHITE;
+    style.border = Border {
+        radius: 8.0.into(),
+        ..Default::default()
+    };
+    style
+}
+
+/// Soft neutral button (Refresh, Stage all, toggles).
+pub fn soft_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::secondary(theme, status);
+    let background = match status {
+        button::Status::Hovered => surface_raised(),
+        button::Status::Pressed => surface(),
+        button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.03),
+        button::Status::Active => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+    };
+    style.background = Some(Background::Color(background));
+    style.text_color = text_primary();
+    style.border = Border {
+        color: border_color(),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style
+}
+
+/// Danger button with soft red idle state and strong red hover.
 pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
-    match status {
-        button::Status::Hovered | button::Status::Pressed => button::Style {
-            background: Some(Background::Color(Color::from_rgb(0.65, 0.20, 0.20))),
-            text_color: Color::WHITE,
-            border: Border {
-                radius: 6.0.into(),
-                ..Default::default()
-            },
-            ..button::danger(theme, status)
-        },
-        _ => button::danger(theme, status),
+    let mut style = button::danger(theme, status);
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            (Color::from_rgb(0.68, 0.22, 0.24), Color::WHITE)
+        }
+        button::Status::Disabled => (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.03),
+            Color::from_rgb(0.50, 0.50, 0.55),
+        ),
+        button::Status::Active => (
+            Color::from_rgba(0.85, 0.30, 0.33, 0.16),
+            Color::from_rgb(1.0, 0.55, 0.57),
+        ),
+    };
+    style.background = Some(Background::Color(background));
+    style.text_color = text_color;
+    style.border = Border {
+        color: Color::from_rgba(0.90, 0.35, 0.38, 0.45),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style
+}
+
+/// Active (selected) tab button.
+pub fn tab_active(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    style.background = Some(Background::Color(Color::from_rgba(0.45, 0.50, 0.96, 0.25)));
+    style.text_color = Color::WHITE;
+    style.border = Border {
+        color: accent(),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style
+}
+
+/// Inactive tab button.
+pub fn tab_inactive(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = soft_button(theme, status);
+    style.border.radius = 8.0.into();
+    style
+}
+
+/// Small tab close (x) button.
+pub fn close_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::text(theme, status);
+    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        style.text_color = Color::from_rgb(1.0, 0.50, 0.52);
+        style.background = Some(Background::Color(Color::from_rgba(1.0, 0.42, 0.42, 0.12)));
+    } else {
+        style.text_color = text_muted();
     }
+    style.border = Border {
+        radius: 6.0.into(),
+        ..Default::default()
+    };
+    style
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+
+/// Rounded single-line input matching the dark card surfaces.
+pub fn rounded_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    style.background = Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.30));
+    style.border = Border {
+        color: border_color(),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style.value = text_primary();
+    style.placeholder = text_muted();
+    style.selection = accent();
+    style
+}
+
+/// Rounded multi-line editor matching the dark card surfaces.
+pub fn rounded_editor(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let mut style = text_editor::default(theme, status);
+    style.background = Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.30));
+    style.border = Border {
+        color: border_color(),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style
 }
