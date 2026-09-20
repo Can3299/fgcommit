@@ -124,6 +124,19 @@ pub fn badge(theme: &Theme, kind: crate::git::FileChangeKind) -> container::Styl
     style
 }
 
+/// Accent badge for commit short ids in the history list.
+pub fn accent_badge(theme: &Theme) -> container::Style {
+    let mut style = container::rounded_box(theme);
+    style.background = Some(Background::Color(Color::from_rgba(0.45, 0.50, 0.96, 0.18)));
+    style.border = Border {
+        color: accent(),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style.text_color = Some(Color::from_rgb(0.78, 0.80, 1.0));
+    style
+}
+
 /// Background for an added diff line (tuned for black theme).
 pub fn added_background() -> Background {
     Background::Color(Color::from_rgba(0.15, 0.45, 0.26, 0.50))

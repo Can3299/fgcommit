@@ -3,11 +3,11 @@
 pub mod state;
 pub mod styles;
 
-pub use state::{AppState, DiffTab};
+pub use state::{AppState, DiffTab, HistoricCommitView};
 
-use crate::git::{self, DiffLine, FileStatus};
-use crate::ui::{commit_panel, diff_viewer, file_list};
-use iced::widget::{button, column, container, row, text};
+use crate::git::{self, CommitDetails, CommitSummary, DiffLine, FileStatus};
+use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,6 +31,12 @@ pub enum Message {
     // Repository picker
     OpenRepo,
     RepoPicked(Option<PathBuf>),
+    // History
+    RefreshHistory,
+    LoadMoreHistory,
+    HistoryCommitClicked(String),
+    HistoryFileClicked(PathBuf),
+    BackToWorkingCopy,
     // Tabs / editor
     TabSelected(usize),
     TabClosed(usize),
@@ -39,6 +45,9 @@ pub enum Message {
     SaveFile(usize),
     // Background results
     StatusLoaded(Result<Vec<FileStatus>, String>),
+    HistoryLoaded(Result<Vec<CommitSummary>, String>),
+    CommitDetailsLoaded(String, Result<CommitDetails, String>),
+    HistoryFileDiffLoaded(String, PathBuf, Result<Vec<DiffLine>, String>),
     DiffLoaded(PathBuf, Result<Vec<DiffLine>, String>),
     FileContentLoaded(usize, Result<String, String>),
     StageFinished(PathBuf, Result<(), String>),
@@ -133,16 +142,81 @@ fn unstage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
     )
 }
 
+/// Load commit history (newest first, bounded by `limit`).
+fn history_task(repo_path: PathBuf, limit: usize) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::load_history(&repo_path, limit)).await {
+                Ok(Ok(commits)) => Message::HistoryLoaded(Ok(commits)),
+                Ok(Err(err)) => Message::HistoryLoaded(Err(format!("{err:#}"))),
+                Err(err) => Message::HistoryLoaded(Err(format!("history failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
+}
+
+/// Load one commit's summary + changed files.
+fn commit_details_task(repo_path: PathBuf, oid: String) -> Task<Message> {
+    let msg_oid = oid.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::load_commit_details(&repo_path, &oid))
+                .await
+            {
+                Ok(Ok(details)) => Message::CommitDetailsLoaded(msg_oid, Ok(details)),
+                Ok(Err(err)) => Message::CommitDetailsLoaded(msg_oid, Err(format!("{err:#}"))),
+                Err(err) => {
+                    Message::CommitDetailsLoaded(msg_oid, Err(format!("commit load failed: {err}")))
+                }
+            }
+        },
+        |msg| msg,
+    )
+}
+
+/// Load one file's diff inside a historic commit.
+fn history_file_diff_task(repo_path: PathBuf, oid: String, rel_path: PathBuf) -> Task<Message> {
+    let msg_oid = oid.clone();
+    let msg_path = rel_path.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                git::load_commit_file_diff(&repo_path, &oid, &rel_path)
+            })
+            .await
+            {
+                Ok(Ok(lines)) => Message::HistoryFileDiffLoaded(msg_oid, msg_path, Ok(lines)),
+                Ok(Err(err)) => {
+                    Message::HistoryFileDiffLoaded(msg_oid, msg_path, Err(format!("{err:#}")))
+                }
+                Err(err) => Message::HistoryFileDiffLoaded(
+                    msg_oid,
+                    msg_path,
+                    Err(format!("diff load failed: {err}")),
+                ),
+            }
+        },
+        |msg| msg,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Boot / update / view / subscription
 // ---------------------------------------------------------------------------
 
-/// Initial state + first status load.
+/// Initial state + first status and history load.
 pub fn boot() -> (AppState, Task<Message>) {
     let repo_path = git::default_repo_path();
     log::info!("starting with repository {}", repo_path.display());
-    let state = AppState::new(repo_path);
-    (state, Task::done(Message::RefreshStatus))
+    let state = AppState::new(repo_path.clone());
+    (
+        state,
+        Task::batch(vec![
+            Task::done(Message::RefreshStatus),
+            history_task(repo_path, crate::git::history::INITIAL_HISTORY_LIMIT),
+        ]),
+    )
 }
 
 pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
@@ -157,6 +231,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CommitPressed => {
+            state.selected_commit = None;
             if !state.can_commit() {
                 state.error = Some("Add a commit title and stage at least one file.".to_string());
                 return Task::none();
@@ -193,8 +268,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.diff_cache.clear();
                     state.tabs.clear();
                     state.active_tab = None;
+                    state.selected_commit = None;
                     log::info!("commit created: {id}");
-                    status_task(state.repo_path.clone())
+                    Task::batch(vec![
+                        status_task(state.repo_path.clone()),
+                        history_task(state.repo_path.clone(), state.history_limit),
+                    ])
                 }
                 Err(err) => {
                     state.error = Some(err);
@@ -246,6 +325,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::FileClicked(index) => {
+            // Working-copy interaction always returns to the working-copy
+            // pane when a historic commit is open.
+            state.selected_commit = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -276,6 +358,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::batch(tasks)
         }
         Message::StageFile(index) => {
+            state.selected_commit = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -285,6 +368,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             stage_task(state.repo_path.clone(), path)
         }
         Message::UnstageFile(index) => {
+            state.selected_commit = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -294,6 +378,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             unstage_task(state.repo_path.clone(), path)
         }
         Message::StageAll => {
+            state.selected_commit = None;
             state.busy = true;
             state.error = None;
             let repo = state.repo_path.clone();
@@ -315,6 +400,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             )
         }
         Message::UnstageAll => {
+            state.selected_commit = None;
             state.busy = true;
             state.error = None;
             let repo = state.repo_path.clone();
@@ -377,6 +463,122 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.busy = true;
             state.error = None;
             status_task(state.repo_path.clone())
+        }
+        Message::RefreshHistory => {
+            state.busy = true;
+            state.error = None;
+            history_task(state.repo_path.clone(), state.history_limit)
+        }
+        Message::LoadMoreHistory => {
+            state.history_limit = state
+                .history_limit
+                .saturating_add(crate::git::history::HISTORY_PAGE_SIZE);
+            state.busy = true;
+            state.error = None;
+            history_task(state.repo_path.clone(), state.history_limit)
+        }
+        Message::HistoryLoaded(result) => {
+            state.busy = false;
+            match result {
+                Ok(commits) => {
+                    state.history = commits;
+                    Task::none()
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::HistoryCommitClicked(oid) => {
+            if let Some(cached) = state.history_cache.get(&oid) {
+                state.selected_commit = Some(HistoricCommitView {
+                    details: cached.details.clone(),
+                    open_file: cached.open_file.clone(),
+                    file_diffs: cached.file_diffs.clone(),
+                    loading_diff: false,
+                });
+                return Task::none();
+            }
+            state.busy = true;
+            state.error = None;
+            commit_details_task(state.repo_path.clone(), oid)
+        }
+        Message::CommitDetailsLoaded(oid, result) => {
+            state.busy = false;
+            match result {
+                Ok(details) => {
+                    if state.history_cache.len() >= crate::git::MAX_HISTORY_CACHE {
+                        state.history_cache.clear();
+                    }
+                    state
+                        .history_cache
+                        .insert(oid, HistoricCommitView::new(details.clone()));
+                    state.selected_commit = Some(HistoricCommitView::new(details));
+                    Task::none()
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
+        Message::HistoryFileClicked(path) => {
+            let oid = match state.selected_commit.as_ref() {
+                Some(selected) => selected.oid().to_string(),
+                None => return Task::none(),
+            };
+            let cached = state
+                .selected_commit
+                .as_ref()
+                .and_then(|selected| selected.file_diffs.get(&path))
+                .is_some();
+            if let Some(selected) = state.selected_commit.as_mut() {
+                selected.open_file = Some(path.clone());
+                selected.loading_diff = !cached;
+            }
+            if cached {
+                Task::none()
+            } else {
+                history_file_diff_task(state.repo_path.clone(), oid, path)
+            }
+        }
+        Message::HistoryFileDiffLoaded(oid, path, result) => {
+            let selected_oid = match state.selected_commit.as_ref() {
+                Some(selected) => selected.oid().to_string(),
+                None => return Task::none(),
+            };
+            if selected_oid != oid {
+                // The user navigated elsewhere while loading; drop it.
+                return Task::none();
+            }
+            match result {
+                Ok(lines) => {
+                    if let Some(selected) = state.selected_commit.as_mut() {
+                        selected.file_diffs.insert(path, lines);
+                        selected.loading_diff = false;
+                    }
+                    // Refresh the cache entry as well.
+                    if let Some(cached) = state.history_cache.get_mut(&oid)
+                        && let Some(selected) = state.selected_commit.as_ref()
+                    {
+                        cached.file_diffs = selected.file_diffs.clone();
+                        cached.open_file = selected.open_file.clone();
+                    }
+                    Task::none()
+                }
+                Err(err) => {
+                    if let Some(selected) = state.selected_commit.as_mut() {
+                        selected.loading_diff = false;
+                    }
+                    state.error = Some(format!("diff failed: {err}"));
+                    Task::none()
+                }
+            }
+        }
+        Message::BackToWorkingCopy => {
+            state.selected_commit = None;
+            Task::none()
         }
         Message::StatusLoaded(result) => {
             state.busy = false;
@@ -532,11 +734,17 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.tabs.clear();
                     state.active_tab = None;
                     state.diff_cache.clear();
+                    state.history.clear();
+                    state.history_cache.clear();
+                    state.selected_commit = None;
                     state.error = None;
                     state.info = None;
                     state.confirm_discard = false;
                     state.busy = true;
-                    status_task(state.repo_path.clone())
+                    Task::batch(vec![
+                        status_task(state.repo_path.clone()),
+                        history_task(state.repo_path.clone(), state.history_limit),
+                    ])
                 }
                 Err(err) => {
                     state.error = Some(format!("{err:#}"));
@@ -683,14 +891,23 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         page = page.push(b);
     }
 
-    let left = column![
-        commit_panel::view(state),
-        file_list::view(&state.files, state.busy),
-    ]
-    .spacing(6)
-    .width(430);
+    // The whole left column scrolls as one page: commit panel, Changes
+    // and History stay reachable together without nested scroll areas.
+    let left = scrollable(
+        column![
+            commit_panel::view(state),
+            file_list::view(&state.files, state.busy),
+            history_panel::view(state),
+        ]
+        .spacing(6)
+        .width(430),
+    )
+    .height(Fill);
 
-    let right = diff_viewer::view(&state.tabs, state.active_tab, state.busy);
+    let right: Element<'_, Message> = match &state.selected_commit {
+        Some(selected) => commit_detail::view(selected, state.busy),
+        None => diff_viewer::view(&state.tabs, state.active_tab, state.busy),
+    };
 
     page = page.push(row![left, right].spacing(6).height(Fill));
 

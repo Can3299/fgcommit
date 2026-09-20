@@ -1,6 +1,6 @@
 //! Central application state.
 
-use crate::git::{DiffLine, FileStatus};
+use crate::git::{CommitDetails, CommitSummary, DiffLine, FileStatus};
 use iced::widget::text_editor;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,6 +46,34 @@ impl DiffTab {
     }
 }
 
+/// A historic commit open in the right pane.
+///
+/// `details` holds the summary + changed files; `file_diffs` caches per-file
+/// diffs so reopening a file never recomputes them.
+#[derive(Debug)]
+pub struct HistoricCommitView {
+    pub details: CommitDetails,
+    pub open_file: Option<PathBuf>,
+    pub file_diffs: HashMap<PathBuf, Vec<DiffLine>>,
+    pub loading_diff: bool,
+}
+
+impl HistoricCommitView {
+    pub fn new(details: CommitDetails) -> Self {
+        Self {
+            details,
+            open_file: None,
+            file_diffs: HashMap::new(),
+            loading_diff: false,
+        }
+    }
+
+    /// Commit id of the open historic commit.
+    pub fn oid(&self) -> &str {
+        &self.details.summary.id
+    }
+}
+
 /// Full application state (Elm-style model).
 #[derive(Debug)]
 pub struct AppState {
@@ -67,6 +95,15 @@ pub struct AppState {
     pub error: Option<String>,
     /// Last successful operation message (commit id, staged count, ...).
     pub info: Option<String>,
+    /// Commit history (newest first), loaded with an explicit limit.
+    pub history: Vec<CommitSummary>,
+    /// How many commits the next history load requests.
+    pub history_limit: usize,
+    /// Cached historic commit details by full commit id.
+    pub history_cache: HashMap<String, HistoricCommitView>,
+    /// Historic commit currently shown in the right pane. `None` means the
+    /// working-copy diff tabs are shown.
+    pub selected_commit: Option<HistoricCommitView>,
     /// True while a background git task is running.
     pub busy: bool,
     /// Two-step discard confirmation flag.
@@ -85,6 +122,10 @@ impl AppState {
             diff_cache: HashMap::new(),
             error: None,
             info: None,
+            history: Vec::new(),
+            history_limit: crate::git::history::INITIAL_HISTORY_LIMIT,
+            history_cache: HashMap::new(),
+            selected_commit: None,
             busy: false,
             confirm_discard: false,
         }

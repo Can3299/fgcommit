@@ -5,6 +5,7 @@
 
 pub mod commit;
 pub mod diff;
+pub mod history;
 pub mod repository;
 pub mod stage;
 pub mod status;
@@ -14,6 +15,10 @@ mod workflow_tests;
 
 pub use commit::create_commit;
 pub use diff::{DiffLine, DiffLineKind, load_diff, load_file_content, save_file_content};
+pub use history::{
+    CommitDetails, CommitSummary, HistoricFile, MAX_HISTORY_CACHE, load_commit_details,
+    load_commit_file_diff, load_history,
+};
 pub use repository::{default_repo_path, discard_all_changes, discover_repo};
 pub use stage::{stage_file, unstage_file};
 pub use status::{FileChangeKind, FileStatus, load_status};

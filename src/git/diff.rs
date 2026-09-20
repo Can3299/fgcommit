@@ -71,6 +71,45 @@ pub fn load_diff(repo_path: &Path, rel_path: &Path) -> Result<Vec<DiffLine>> {
         .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
         .context("failed to compute diff")?;
 
+    let (mut lines, matched_file) = diff_lines_from(&diff)?;
+
+    if !matched_file || lines.is_empty() {
+        // Likely an untracked file: stream its content as added lines.
+        if let Ok(content) = load_file_content(repo_path, rel_path)
+            && !content.is_empty()
+        {
+            lines = content
+                .lines()
+                .take(MAX_DIFF_LINES)
+                .enumerate()
+                .map(|(i, l)| DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_lineno: None,
+                    new_lineno: Some((i as u32).saturating_add(1)),
+                    content: truncate(l, MAX_LINE_CHARS),
+                })
+                .collect();
+        }
+    }
+
+    if lines.len() == MAX_DIFF_LINES {
+        lines.push(DiffLine {
+            kind: DiffLineKind::HunkHeader,
+            old_lineno: None,
+            new_lineno: None,
+            content: format!("… diff truncated at {MAX_DIFF_LINES} lines …"),
+        });
+    }
+
+    Ok(lines)
+}
+
+/// Stream a computed `git2::Diff` into bounded [`DiffLine`]s.
+///
+/// Returns the parsed lines plus whether the diff matched at least one file.
+/// Shared by workdir diffs and historic commit diffs so both stay under
+/// [`MAX_DIFF_LINES`] with identical truncation rules.
+pub fn diff_lines_from(diff: &git2::Diff) -> Result<(Vec<DiffLine>, bool)> {
     let lines = std::cell::RefCell::new(Vec::<DiffLine>::new());
     let old_counter = std::cell::Cell::new(0u32);
     let new_counter = std::cell::Cell::new(0u32);
@@ -177,27 +216,6 @@ pub fn load_diff(repo_path: &Path, rel_path: &Path) -> Result<Vec<DiffLine>> {
     }
 
     let mut lines = lines.into_inner();
-    let matched_file = matched_file.get();
-
-    if !matched_file || lines.is_empty() {
-        // Likely an untracked file: stream its content as added lines.
-        if let Ok(content) = load_file_content(repo_path, rel_path)
-            && !content.is_empty()
-        {
-            lines = content
-                .lines()
-                .take(MAX_DIFF_LINES)
-                .enumerate()
-                .map(|(i, l)| DiffLine {
-                    kind: DiffLineKind::Added,
-                    old_lineno: None,
-                    new_lineno: Some((i as u32).saturating_add(1)),
-                    content: truncate(l, MAX_LINE_CHARS),
-                })
-                .collect();
-        }
-    }
-
     if lines.len() == MAX_DIFF_LINES {
         lines.push(DiffLine {
             kind: DiffLineKind::HunkHeader,
@@ -207,7 +225,7 @@ pub fn load_diff(repo_path: &Path, rel_path: &Path) -> Result<Vec<DiffLine>> {
         });
     }
 
-    Ok(lines)
+    Ok((lines, matched_file.get()))
 }
 
 /// Load the current workdir content of a file for in-app editing.

@@ -19,10 +19,13 @@ Use **Open repo...** to switch to another repository.
   Commit / Discard-all buttons.
 - **Bottom left:** change list with M/A/D/R/U badges, per-file
   Stage / Unstage buttons, Refresh, Stage all / Unstage all.
+- **Below that:** commit history (50 at a time, Load more) — clicking a
+  commit shows its title, description and changed files in the right pane;
+  clicking a file opens its diff. "← Back to changes" returns.
 - **Right:** closable tabs showing the diff (green/red rows with line
   numbers) plus a collapsible file editor with Save.
 
-Status is polled every 2 seconds; diffs run on background threads and are
+The whole left column scrolls as one page. Status is polled every 2 seconds; diffs run on background threads and are
 cached per file.
 
 ## Checks

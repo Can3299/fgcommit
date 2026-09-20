@@ -47,7 +47,7 @@ fn sign_of(kind: DiffLineKind) -> &'static str {
 }
 
 /// Render a single diff line as `old | new | sign | content`.
-fn diff_row(line: &DiffLine) -> Element<'_, Message> {
+pub(crate) fn diff_row(line: &DiffLine) -> Element<'_, Message> {
     let tone = tone_of(line.kind);
     let old = line
         .old_lineno

@@ -3,7 +3,7 @@
 use crate::app::Message;
 use crate::app::styles::{self, status_color};
 use crate::git::FileStatus;
-use iced::widget::{button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, row, text};
 use iced::{Element, Fill};
 
 /// Render one file row: status badge, clickable name, Stage/Unstage buttons.
@@ -109,12 +109,13 @@ pub fn view(files: &[FileStatus], busy: bool) -> Element<'_, Message> {
         list = list.push(file_row(index, file));
     }
 
-    let body = column![header, scrollable(list).height(Fill).spacing(4),].spacing(10);
+    // No internal scrollable: the whole left column scrolls as one page,
+    // so Changes and History stay visible together while scrolling.
+    let body = column![header, list].spacing(10);
 
     container(body)
         .padding(14)
         .width(Fill)
-        .height(Fill)
         .style(styles::card)
         .into()
 }
