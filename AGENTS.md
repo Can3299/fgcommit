@@ -20,6 +20,10 @@ The GUI needs a display server; verify logic via tests, do not try to launch the
 - `src/git/` — one file per operation (`status`, `stage`, `commit`, `diff`, `history`, `repository`). Every function returns `anyhow::Result`; typed errors live in `GitError` (`git/mod.rs`).
 - `src/ui/` — pure view functions. `diff_viewer::diff_row` is `pub(crate)` and reused by `commit_detail.rs`.
 
+## Language & production quality
+
+- **English only, production-ready**: all code, comments, docs, commit messages, CLI output, logs, error messages, and GUI strings must be written in clear, professional English. No Turkish, no placeholder / lorem text, no TODOs or debug wording in user-facing output.
+
 ## Hard constraints
 
 - **No `unwrap()` / `expect()` / `panic!()` in app code** (grep before finishing). `unwrap_or` / `unwrap_or_else` are fine. Tests may use `expect`.

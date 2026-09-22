@@ -1,0 +1,30 @@
+# Maintainer: FGCommit contributors
+# Prebuilt binary package for FGCommit, for users who do not want to build
+# from source. The release asset is the pacman package produced by the
+# release CI from packaging/arch/PKGBUILD, re-extracted here.
+#
+# On every upstream release, set pkgver/pkgrel to match the release asset
+# name below and fill sha256sums with the SHA256 hash published on the
+# release page. Replace YOUR-USER with the upstream GitHub account on
+# first publish (in url, _upstream and source).
+
+pkgname=fgcommit-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="VS Code style Git commit GUI written in Rust with Iced and libgit2 (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/YOUR-USER/fgcommit"
+license=('Apache-2.0')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libx11' 'libxkbcommon' 'wayland' 'zlib')
+provides=('fgcommit')
+conflicts=('fgcommit')
+_upstream="https://github.com/YOUR-USER/fgcommit"
+source=("fgcommit-$pkgver-$pkgrel-x86_64.pkg.tar.zst::$_upstream/releases/download/v$pkgver/fgcommit-$pkgver-$pkgrel-x86_64.pkg.tar.zst")
+sha256sums=('REPLACE_WITH_SHA256_FROM_RELEASE_PAGE')
+
+package() {
+  # The release asset is itself a pacman package; unpack its payload and
+  # drop the inner package metadata so makepkg regenerates it.
+  bsdtar -xpf "$srcdir/fgcommit-$pkgver-$pkgrel-x86_64.pkg.tar.zst" -C "$pkgdir"
+  rm -f "$pkgdir/.PKGINFO" "$pkgdir/.MTREE" "$pkgdir/.BUILDINFO"
+}

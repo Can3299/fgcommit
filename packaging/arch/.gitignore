@@ -1,0 +1,6 @@
+# makepkg outputs
+src/
+pkg/
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+*.src.tar.gz

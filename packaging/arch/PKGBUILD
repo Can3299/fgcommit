@@ -1,0 +1,51 @@
+# Maintainer: FGCommit contributors
+# Arch packaging for FGCommit. This PKGBUILD builds the checked-out
+# repository in place: run `makepkg -si` from this directory.
+# libgit2 is built vendored (see the git2 features in Cargo.toml), so the
+# binary only needs zlib from the system and runs on any Arch machine,
+# which also makes the resulting package redistributable as-is.
+# There is no upstream release URL yet, so there is no `url=` field and no
+# remote `source=` tarball. When an upstream repository is published, add
+# `url=<address>`, switch to a release tarball in `source=` with real
+# checksums, and copy this file plus fgcommit.desktop and fgcommit.svg to
+# the AUR package root.
+
+pkgname=fgcommit
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="VS Code style Git commit GUI written in Rust with Iced and libgit2"
+arch=('x86_64')
+license=('Apache-2.0')
+# The vendored libgit2 C sources are built through the `cc` crate, which
+# inherits makepkg CFLAGS. Distro LTO would bake LTO bytecode into those
+# objects and break the final Rust link, so disable it for this package.
+options=('!lto')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libx11' 'libxkbcommon' 'wayland' 'zlib')
+makedepends=('cargo' 'pkgconf')
+optdepends=('xdg-desktop-portal: native Open repository picker dialogs')
+source=('fgcommit.desktop'
+        'fgcommit.svg')
+sha256sums=('6cae0b13fe7bb0de9485ea4ee79f3050d5b981b50a900ef9b3d5decf1cb6e1bf'
+            'e322b85017d9fbc7882e978fe6f4dfbc1e56970f9f5f1ae4760e71c058e9fa7c')
+
+# Crate root is the repository root, two levels above this directory.
+_crate_dir="${startdir}/../.."
+
+build() {
+  cd "$_crate_dir"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+check() {
+  cd "$_crate_dir"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --locked
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/fgcommit" "$pkgdir/usr/bin/fgcommit"
+  install -Dm644 "$srcdir/fgcommit.desktop" "$pkgdir/usr/share/applications/fgcommit.desktop"
+  install -Dm644 "$srcdir/fgcommit.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/fgcommit.svg"
+  install -Dm644 "$_crate_dir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -13,6 +13,32 @@ cargo run
 The app opens the repository containing the current working directory.
 Use **Open repo...** to switch to another repository.
 
+## Install on Arch Linux
+
+Build and install from the checked-out repository:
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+Prefer not to build? Download the `fgcommit-*-x86_64.pkg.tar.zst`
+asset from the Releases page and install it directly — no build needed:
+
+```sh
+sudo pacman -U fgcommit-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+(AUR users can also use the prebuilt `fgcommit-bin` package from
+`packaging/arch-bin`, which tracks the same release assets.)
+
+This installs the `fgcommit` binary, a desktop entry and an icon, so the
+app also shows up in the application launcher. Launching it from the
+menu opens the repository containing your home directory, or shows a
+friendly error with an **Open repo...** button when there is none.
+
+Optional: `xdg-desktop-portal` enables native file picker dialogs.
+
 ## Layout
 
 - **Top left:** commit title (required), extended description editor,
