@@ -164,27 +164,34 @@ pub fn diff_row(background: Background) -> container::Style {
     }
 }
 
-/// Red error banner.
-pub fn error_banner(theme: &Theme) -> container::Style {
+/// Floating toast notification near the bottom edge.
+///
+/// A dark pill with a soft shadow and a tinted border per severity, so it
+/// reads as an overlay instead of pushing the layout around.
+pub fn toast_container(theme: &Theme, kind: super::state::ToastKind) -> container::Style {
+    use super::state::ToastKind;
     let mut style = container::rounded_box(theme);
-    style.background = Some(Background::Color(Color::from_rgba(0.50, 0.15, 0.17, 0.95)));
-    style.border = Border {
-        color: Color::from_rgb(0.90, 0.35, 0.38),
-        width: 1.0,
-        radius: 10.0.into(),
+    let (background, border) = match kind {
+        ToastKind::Success => (
+            Color::from_rgba(0.10, 0.30, 0.18, 0.96),
+            Color::from_rgb(0.32, 0.72, 0.42),
+        ),
+        ToastKind::Error => (
+            Color::from_rgba(0.38, 0.12, 0.14, 0.96),
+            Color::from_rgb(0.90, 0.35, 0.38),
+        ),
+        ToastKind::Info => (Color::from_rgba(0.09, 0.09, 0.13, 0.96), border_color()),
     };
-    style.text_color = Some(Color::WHITE);
-    style
-}
-
-/// Green info banner.
-pub fn info_banner(theme: &Theme) -> container::Style {
-    let mut style = container::rounded_box(theme);
-    style.background = Some(Background::Color(Color::from_rgba(0.13, 0.38, 0.22, 0.95)));
+    style.background = Some(Background::Color(background));
     style.border = Border {
-        color: Color::from_rgb(0.32, 0.72, 0.42),
+        color: border,
         width: 1.0,
-        radius: 10.0.into(),
+        radius: 18.0.into(),
+    };
+    style.shadow = iced::Shadow {
+        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+        offset: iced::Vector::new(0.0, 8.0),
+        blur_radius: 24.0,
     };
     style.text_color = Some(Color::WHITE);
     style

@@ -356,6 +356,29 @@ impl HistoricCommitView {
     }
 }
 
+/// Severity of a floating toast notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    /// Neutral guidance (confirmations, hints).
+    Info,
+    /// Completed operation (committed, saved, staged, discarded).
+    Success,
+    /// Failed operation.
+    Error,
+}
+
+/// One floating toast notification.
+///
+/// Toasts render above the content near the bottom edge and disappear on
+/// their own; only confirmation prompts stay until dismissed. `seq`
+/// identifies the toast so a stale expiry timer cannot clear its successor.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub seq: u64,
+}
+
 /// Full application state (Elm-style model).
 #[derive(Debug)]
 pub struct AppState {
@@ -373,10 +396,11 @@ pub struct AppState {
     pub active_tab: Option<usize>,
     /// Diff cache: repo-relative path -> parsed diff lines.
     pub diff_cache: HashMap<PathBuf, Vec<DiffLine>>,
-    /// Last error shown in the red banner. `None` means no error.
-    pub error: Option<String>,
-    /// Last successful operation message (commit id, staged count, ...).
-    pub info: Option<String>,
+    /// Floating toast notification near the bottom edge. `None` means no
+    /// notification is shown.
+    pub toast: Option<Toast>,
+    /// Sequence counter for toast expiry timers.
+    pub toast_seq: u64,
     /// Commit history (newest first), loaded with an explicit limit.
     pub history: Vec<CommitSummary>,
     /// How many commits the next history load requests.
@@ -405,8 +429,8 @@ impl AppState {
             tabs: Vec::new(),
             active_tab: None,
             diff_cache: HashMap::new(),
-            error: None,
-            info: None,
+            toast: None,
+            toast_seq: 0,
             history: Vec::new(),
             history_limit: crate::git::history::INITIAL_HISTORY_LIMIT,
             history_cache: HashMap::new(),
@@ -415,6 +439,29 @@ impl AppState {
             confirm_discard: false,
             pending_discard: None,
         }
+    }
+
+    /// Show a toast and return its sequence number for the expiry timer.
+    pub fn set_toast(&mut self, text: String, kind: ToastKind) -> u64 {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(Toast { text, kind, seq });
+        seq
+    }
+
+    /// Hide any visible toast immediately.
+    pub fn clear_toast(&mut self) {
+        self.toast = None;
+    }
+
+    /// Hide the toast when its expiry timer fires. Returns true when the
+    /// timer belongs to the visible toast; stale timers are ignored.
+    pub fn dismiss_expired(&mut self, seq: u64) -> bool {
+        let current = self.toast.as_ref().is_some_and(|toast| toast.seq == seq);
+        if current {
+            self.toast = None;
+        }
+        current
     }
 
     /// Number of files with staged changes.
@@ -460,13 +507,25 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffTab, RowKey};
+    use super::{AppState, DiffTab, RowKey, ToastKind};
     use std::path::PathBuf;
 
     fn tab_with_lines(count: usize) -> DiffTab {
         let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
         tab.base_lines = (0..count).map(|n| format!("line {n}")).collect();
         tab
+    }
+
+    #[test]
+    fn stale_toast_timer_does_not_clear_successor() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let first = state.set_toast("First".to_string(), ToastKind::Success);
+        let second = state.set_toast("Second".to_string(), ToastKind::Error);
+        assert_ne!(first, second);
+        assert!(!state.dismiss_expired(first));
+        assert!(state.toast.is_some());
+        assert!(state.dismiss_expired(second));
+        assert!(state.toast.is_none());
     }
 
     #[test]

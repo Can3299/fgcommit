@@ -16,7 +16,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
 
     let body_editor = text_editor(&state.commit_body)
         .placeholder("Extended description (optional)...")
-        .height(110)
+        .height(180)
         .style(styles::rounded_editor)
         .on_action(Message::CommitBodyEdited);
 

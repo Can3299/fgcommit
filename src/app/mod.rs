@@ -3,15 +3,15 @@
 pub mod state;
 pub mod styles;
 
-pub use state::{AppState, DiffTab, HistoricCommitView, RowKey};
+pub use state::{AppState, DiffTab, HistoricCommitView, RowKey, ToastKind};
 
 use crate::git::{self, CommitDetails, CommitSummary, DiffLine, FileStatus};
 use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
 use iced::widget::text_editor::{
     Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
 };
-use iced::widget::{button, column, container, row, scrollable, text};
-use iced::{Element, Fill, Subscription, Task, Theme};
+use iced::widget::{button, column, container, row, scrollable, stack, text};
+use iced::{Element, Fill, Shrink, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -75,7 +75,8 @@ pub enum Message {
     SaveFinished(PathBuf, String, Result<(), String>),
     // Misc
     Tick,
-    DismissBanner,
+    ToastExpired(u64),
+    DismissToast,
 }
 
 // ---------------------------------------------------------------------------
@@ -226,16 +227,20 @@ fn break_row(
         }
         return Task::none();
     }
+    let inserted_total: usize = match state.tabs.get(tab_index) {
+        Some(tab) => tab.inserted_before.values().map(Vec::len).sum(),
+        None => return Task::none(),
+    };
+    if inserted_total.saturating_add(rest.len()) > crate::git::diff::MAX_DIFF_LINES {
+        // Roll the break back so the editor matches the model.
+        if let Some(tab) = state.tabs.get_mut(tab_index) {
+            tab.build_contents();
+        }
+        return show_error(state, "Too many inserted lines.".to_string());
+    }
     let Some(tab) = state.tabs.get_mut(tab_index) else {
         return Task::none();
     };
-    let inserted_total: usize = tab.inserted_before.values().map(Vec::len).sum();
-    if inserted_total.saturating_add(rest.len()) > crate::git::diff::MAX_DIFF_LINES {
-        state.error = Some("Too many inserted lines.".to_string());
-        // Roll the break back so the editor matches the model.
-        tab.build_contents();
-        return Task::none();
-    }
     tab.set_row_text(key, first);
     tab.sync_row(key);
     let (anchor, start_pos) = match key {
@@ -411,6 +416,46 @@ fn history_file_diff_task(repo_path: PathBuf, oid: String, rel_path: PathBuf) ->
     )
 }
 
+/// How long success and guidance toasts stay visible.
+const INFO_TOAST_DURATION: Duration = Duration::from_secs(3);
+/// How long error toasts stay visible.
+const ERROR_TOAST_DURATION: Duration = Duration::from_secs(5);
+
+/// Schedule automatic dismissal of the toast identified by `seq`.
+fn toast_task(seq: u64, duration: Duration) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(duration).await;
+            Message::ToastExpired(seq)
+        },
+        |msg| msg,
+    )
+}
+
+/// Show a completed-operation toast that disappears on its own.
+fn show_success(state: &mut AppState, text: String) -> Task<Message> {
+    let seq = state.set_toast(text, ToastKind::Success);
+    toast_task(seq, INFO_TOAST_DURATION)
+}
+
+/// Show a guidance toast that disappears on its own.
+fn show_info(state: &mut AppState, text: String) -> Task<Message> {
+    let seq = state.set_toast(text, ToastKind::Info);
+    toast_task(seq, INFO_TOAST_DURATION)
+}
+
+/// Show an error toast that disappears on its own.
+fn show_error(state: &mut AppState, text: String) -> Task<Message> {
+    log::warn!("toast error: {text}");
+    let seq = state.set_toast(text, ToastKind::Error);
+    toast_task(seq, ERROR_TOAST_DURATION)
+}
+
+/// Show a confirmation prompt that stays until dismissed or acted upon.
+fn show_persistent_info(state: &mut AppState, text: String) {
+    state.set_toast(text, ToastKind::Info);
+}
+
 // ---------------------------------------------------------------------------
 // Boot / update / view / subscription
 // ---------------------------------------------------------------------------
@@ -433,7 +478,6 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     match message {
         Message::CommitTitleChanged(title) => {
             state.commit_title = title;
-            state.info = None;
             Task::none()
         }
         Message::CommitBodyEdited(action) => {
@@ -444,12 +488,13 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.selected_commit = None;
             state.pending_discard = None;
             if !state.can_commit() {
-                state.error = Some("Add a commit title and stage at least one file.".to_string());
-                return Task::none();
+                return show_error(
+                    state,
+                    "Add a commit title and stage at least one file.".to_string(),
+                );
             }
             state.busy = true;
-            state.error = None;
-            state.info = None;
+            state.clear_toast();
             let repo = state.repo_path.clone();
             let title = state.commit_title.clone();
             let body = state.commit_body.text();
@@ -473,35 +518,35 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             match result {
                 Ok(id) => {
                     let short: String = id.chars().take(8).collect();
-                    state.info = Some(format!("Committed {short}"));
+                    log::info!("commit created: {id}");
                     state.commit_title.clear();
                     state.commit_body = iced::widget::text_editor::Content::new();
                     state.diff_cache.clear();
                     state.tabs.clear();
                     state.active_tab = None;
                     state.selected_commit = None;
-                    log::info!("commit created: {id}");
+                    let expiry = show_success(state, format!("Committed {short}"));
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
                         history_task(state.repo_path.clone(), state.history_limit),
+                        expiry,
                     ])
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::DiscardPressed => {
             if !state.confirm_discard {
                 state.confirm_discard = true;
-                state.info = Some("Press Discard again to confirm, or Cancel.".to_string());
+                show_persistent_info(
+                    state,
+                    "Press Discard again to confirm, or Cancel.".to_string(),
+                );
                 return Task::none();
             }
             state.confirm_discard = false;
             state.busy = true;
-            state.error = None;
-            state.info = None;
+            state.clear_toast();
             let repo = state.repo_path.clone();
             Task::perform(
                 async move {
@@ -518,7 +563,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::CancelDiscard => {
             state.confirm_discard = false;
             state.pending_discard = None;
-            state.info = None;
+            state.clear_toast();
             Task::none()
         }
         Message::DiscardFinished(result) => {
@@ -526,15 +571,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.pending_discard = None;
             match result {
                 Ok(()) => {
-                    state.info = Some("All changes discarded.".to_string());
-                    state.diff_cache.clear();
                     log::warn!("all changes discarded in {}", state.repo_path.display());
-                    status_task(state.repo_path.clone())
+                    state.diff_cache.clear();
+                    let expiry = show_success(state, "All changes discarded.".to_string());
+                    Task::batch(vec![status_task(state.repo_path.clone()), expiry])
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::FileClicked(index) => {
@@ -574,7 +616,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 None => return Task::none(),
             };
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             stage_task(state.repo_path.clone(), path)
         }
         Message::UnstageFile(index) => {
@@ -585,7 +627,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 None => return Task::none(),
             };
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             unstage_task(state.repo_path.clone(), path)
         }
         Message::DiscardFile(index) => {
@@ -600,16 +642,18 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             };
             if !armed {
                 state.pending_discard = Some(path.clone());
-                state.info = Some(format!(
-                    "Press discard again to confirm discarding {}.",
-                    path.display()
-                ));
+                show_persistent_info(
+                    state,
+                    format!(
+                        "Press discard again to confirm discarding {}.",
+                        path.display()
+                    ),
+                );
                 return Task::none();
             }
             state.pending_discard = None;
             state.busy = true;
-            state.error = None;
-            state.info = None;
+            state.clear_toast();
             discard_file_task(state.repo_path.clone(), path)
         }
         Message::DiscardFileFinished(path, result) => {
@@ -623,30 +667,27 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                         // edits so the reload below rebuilds a clean model.
                         tab.clear_edits();
                     }
-                    state.info = Some(format!("Discarded {}.", path.display()));
                     log::warn!(
                         "discarded {} in {}",
                         path.display(),
                         state.repo_path.display()
                     );
-                    let mut tasks = vec![status_task(state.repo_path.clone())];
+                    let expiry = show_success(state, format!("Discarded {}.", path.display()));
+                    let mut tasks = vec![status_task(state.repo_path.clone()), expiry];
                     if state.find_tab(&path).is_some() {
                         tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
                         tasks.push(file_content_task(state.repo_path.clone(), path));
                     }
                     Task::batch(tasks)
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::StageAll => {
             state.selected_commit = None;
             state.pending_discard = None;
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             let repo = state.repo_path.clone();
             let files = state.files.clone();
             Task::perform(
@@ -669,7 +710,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.selected_commit = None;
             state.pending_discard = None;
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             let repo = state.repo_path.clone();
             let files = state.files.clone();
             Task::perform(
@@ -702,38 +743,32 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     Task::batch(tasks)
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::BulkStageFinished(result) => {
             state.busy = false;
             match result {
                 Ok(info) => {
-                    state.info = Some(info);
                     state.diff_cache.clear();
-                    let mut tasks = vec![status_task(state.repo_path.clone())];
+                    let expiry = show_success(state, info);
+                    let mut tasks = vec![status_task(state.repo_path.clone()), expiry];
                     for tab in &state.tabs {
                         tasks.push(diff_task_for(state.repo_path.clone(), tab.path.clone()));
                     }
                     Task::batch(tasks)
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::RefreshStatus => {
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             status_task(state.repo_path.clone())
         }
         Message::RefreshHistory => {
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             history_task(state.repo_path.clone(), state.history_limit)
         }
         Message::LoadMoreHistory => {
@@ -741,7 +776,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 .history_limit
                 .saturating_add(crate::git::history::HISTORY_PAGE_SIZE);
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             history_task(state.repo_path.clone(), state.history_limit)
         }
         Message::HistoryLoaded(result) => {
@@ -751,10 +786,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.history = commits;
                     Task::none()
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::HistoryCommitClicked(oid) => {
@@ -769,7 +801,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             commit_details_task(state.repo_path.clone(), oid)
         }
         Message::CommitDetailsLoaded(oid, result) => {
@@ -785,10 +817,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.selected_commit = Some(HistoricCommitView::new(details));
                     Task::none()
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::HistoryFileClicked(path) => {
@@ -841,8 +870,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     if let Some(selected) = state.selected_commit.as_mut() {
                         selected.loading_diff = false;
                     }
-                    state.error = Some(format!("diff failed: {err}"));
-                    Task::none()
+                    show_error(state, format!("diff failed: {err}"))
                 }
             }
         }
@@ -866,10 +894,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     Task::none()
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::DiffLoaded(path, result) => {
@@ -891,13 +916,14 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 }
                 Err(err) => {
                     // Only surface the error when the tab is still open.
-                    if state.find_tab(&path).is_some() {
-                        state.error = Some(format!("diff failed: {err}"));
-                    }
+                    let tab_open = state.find_tab(&path).is_some();
                     if let Some(tab_index) = state.find_tab(&path)
                         && let Some(tab) = state.tabs.get_mut(tab_index)
                     {
                         tab.diff_loaded = true;
+                    }
+                    if tab_open {
+                        return show_error(state, format!("diff failed: {err}"));
                     }
                 }
             }
@@ -1005,18 +1031,23 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             if state.busy {
                 return Task::none();
             }
+            let (editable, clamped, inserted_total) = match state.tabs.get(tab_index) {
+                Some(tab) => (
+                    tab.can_edit_inline(),
+                    anchor.min(tab.base_lines.len()),
+                    tab.inserted_before.values().map(Vec::len).sum::<usize>(),
+                ),
+                None => return Task::none(),
+            };
+            if !editable {
+                return Task::none();
+            }
+            if inserted_total >= crate::git::diff::MAX_DIFF_LINES {
+                return show_error(state, "Too many inserted lines.".to_string());
+            }
             let Some(tab) = state.tabs.get_mut(tab_index) else {
                 return Task::none();
             };
-            if !tab.can_edit_inline() {
-                return Task::none();
-            }
-            let clamped = anchor.min(tab.base_lines.len());
-            let inserted_total: usize = tab.inserted_before.values().map(Vec::len).sum();
-            if inserted_total >= crate::git::diff::MAX_DIFF_LINES {
-                state.error = Some("Too many inserted lines.".to_string());
-                return Task::none();
-            }
             let pos = tab.inserted_before.get(&clamped).map_or(0, Vec::len);
             let id = tab.insert_extra_at(clamped, pos, String::new());
             iced::widget::operation::focus(crate::ui::diff_viewer::row_widget_id(
@@ -1028,11 +1059,15 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             ))
         }
         Message::RevertTabEdits(tab_index) => {
-            if let Some(tab) = state.tabs.get_mut(tab_index) {
+            let reverted = state.tabs.get_mut(tab_index).is_some_and(|tab| {
                 tab.clear_edits();
-                state.info = Some("Inline edits reverted.".to_string());
+                true
+            });
+            if reverted {
+                show_success(state, "Inline edits reverted.".to_string())
+            } else {
+                Task::none()
             }
-            Task::none()
         }
         Message::ExpandAllGaps(tab_index) => {
             if let Some(tab) = state.tabs.get_mut(tab_index) {
@@ -1059,13 +1094,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 None => return Task::none(),
             };
             if state.tabs.get(tab_index).is_some_and(|t| t.is_dirty()) {
-                state.info = Some("Save changes before staging.".to_string());
-                return Task::none();
+                return show_info(state, "Save changes before staging.".to_string());
             }
             state.selected_commit = None;
             state.pending_discard = None;
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             stage_task(state.repo_path.clone(), path)
         }
         Message::UnstageTab(tab_index) => {
@@ -1076,7 +1110,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.selected_commit = None;
             state.pending_discard = None;
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             unstage_task(state.repo_path.clone(), path)
         }
         Message::DiscardTab(tab_index) => {
@@ -1088,16 +1122,18 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             let armed = state.pending_discard.as_ref().is_some_and(|p| p == &path);
             if !armed {
                 state.pending_discard = Some(path.clone());
-                state.info = Some(format!(
-                    "Press discard again to confirm discarding {}.",
-                    path.display()
-                ));
+                show_persistent_info(
+                    state,
+                    format!(
+                        "Press discard again to confirm discarding {}.",
+                        path.display()
+                    ),
+                );
                 return Task::none();
             }
             state.pending_discard = None;
             state.busy = true;
-            state.error = None;
-            state.info = None;
+            state.clear_toast();
             discard_file_task(state.repo_path.clone(), path)
         }
         Message::SaveTab(tab_index) => {
@@ -1125,7 +1161,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 None => return Task::none(),
             };
             state.busy = true;
-            state.error = None;
+            state.clear_toast();
             let repo = state.repo_path.clone();
             let msg_path = path.clone();
             let saved = content.clone();
@@ -1154,23 +1190,24 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(()) => {
+                    let tab_open = state.find_tab(&path).is_some();
                     if let Some(tab) = state.find_tab(&path).and_then(|i| state.tabs.get_mut(i)) {
                         let (lines, final_newline) = git::split_content_lines(&saved);
                         tab.base_lines = lines;
                         tab.final_newline = final_newline;
                         tab.clear_edits();
-                        state.diff_cache.remove(&path);
-                        state.info = Some("File saved.".to_string());
                     }
-                    Task::batch(vec![
+                    state.diff_cache.remove(&path);
+                    let mut tasks = vec![
                         diff_task_for(state.repo_path.clone(), path.clone()),
                         status_task(state.repo_path.clone()),
-                    ])
+                    ];
+                    if tab_open {
+                        tasks.push(show_success(state, "File saved.".to_string()));
+                    }
+                    Task::batch(tasks)
                 }
-                Err(err) => {
-                    state.error = Some(err);
-                    Task::none()
-                }
+                Err(err) => show_error(state, err),
             }
         }
         Message::OpenRepo => Task::perform(
@@ -1208,8 +1245,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.history.clear();
                     state.history_cache.clear();
                     state.selected_commit = None;
-                    state.error = None;
-                    state.info = None;
+                    state.clear_toast();
                     state.confirm_discard = false;
                     state.pending_discard = None;
                     state.busy = true;
@@ -1218,10 +1254,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                         history_task(state.repo_path.clone(), state.history_limit),
                     ])
                 }
-                Err(err) => {
-                    state.error = Some(format!("{err:#}"));
-                    Task::none()
-                }
+                Err(err) => show_error(state, format!("{err:#}")),
             }
         }
         Message::TabSelected(index) => {
@@ -1255,9 +1288,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 status_task(state.repo_path.clone())
             }
         }
-        Message::DismissBanner => {
-            state.error = None;
-            state.info = None;
+        Message::ToastExpired(seq) => {
+            state.dismiss_expired(seq);
+            Task::none()
+        }
+        Message::DismissToast => {
+            state.clear_toast();
             state.confirm_discard = false;
             state.pending_discard = None;
             Task::none()
@@ -1306,63 +1342,54 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
-/// Red error / green info banners with a dismiss button.
-fn banner(state: &AppState) -> Option<Element<'_, Message>> {
-    if let Some(error) = &state.error {
-        let content = row![
-            text(format!("Error: {error}")).size(13),
+/// Floating toast notification near the bottom edge, Android-style.
+///
+/// Transient toasts disappear on their own; discard confirmations stay until
+/// the user confirms, cancels or dismisses them.
+fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
+    let toast = state.toast.as_ref()?;
+    let kind = toast.kind;
+    let actions = if state.confirm_discard || state.pending_discard.is_some() {
+        row![
+            button(text("Cancel").size(12))
+                .on_press(Message::CancelDiscard)
+                .padding([4, 10]),
             button(text("Dismiss").size(12))
-                .on_press(Message::DismissBanner)
+                .on_press(Message::DismissToast)
                 .padding([4, 10]),
         ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
-        Some(
-            container(content)
-                .padding(8)
-                .width(Fill)
-                .style(styles::error_banner)
-                .into(),
-        )
-    } else if let Some(info) = &state.info {
-        let dismiss = if state.confirm_discard || state.pending_discard.is_some() {
-            row![
-                button(text("Cancel").size(12))
-                    .on_press(Message::CancelDiscard)
-                    .padding([4, 10]),
-                button(text("Dismiss").size(12))
-                    .on_press(Message::DismissBanner)
-                    .padding([4, 10]),
-            ]
-            .spacing(6)
-        } else {
-            row![
-                button(text("Dismiss").size(12))
-                    .on_press(Message::DismissBanner)
-                    .padding([4, 10])
-            ]
-        };
-        let content = row![text(info).size(13), dismiss]
-            .spacing(10)
-            .align_y(iced::Alignment::Center);
-        Some(
-            container(content)
-                .padding(8)
-                .width(Fill)
-                .style(styles::info_banner)
-                .into(),
-        )
+        .spacing(6)
     } else {
-        None
-    }
+        row![
+            button(text("Dismiss").size(12))
+                .on_press(Message::DismissToast)
+                .padding([4, 10])
+        ]
+    };
+    let pill = container(
+        row![text(toast.text.clone()).size(13), actions]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+    )
+    .padding([10, 18])
+    .width(Shrink)
+    .style(move |theme| styles::toast_container(theme, kind));
+    Some(
+        container(pill)
+            .width(Fill)
+            .height(Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Bottom)
+            .padding(iced::Padding {
+                bottom: 28.0,
+                ..iced::Padding::new(0.0)
+            })
+            .into(),
+    )
 }
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let mut page = column![repo_bar(state)].spacing(6);
-
-    if let Some(b) = banner(state) {
-        page = page.push(b);
-    }
 
     // The whole left column scrolls as one page: commit panel, Changes
     // and History stay reachable together without nested scroll areas.
@@ -1390,7 +1417,11 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     page = page.push(row![left, right].spacing(6).height(Fill));
 
-    container(page).padding(8).width(Fill).height(Fill).into()
+    let base: Element<'_, Message> = container(page).padding(8).width(Fill).height(Fill).into();
+    match toast_overlay(state) {
+        Some(overlay) => stack![base, overlay].width(Fill).height(Fill).into(),
+        None => base,
+    }
 }
 
 /// Build and run the iced application.
