@@ -2,7 +2,7 @@
 
 use crate::git::{CommitDetails, CommitSummary, DiffLine, FileStatus};
 use iced::widget::text_editor;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// One open tab in the right-hand diff viewer.
@@ -22,6 +22,9 @@ pub struct DiffTab {
     pub content_loaded: bool,
     /// When true the editor panel is visible below the diff.
     pub editor_visible: bool,
+    /// Per-hunk gap indexes currently expanded in this tab.
+    /// Gaps are numbered by `diff_viewer::collapse_diff_lines`.
+    pub expanded_gaps: HashSet<usize>,
 }
 
 impl DiffTab {
@@ -34,6 +37,7 @@ impl DiffTab {
             diff_loaded: false,
             content_loaded: false,
             editor_visible: false,
+            expanded_gaps: HashSet::new(),
         }
     }
 
@@ -56,6 +60,8 @@ pub struct HistoricCommitView {
     pub open_file: Option<PathBuf>,
     pub file_diffs: HashMap<PathBuf, Vec<DiffLine>>,
     pub loading_diff: bool,
+    /// Per-file expanded per-hunk gap indexes.
+    pub expanded_gaps: HashMap<PathBuf, HashSet<usize>>,
 }
 
 impl HistoricCommitView {
@@ -65,6 +71,7 @@ impl HistoricCommitView {
             open_file: None,
             file_diffs: HashMap::new(),
             loading_diff: false,
+            expanded_gaps: HashMap::new(),
         }
     }
 

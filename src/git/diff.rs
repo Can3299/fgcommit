@@ -14,6 +14,12 @@ pub const MAX_DIFF_LINES: usize = 2000;
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 /// Maximum characters kept per diff line (long lines are truncated).
 const MAX_LINE_CHARS: usize = 500;
+/// Context size used for full-file diffs so per-hunk gaps can expand.
+///
+/// The UI collapses long unchanged runs client-side; loading with a very
+/// large context guarantees no hidden lines are lost server-side. The result
+/// is still bounded by [`MAX_DIFF_LINES`].
+pub const FULL_DIFF_CONTEXT: u32 = 100_000;
 
 /// Kind of a single diff line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,10 +42,21 @@ pub struct DiffLine {
 
 /// Load the diff for one repository-relative path.
 ///
+/// Loads with full context so the UI can collapse long unchanged runs into
+/// per-hunk expandable gaps. The result stays bounded by [`MAX_DIFF_LINES`].
 /// Shows staged + unstaged changes against HEAD (when HEAD exists), so the
 /// tab always reflects what committing would record. Untracked files are
 /// rendered as all-added lines streamed from disk.
 pub fn load_diff(repo_path: &Path, rel_path: &Path) -> Result<Vec<DiffLine>> {
+    load_diff_with_context(repo_path, rel_path, FULL_DIFF_CONTEXT)
+}
+
+/// Same as [`load_diff`] with an explicit context size (used by tests).
+pub fn load_diff_with_context(
+    repo_path: &Path,
+    rel_path: &Path,
+    context_lines: u32,
+) -> Result<Vec<DiffLine>> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
 
@@ -54,8 +71,8 @@ pub fn load_diff(repo_path: &Path, rel_path: &Path) -> Result<Vec<DiffLine>> {
     };
 
     let mut opts = DiffOptions::new();
-    opts.context_lines(3)
-        .interhunk_lines(1)
+    opts.context_lines(context_lines)
+        .interhunk_lines(context_lines)
         .minimal(true)
         .pathspec(path_str.as_str())
         .include_untracked(false);
@@ -277,7 +294,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{load_diff_with_context, truncate};
 
     #[test]
     fn truncate_keeps_short_lines() {
@@ -287,5 +304,43 @@ mod tests {
     #[test]
     fn truncate_strips_newline_and_limits() {
         assert_eq!(truncate("abcdef\n", 3), "abc…");
+    }
+
+    #[test]
+    fn full_context_contains_more_lines_than_minimal() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let repo_path = dir.path();
+        git2::Repository::init(repo_path).expect("test repo must init");
+        let body: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(repo_path.join("big.txt"), &body).expect("write must work");
+        crate::git::stage_file(repo_path, std::path::Path::new("big.txt"))
+            .expect("stage must work");
+        crate::git::create_commit(repo_path, "add big", "").expect("commit must work");
+
+        let edited: String = (1..=40)
+            .map(|n| {
+                if n == 20 {
+                    "changed line\n".to_string()
+                } else {
+                    format!("line {n}\n")
+                }
+            })
+            .collect();
+        std::fs::write(repo_path.join("big.txt"), &edited).expect("write must work");
+
+        let minimal = load_diff_with_context(repo_path, std::path::Path::new("big.txt"), 1)
+            .expect("diff must load");
+        let full = load_diff_with_context(repo_path, std::path::Path::new("big.txt"), 100_000)
+            .expect("diff must load");
+        let minimal_context = minimal
+            .iter()
+            .filter(|l| matches!(l.kind, crate::git::DiffLineKind::Context))
+            .count();
+        let full_context = full
+            .iter()
+            .filter(|l| matches!(l.kind, crate::git::DiffLineKind::Context))
+            .count();
+        assert!(full_context > minimal_context);
+        assert!(full_context >= 39);
     }
 }

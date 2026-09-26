@@ -300,6 +300,28 @@ pub fn icon_button(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
+/// Full-width blue button for collapsed diff gaps.
+///
+/// It mirrors the hunk header rows so the placeholder looks like a regular
+/// diff line while staying clearly clickable.
+pub fn hunk_gap_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    let background = match status {
+        button::Status::Hovered => Color::from_rgba(0.38, 0.45, 0.75, 0.55),
+        button::Status::Pressed => Color::from_rgba(0.26, 0.31, 0.52, 0.55),
+        button::Status::Disabled => Color::from_rgba(0.32, 0.38, 0.62, 0.25),
+        button::Status::Active => Color::from_rgba(0.32, 0.38, 0.62, 0.38),
+    };
+    style.background = Some(Background::Color(background));
+    style.text_color = text_primary();
+    style.border = Border {
+        color: Color::from_rgba(0.42, 0.70, 1.0, 0.45),
+        width: 1.0,
+        radius: 4.0.into(),
+    };
+    style
+}
+
 /// Compact danger icon button for per-file discard.
 pub fn danger_icon_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = danger_button(theme, status);

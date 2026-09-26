@@ -7,7 +7,7 @@
 use crate::app::Message;
 use crate::app::state::HistoricCommitView;
 use crate::app::styles;
-use crate::ui::diff_viewer::diff_row;
+use crate::ui::diff_viewer::{DiffViewItem, collapse_diff_lines, diff_row, gap_row};
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill};
 
@@ -102,8 +102,31 @@ pub fn view(selected: &HistoricCommitView, _busy: bool) -> Element<'_, Message> 
             match selected.file_diffs.get(open_path) {
                 Some(lines) if !lines.is_empty() => {
                     let mut diff_lines = column![].spacing(2);
-                    for line in lines.iter() {
-                        diff_lines = diff_lines.push(diff_row(line));
+                    let empty_gaps = std::collections::HashSet::new();
+                    let expanded = selected.expanded_gaps.get(open_path).unwrap_or(&empty_gaps);
+                    for item in collapse_diff_lines(lines, expanded) {
+                        match item {
+                            DiffViewItem::Line(line) => {
+                                diff_lines = diff_lines.push(diff_row(line));
+                            }
+                            DiffViewItem::Gap {
+                                gap_index,
+                                hidden_count,
+                                old_start,
+                                old_end,
+                                new_start,
+                                new_end,
+                            } => {
+                                diff_lines = diff_lines.push(gap_row(
+                                    hidden_count,
+                                    old_start,
+                                    old_end,
+                                    new_start,
+                                    new_end,
+                                    Message::ToggleHistoryDiffGap(open_path.clone(), gap_index),
+                                ));
+                            }
+                        }
                     }
                     content = content.push(diff_lines);
                 }

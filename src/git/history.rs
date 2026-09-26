@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use git2::{Delta, DiffOptions, Repository, Sort};
 use std::path::{Path, PathBuf};
 
-use crate::git::diff::{MAX_DIFF_LINES, diff_lines_from};
+use crate::git::diff::{FULL_DIFF_CONTEXT, MAX_DIFF_LINES, diff_lines_from};
 use crate::git::{DiffLine, FileChangeKind};
 
 /// How many commits are loaded on the first history fetch.
@@ -197,12 +197,23 @@ pub fn load_commit_details(repo_path: &Path, oid_hex: &str) -> Result<CommitDeta
 
 /// Load the per-file diff of one file inside a historic commit.
 ///
-/// Both sides come from commit trees (never the workdir), so the result is
-/// stable regardless of later working-copy edits.
+/// Loads with full context so the UI can collapse long unchanged runs into
+/// per-hunk expandable gaps. Both sides come from commit trees (never the
+/// workdir), so the result is stable regardless of later working-copy edits.
 pub fn load_commit_file_diff(
     repo_path: &Path,
     oid_hex: &str,
     rel_path: &Path,
+) -> Result<Vec<DiffLine>> {
+    load_commit_file_diff_with_context(repo_path, oid_hex, rel_path, FULL_DIFF_CONTEXT)
+}
+
+/// Same as [`load_commit_file_diff`] with an explicit context size.
+pub fn load_commit_file_diff_with_context(
+    repo_path: &Path,
+    oid_hex: &str,
+    rel_path: &Path,
+    context_lines: u32,
 ) -> Result<Vec<DiffLine>> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
@@ -226,8 +237,8 @@ pub fn load_commit_file_diff(
     let new_tree = commit.tree().context("failed to resolve commit tree")?;
 
     let mut opts = DiffOptions::new();
-    opts.context_lines(3)
-        .interhunk_lines(1)
+    opts.context_lines(context_lines)
+        .interhunk_lines(context_lines)
         .minimal(true)
         .pathspec(path_str.as_str())
         .include_untracked(false);

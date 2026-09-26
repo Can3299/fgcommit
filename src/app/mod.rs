@@ -44,6 +44,8 @@ pub enum Message {
     ToggleEditor(usize),
     FileEditorEdited(usize, iced::widget::text_editor::Action),
     SaveFile(usize),
+    ToggleDiffGap(usize, usize),
+    ToggleHistoryDiffGap(PathBuf, usize),
     // Background results
     StatusLoaded(Result<Vec<FileStatus>, String>),
     HistoryLoaded(Result<Vec<CommitSummary>, String>),
@@ -572,6 +574,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     open_file: cached.open_file.clone(),
                     file_diffs: cached.file_diffs.clone(),
                     loading_diff: false,
+                    expanded_gaps: cached.expanded_gaps.clone(),
                 });
                 return Task::none();
             }
@@ -630,8 +633,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             match result {
                 Ok(lines) => {
                     if let Some(selected) = state.selected_commit.as_mut() {
-                        selected.file_diffs.insert(path, lines);
+                        selected.file_diffs.insert(path.clone(), lines);
                         selected.loading_diff = false;
+                        selected.expanded_gaps.remove(&path);
                     }
                     // Refresh the cache entry as well.
                     if let Some(cached) = state.history_cache.get_mut(&oid)
@@ -639,6 +643,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     {
                         cached.file_diffs = selected.file_diffs.clone();
                         cached.open_file = selected.open_file.clone();
+                        cached.expanded_gaps = selected.expanded_gaps.clone();
                     }
                     Task::none()
                 }
@@ -686,6 +691,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     {
                         tab.diff_lines = lines;
                         tab.diff_loaded = true;
+                        tab.expanded_gaps.clear();
                     }
                 }
                 Err(err) => {
@@ -734,6 +740,33 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             if let Some(tab) = state.tabs.get_mut(tab_index) {
                 tab.editor.perform(action);
                 tab.editor_dirty = true;
+            }
+            Task::none()
+        }
+        Message::ToggleDiffGap(tab_index, gap_index) => {
+            if let Some(tab) = state.tabs.get_mut(tab_index)
+                && !tab.expanded_gaps.remove(&gap_index)
+            {
+                tab.expanded_gaps.insert(gap_index);
+            }
+            Task::none()
+        }
+        Message::ToggleHistoryDiffGap(path, gap_index) => {
+            let oid = match state.selected_commit.as_ref() {
+                Some(selected) => selected.oid().to_string(),
+                None => return Task::none(),
+            };
+            if let Some(selected) = state.selected_commit.as_mut() {
+                let entry = selected.expanded_gaps.entry(path.clone()).or_default();
+                if !entry.remove(&gap_index) {
+                    entry.insert(gap_index);
+                }
+            }
+            if let Some(selected) = state.selected_commit.as_ref() {
+                let gaps = selected.expanded_gaps.clone();
+                if let Some(cached) = state.history_cache.get_mut(&oid) {
+                    cached.expanded_gaps = gaps;
+                }
             }
             Task::none()
         }
