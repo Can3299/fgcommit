@@ -19,7 +19,7 @@ pub use history::{
     CommitDetails, CommitSummary, HistoricFile, MAX_HISTORY_CACHE, load_commit_details,
     load_commit_file_diff, load_history,
 };
-pub use repository::{default_repo_path, discard_all_changes, discover_repo};
+pub use repository::{default_repo_path, discard_all_changes, discard_file, discover_repo};
 pub use stage::{stage_file, unstage_file};
 pub use status::{FileChangeKind, FileStatus, load_status};
 

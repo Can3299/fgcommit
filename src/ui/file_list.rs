@@ -3,39 +3,83 @@
 use crate::app::Message;
 use crate::app::styles::{self, status_color};
 use crate::git::FileStatus;
-use iced::widget::{button, column, container, row, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, row, text, tooltip};
 use iced::{Element, Fill};
+use std::path::Path;
 
-/// Render one file row: status badge, clickable name, Stage/Unstage buttons.
-fn file_row(index: usize, file: &FileStatus) -> Element<'_, Message> {
+/// Unicode glyphs for the per-file icon buttons (no extra font needed).
+const STAGE_ICON: &str = "+";
+const UNSTAGE_ICON: &str = "\u{2212}";
+const DISCARD_ICON: &str = "\u{d7}";
+const CONFIRM_ICON: &str = "?";
+const REFRESH_ICON: &str = "\u{21bb}";
+
+/// Wrap an icon button with a hover tooltip.
+fn with_tooltip<'a>(content: Element<'a, Message>, tip: &'a str) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(12))
+            .padding(6)
+            .style(styles::tooltip_bubble),
+        tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// Render one file row: status badge, clickable name, icon actions.
+fn file_row(
+    index: usize,
+    file: &FileStatus,
+    busy: bool,
+    discard_armed: bool,
+) -> Element<'_, Message> {
     let kind = file.kind;
     let badge = container(text(format!(" {} ", file.kind.code())).size(13))
         .padding([3, 2])
         .style(move |theme| styles::badge(theme, kind));
 
     let name = file.path.to_string_lossy().into_owned();
-    let name_button = button(text(name).size(13))
+    // The name cell takes all remaining width and clips long paths on a
+    // single line, so the icon actions stay pinned to the right edge and
+    // are never squeezed or overlapped.
+    let name_button = button(text(name).size(13).wrapping(Wrapping::None))
         .style(button::text)
         .on_press(Message::FileClicked(index))
-        .padding(4);
+        .padding(4)
+        .width(Fill);
+    let name_cell = container(name_button).width(Fill).clip(true);
 
     let mut actions = row![].spacing(4);
     if file.unstaged {
-        actions = actions.push(
-            button(text("Stage").size(12))
-                .style(styles::soft_button)
-                .on_press(Message::StageFile(index))
-                .padding([5, 10]),
-        );
+        let stage = button(text(STAGE_ICON).size(14))
+            .style(styles::icon_button)
+            .on_press_maybe((!busy).then_some(Message::StageFile(index)))
+            .padding([4, 9]);
+        actions = actions.push(with_tooltip(stage.into(), "Stage"));
     }
     if file.staged {
-        actions = actions.push(
-            button(text("Unstage").size(12))
-                .style(styles::soft_button)
-                .on_press(Message::UnstageFile(index))
-                .padding([5, 10]),
-        );
+        let unstage = button(text(UNSTAGE_ICON).size(14))
+            .style(styles::icon_button)
+            .on_press_maybe((!busy).then_some(Message::UnstageFile(index)))
+            .padding([4, 9]);
+        actions = actions.push(with_tooltip(unstage.into(), "Unstage"));
     }
+    let discard_tip = if discard_armed {
+        "Click again to confirm discard"
+    } else {
+        "Discard changes"
+    };
+    let discard_label = if discard_armed {
+        CONFIRM_ICON
+    } else {
+        DISCARD_ICON
+    };
+    let discard = button(text(discard_label).size(14))
+        .style(styles::danger_icon_button)
+        .on_press_maybe((!busy).then_some(Message::DiscardFile(index)))
+        .padding([4, 9]);
+    actions = actions.push(with_tooltip(discard.into(), discard_tip));
 
     let staged_marker = text(if file.staged { "●" } else { "○" })
         .size(12)
@@ -46,8 +90,9 @@ fn file_row(index: usize, file: &FileStatus) -> Element<'_, Message> {
         });
 
     container(
-        row![badge, staged_marker, name_button, actions]
+        row![badge, staged_marker, name_cell, actions]
             .spacing(8)
+            .width(Fill)
             .align_y(iced::Alignment::Center),
     )
     .padding([6, 8])
@@ -57,11 +102,16 @@ fn file_row(index: usize, file: &FileStatus) -> Element<'_, Message> {
 }
 
 /// Render the whole change list with header buttons.
-pub fn view(files: &[FileStatus], busy: bool) -> Element<'_, Message> {
-    let refresh = button(text("Refresh").size(13))
-        .style(styles::soft_button)
+pub fn view<'a>(
+    files: &'a [FileStatus],
+    busy: bool,
+    pending_discard: Option<&'a Path>,
+) -> Element<'a, Message> {
+    let refresh = button(text(REFRESH_ICON).size(14))
+        .style(styles::icon_button)
         .on_press_maybe((!busy).then_some(Message::RefreshStatus))
-        .padding([6, 12]);
+        .padding([4, 9]);
+    let refresh = with_tooltip(refresh.into(), "Refresh status");
 
     let stage_all = button(text("Stage all").size(13))
         .style(styles::soft_button)
@@ -106,7 +156,11 @@ pub fn view(files: &[FileStatus], busy: bool) -> Element<'_, Message> {
 
     let mut list = column![].spacing(4);
     for (index, file) in files.iter().enumerate() {
-        list = list.push(file_row(index, file));
+        let discard_armed = match pending_discard {
+            Some(pending) => pending == file.path,
+            None => false,
+        };
+        list = list.push(file_row(index, file, busy, discard_armed));
     }
 
     // No internal scrollable: the whole left column scrolls as one page,

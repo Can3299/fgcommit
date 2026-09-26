@@ -5,8 +5,8 @@
 //! system `git` binary is involved.
 
 use crate::git::{
-    FileChangeKind, create_commit, discard_all_changes, load_diff, load_file_content, load_status,
-    save_file_content, stage_file, unstage_file,
+    FileChangeKind, create_commit, discard_all_changes, discard_file, load_diff, load_file_content,
+    load_status, save_file_content, stage_file, unstage_file,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,4 +116,77 @@ fn deleted_file_can_be_staged() {
     stage_file(&repo, Path::new("gone.txt")).expect("staging a deletion must work");
     let files = load_status(&repo).expect("status must load");
     assert!(files[0].staged);
+}
+
+#[test]
+fn discard_file_restores_tracked_modification() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "notes.txt", "line one\n");
+    stage_file(&repo, Path::new("notes.txt")).expect("stage must work");
+    create_commit(&repo, "add", "").expect("commit must work");
+
+    // Unstaged modification is restored to HEAD content.
+    write_file(&repo, "notes.txt", "changed\n");
+    discard_file(&repo, Path::new("notes.txt")).expect("discard must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(files.is_empty(), "clean after discard");
+    let content = load_file_content(&repo, Path::new("notes.txt")).expect("load must work");
+    assert_eq!(content, "line one\n");
+
+    // Staged modification is unstaged and restored as well.
+    write_file(&repo, "notes.txt", "changed again\n");
+    stage_file(&repo, Path::new("notes.txt")).expect("stage must work");
+    discard_file(&repo, Path::new("notes.txt")).expect("discard must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(files.is_empty(), "clean after staged discard");
+    let content = load_file_content(&repo, Path::new("notes.txt")).expect("load must work");
+    assert_eq!(content, "line one\n");
+}
+
+#[test]
+fn discard_file_restores_deleted_tracked_file() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "gone.txt", "bye\n");
+    stage_file(&repo, Path::new("gone.txt")).expect("stage must work");
+    create_commit(&repo, "add", "").expect("commit must work");
+
+    fs::remove_file(repo.join("gone.txt")).expect("delete must work");
+    discard_file(&repo, Path::new("gone.txt")).expect("discard must work");
+    let files = load_status(&repo).expect("status must load");
+    assert!(files.is_empty(), "clean after discard");
+    let content = load_file_content(&repo, Path::new("gone.txt")).expect("load must work");
+    assert_eq!(content, "bye\n");
+}
+
+#[test]
+fn discard_file_deletes_new_files() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "base.txt", "base\n");
+    stage_file(&repo, Path::new("base.txt")).expect("stage must work");
+    create_commit(&repo, "add", "").expect("commit must work");
+
+    // Untracked file is deleted from disk.
+    write_file(&repo, "new.txt", "fresh\n");
+    discard_file(&repo, Path::new("new.txt")).expect("discard must work");
+    assert!(
+        !repo.join("new.txt").exists(),
+        "untracked file must be gone"
+    );
+
+    // Staged-new file is unindexed and deleted from disk.
+    write_file(&repo, "staged.txt", "fresh\n");
+    stage_file(&repo, Path::new("staged.txt")).expect("stage must work");
+    discard_file(&repo, Path::new("staged.txt")).expect("discard must work");
+    assert!(
+        !repo.join("staged.txt").exists(),
+        "staged file must be gone"
+    );
+    let files = load_status(&repo).expect("status must load");
+    assert!(files.is_empty(), "clean after discard");
+
+    // Repository without commits: discard deletes the file.
+    let (_tmp2, fresh) = init_repo();
+    write_file(&fresh, "solo.txt", "x\n");
+    discard_file(&fresh, Path::new("solo.txt")).expect("discard must work");
+    assert!(!fresh.join("solo.txt").exists(), "file must be gone");
 }

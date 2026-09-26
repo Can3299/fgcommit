@@ -293,6 +293,33 @@ pub fn close_button(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
+/// Compact icon button for per-file actions (stage, unstage).
+pub fn icon_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = soft_button(theme, status);
+    style.border.radius = 6.0.into();
+    style
+}
+
+/// Compact danger icon button for per-file discard.
+pub fn danger_icon_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = danger_button(theme, status);
+    style.border.radius = 6.0.into();
+    style
+}
+
+/// Dark tooltip bubble for icon buttons.
+pub fn tooltip_bubble(theme: &Theme) -> container::Style {
+    let mut style = container::rounded_box(theme);
+    style.background = Some(Background::Color(Color::from_rgb(0.05, 0.05, 0.08)));
+    style.border = Border {
+        color: border_color(),
+        width: 1.0,
+        radius: 6.0.into(),
+    };
+    style.text_color = Some(text_primary());
+    style
+}
+
 // ---------------------------------------------------------------------------
 // Inputs
 // ---------------------------------------------------------------------------

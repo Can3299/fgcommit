@@ -25,6 +25,7 @@ pub enum Message {
     FileClicked(usize),
     StageFile(usize),
     UnstageFile(usize),
+    DiscardFile(usize),
     StageAll,
     UnstageAll,
     RefreshStatus,
@@ -55,6 +56,7 @@ pub enum Message {
     BulkStageFinished(Result<String, String>),
     CommitFinished(Result<String, String>),
     DiscardFinished(Result<(), String>),
+    DiscardFileFinished(PathBuf, Result<(), String>),
     SaveFinished(usize, Result<(), String>),
     // Misc
     Tick,
@@ -135,6 +137,24 @@ fn unstage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
                 Ok(Err(err)) => Message::UnstageFinished(msg_path, Err(format!("{err:#}"))),
                 Err(err) => {
                     Message::UnstageFinished(msg_path, Err(format!("unstage failed: {err}")))
+                }
+            }
+        },
+        |msg| msg,
+    )
+}
+
+fn discard_file_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
+    let msg_path = rel_path.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::discard_file(&repo_path, &rel_path))
+                .await
+            {
+                Ok(Ok(())) => Message::DiscardFileFinished(msg_path, Ok(())),
+                Ok(Err(err)) => Message::DiscardFileFinished(msg_path, Err(format!("{err:#}"))),
+                Err(err) => {
+                    Message::DiscardFileFinished(msg_path, Err(format!("discard failed: {err}")))
                 }
             }
         },
@@ -232,6 +252,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::CommitPressed => {
             state.selected_commit = None;
+            state.pending_discard = None;
             if !state.can_commit() {
                 state.error = Some("Add a commit title and stage at least one file.".to_string());
                 return Task::none();
@@ -306,11 +327,13 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::CancelDiscard => {
             state.confirm_discard = false;
+            state.pending_discard = None;
             state.info = None;
             Task::none()
         }
         Message::DiscardFinished(result) => {
             state.busy = false;
+            state.pending_discard = None;
             match result {
                 Ok(()) => {
                     state.info = Some("All changes discarded.".to_string());
@@ -359,6 +382,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::StageFile(index) => {
             state.selected_commit = None;
+            state.pending_discard = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -369,6 +393,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::UnstageFile(index) => {
             state.selected_commit = None;
+            state.pending_discard = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -377,8 +402,57 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.error = None;
             unstage_task(state.repo_path.clone(), path)
         }
+        Message::DiscardFile(index) => {
+            state.selected_commit = None;
+            let path = match state.files.get(index) {
+                Some(f) => f.path.clone(),
+                None => return Task::none(),
+            };
+            let armed = match state.pending_discard.as_ref() {
+                Some(pending) => pending == &path,
+                None => false,
+            };
+            if !armed {
+                state.pending_discard = Some(path.clone());
+                state.info = Some(format!(
+                    "Press discard again to confirm discarding {}.",
+                    path.display()
+                ));
+                return Task::none();
+            }
+            state.pending_discard = None;
+            state.busy = true;
+            state.error = None;
+            state.info = None;
+            discard_file_task(state.repo_path.clone(), path)
+        }
+        Message::DiscardFileFinished(path, result) => {
+            state.busy = false;
+            state.pending_discard = None;
+            match result {
+                Ok(()) => {
+                    state.diff_cache.remove(&path);
+                    state.info = Some(format!("Discarded {}.", path.display()));
+                    log::warn!(
+                        "discarded {} in {}",
+                        path.display(),
+                        state.repo_path.display()
+                    );
+                    let mut tasks = vec![status_task(state.repo_path.clone())];
+                    if state.find_tab(&path).is_some() {
+                        tasks.push(diff_task_for(state.repo_path.clone(), path));
+                    }
+                    Task::batch(tasks)
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Task::none()
+                }
+            }
+        }
         Message::StageAll => {
             state.selected_commit = None;
+            state.pending_discard = None;
             state.busy = true;
             state.error = None;
             let repo = state.repo_path.clone();
@@ -401,6 +475,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::UnstageAll => {
             state.selected_commit = None;
+            state.pending_discard = None;
             state.busy = true;
             state.error = None;
             let repo = state.repo_path.clone();
@@ -587,6 +662,13 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.files = files;
                     state.prune_cache();
                     state.prune_tabs();
+                    // Drop a stale per-file discard confirmation when the
+                    // file vanished from the change list.
+                    if let Some(pending) = state.pending_discard.as_ref()
+                        && !state.files.iter().any(|f| &f.path == pending)
+                    {
+                        state.pending_discard = None;
+                    }
                     Task::none()
                 }
                 Err(err) => {
@@ -740,6 +822,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.error = None;
                     state.info = None;
                     state.confirm_discard = false;
+                    state.pending_discard = None;
                     state.busy = true;
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
@@ -787,6 +870,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.error = None;
             state.info = None;
             state.confirm_discard = false;
+            state.pending_discard = None;
             Task::none()
         }
     }
@@ -852,7 +936,7 @@ fn banner(state: &AppState) -> Option<Element<'_, Message>> {
                 .into(),
         )
     } else if let Some(info) = &state.info {
-        let dismiss = if state.confirm_discard {
+        let dismiss = if state.confirm_discard || state.pending_discard.is_some() {
             row![
                 button(text("Cancel").size(12))
                     .on_press(Message::CancelDiscard)
@@ -896,7 +980,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let left = scrollable(
         column![
             commit_panel::view(state),
-            file_list::view(&state.files, state.busy),
+            file_list::view(&state.files, state.busy, state.pending_discard.as_deref()),
             history_panel::view(state),
         ]
         .spacing(6)

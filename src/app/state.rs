@@ -108,6 +108,9 @@ pub struct AppState {
     pub busy: bool,
     /// Two-step discard confirmation flag.
     pub confirm_discard: bool,
+    /// Repository-relative path awaiting per-file discard confirmation.
+    /// `None` means no per-file discard is armed.
+    pub pending_discard: Option<PathBuf>,
 }
 
 impl AppState {
@@ -128,6 +131,7 @@ impl AppState {
             selected_commit: None,
             busy: false,
             confirm_discard: false,
+            pending_discard: None,
         }
     }
 
