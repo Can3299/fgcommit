@@ -372,3 +372,21 @@ pub fn rounded_editor(theme: &Theme, status: text_editor::Status) -> text_editor
     };
     style
 }
+
+/// Borderless single-line editor for inline diff rows.
+///
+/// Transparent so the added/context row tint behind the editor remains
+/// visible.
+pub fn inline_editor(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let mut style = text_editor::default(theme, status);
+    style.background = Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.0));
+    style.border = Border {
+        color: Color::from_rgba(0.0, 0.0, 0.0, 0.0),
+        width: 0.0,
+        radius: 4.0.into(),
+    };
+    style.value = text_primary();
+    style.placeholder = text_muted();
+    style.selection = accent();
+    style
+}

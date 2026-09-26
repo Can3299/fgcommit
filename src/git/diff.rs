@@ -267,6 +267,249 @@ pub fn load_file_content(repo_path: &Path, rel_path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Load workdir content strictly for the inline editor.
+///
+/// Unlike [`load_file_content`] (which is lossy so diffs can still render),
+/// this rejects non-UTF8 files: saving a lossy round-trip would permanently
+/// corrupt binary content, so such files stay read-only in the UI.
+pub fn load_text_content(repo_path: &Path, rel_path: &Path) -> Result<String> {
+    let absolute = repo_path.join(rel_path);
+    let metadata = std::fs::metadata(&absolute)
+        .with_context(|| format!("cannot read {}", rel_path.display()))?;
+    if !metadata.is_file() {
+        return Ok(String::new());
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(anyhow::anyhow!(
+            "file {} is larger than {} KB, refusing to load into editor",
+            rel_path.display(),
+            MAX_FILE_BYTES / 1024
+        ));
+    }
+    let bytes =
+        std::fs::read(&absolute).with_context(|| format!("cannot read {}", rel_path.display()))?;
+    String::from_utf8(bytes).with_context(|| {
+        format!(
+            "file {} is not valid UTF-8, opened read-only",
+            rel_path.display()
+        )
+    })
+}
+
+/// Split loaded content into lines without endings, preserving the trailing
+/// newline flag so saving round-trips byte-identically when unedited.
+///
+/// Splits on `'\n'` only (never `str::lines`, which strips `\r` and would
+/// silently convert CRLF files to LF on save).
+pub fn split_content_lines(content: &str) -> (Vec<String>, bool) {
+    if content.is_empty() {
+        return (Vec::new(), true);
+    }
+    let final_newline = content.ends_with('\n');
+    let mut parts: Vec<String> = content.split('\n').map(str::to_string).collect();
+    if final_newline {
+        // A trailing newline leaves a final empty segment; drop it so it is
+        // represented by `final_newline` instead of a phantom empty line.
+        parts.pop();
+    }
+    (parts, final_newline)
+}
+
+/// Whether the diff was cut off at [`MAX_DIFF_LINES`].
+///
+/// Inline editing is disabled for truncated diffs: the model would not cover
+/// the whole file and saving could drop unseen lines.
+pub fn is_truncated_diff(lines: &[DiffLine]) -> bool {
+    lines
+        .iter()
+        .any(|l| l.content.contains("diff truncated at"))
+}
+
+/// Whether the diff contains binary content (not line-editable).
+pub fn is_binary_diff(lines: &[DiffLine]) -> bool {
+    lines.iter().any(|l| l.kind == DiffLineKind::Binary)
+}
+
+/// Whether every base-file line is represented by the diff.
+///
+/// With full-context diffs every workdir line appears as an added or context
+/// line; only then is it safe to rebuild the file from the inline model.
+pub fn diff_covers_base(lines: &[DiffLine], base_len: usize) -> bool {
+    let covered = lines
+        .iter()
+        .filter(|l| matches!(l.kind, DiffLineKind::Added | DiffLineKind::Context))
+        .count();
+    covered == base_len
+}
+
+/// Diff-derived anchors for the inline editor, keyed by base-file position.
+///
+/// Position `base_len` means "after the last line" (used for trailing
+/// removed blocks, hunk footers and appended insertions).
+#[derive(Debug, Default)]
+pub struct InlineModel {
+    /// Base indexes holding added (new) lines; the rest is context.
+    pub added_lines: std::collections::HashSet<usize>,
+    /// Old (HEAD-side) line number per base line.
+    pub old_linenos: Vec<Option<u32>>,
+    /// Read-only removed lines shown before a base position.
+    pub removed_before: std::collections::HashMap<usize, Vec<DiffLine>>,
+    /// Hunk headers shown before a base position.
+    pub hunks_before: std::collections::HashMap<usize, Vec<DiffLine>>,
+}
+
+/// Build inline-editor anchors from a loaded diff.
+///
+/// Added/context lines map to base positions through their new line numbers;
+/// removed lines and hunk headers anchor before the next base line (or the
+/// end of file when nothing follows them).
+pub fn build_inline_model(diff_lines: &[DiffLine], base_len: usize) -> InlineModel {
+    use std::collections::{HashMap, HashSet};
+    let mut model = InlineModel {
+        added_lines: HashSet::new(),
+        old_linenos: vec![None; base_len],
+        removed_before: HashMap::new(),
+        hunks_before: HashMap::new(),
+    };
+    let mut pending_removed: Vec<DiffLine> = Vec::new();
+    let mut pending_hunks: Vec<DiffLine> = Vec::new();
+    let mut fallback_idx = 0usize;
+    // Positions already claimed through explicit new line numbers. The
+    // fallback path consults this set instead of `old_linenos`, because
+    // added lines legitimately leave `old_linenos` as `None` and would
+    // otherwise look unclaimed.
+    let mut claimed: HashSet<usize> = HashSet::new();
+
+    for line in diff_lines {
+        match line.kind {
+            DiffLineKind::Added | DiffLineKind::Context => {
+                let mut base_idx = line.new_lineno.and_then(|n| {
+                    if n >= 1 {
+                        usize::try_from(n.saturating_sub(1)).ok()
+                    } else {
+                        None
+                    }
+                });
+                if base_idx.is_none() {
+                    // Defensive fallback for diffs without new line numbers:
+                    // assign the next unclaimed base position in order.
+                    while fallback_idx < base_len && claimed.contains(&fallback_idx) {
+                        fallback_idx += 1;
+                    }
+                    if fallback_idx < base_len {
+                        base_idx = Some(fallback_idx);
+                        fallback_idx += 1;
+                    }
+                }
+                if let Some(idx) = base_idx
+                    && idx < base_len
+                {
+                    claimed.insert(idx);
+                    if line.kind == DiffLineKind::Added {
+                        model.added_lines.insert(idx);
+                    }
+                    if let Some(slot) = model.old_linenos.get_mut(idx) {
+                        *slot = line.old_lineno;
+                    }
+                    if !pending_hunks.is_empty() {
+                        model
+                            .hunks_before
+                            .entry(idx)
+                            .or_default()
+                            .append(&mut pending_hunks);
+                    }
+                    if !pending_removed.is_empty() {
+                        model
+                            .removed_before
+                            .entry(idx)
+                            .or_default()
+                            .append(&mut pending_removed);
+                    }
+                }
+            }
+            DiffLineKind::Removed => pending_removed.push(line.clone()),
+            DiffLineKind::HunkHeader => {
+                if line.content.contains("diff truncated at") {
+                    continue;
+                }
+                pending_hunks.push(line.clone());
+            }
+            DiffLineKind::Binary => {}
+        }
+    }
+    if !pending_hunks.is_empty() {
+        model
+            .hunks_before
+            .entry(base_len)
+            .or_default()
+            .append(&mut pending_hunks);
+    }
+    if !pending_removed.is_empty() {
+        model
+            .removed_before
+            .entry(base_len)
+            .or_default()
+            .append(&mut pending_removed);
+    }
+    model
+}
+
+/// Strip a single trailing carriage return for display and comparison.
+///
+/// Row editors show lines without `\r` so CRLF files edit like LF ones;
+/// the save path restores the original ending per line.
+pub fn strip_trailing_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Render the file content to persist from the inline editing model.
+///
+/// `inserted_before` maps a base position to lines inserted before it; the
+/// key `base_lines.len()` means appended after the last line. Deleted base
+/// lines are omitted, overrides replace base content. Joining with `'\n'`
+/// plus the preserved `final_newline` keeps the trailing newline intact, and
+/// CRLF endings are restored per line (edited rows inherit the replaced
+/// base line's ending, inserted rows inherit the file's dominant ending),
+/// so an unedited model round-trips byte-identically.
+pub fn render_inline_save(
+    base_lines: &[String],
+    overrides: &std::collections::HashMap<usize, String>,
+    deleted: &std::collections::HashSet<usize>,
+    inserted_before: &std::collections::HashMap<usize, Vec<String>>,
+    final_newline: bool,
+) -> String {
+    fn restore_ending(text: &str, crlf: bool) -> String {
+        if crlf && !text.ends_with('\r') {
+            format!("{text}\r")
+        } else {
+            text.to_string()
+        }
+    }
+    let file_crlf = base_lines.iter().any(|line| line.ends_with('\r'));
+    let mut out: Vec<String> = Vec::new();
+    for (idx, base) in base_lines.iter().enumerate() {
+        if let Some(extra) = inserted_before.get(&idx) {
+            out.extend(extra.iter().map(|line| restore_ending(line, file_crlf)));
+        }
+        if deleted.contains(&idx) {
+            continue;
+        }
+        if let Some(edited) = overrides.get(&idx) {
+            out.push(restore_ending(edited, base.ends_with('\r')));
+        } else {
+            out.push(base.clone());
+        }
+    }
+    if let Some(extra) = inserted_before.get(&base_lines.len()) {
+        out.extend(extra.iter().map(|line| restore_ending(line, file_crlf)));
+    }
+    let mut content = out.join("\n");
+    if final_newline && !out.is_empty() {
+        content.push('\n');
+    }
+    content
+}
+
 /// Persist edited content back to the workdir file.
 pub fn save_file_content(repo_path: &Path, rel_path: &Path, content: &str) -> Result<()> {
     let absolute = repo_path.join(rel_path);
@@ -294,11 +537,143 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_diff_with_context, truncate};
+    use super::{
+        build_inline_model, load_diff_with_context, render_inline_save, split_content_lines,
+        truncate,
+    };
+    use crate::git::DiffLineKind;
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn truncate_keeps_short_lines() {
         assert_eq!(truncate("hello", 10), "hello");
+    }
+
+    #[test]
+    fn split_preserves_crlf_and_final_newline() {
+        let (lines, final_nl) = split_content_lines("a\r\nb\r\n");
+        assert_eq!(lines, vec!["a\r".to_string(), "b\r".to_string()]);
+        assert!(final_nl);
+        // Rejoining reproduces the exact input.
+        let mut out = lines.join("\n");
+        if final_nl {
+            out.push('\n');
+        }
+        assert_eq!(out, "a\r\nb\r\n");
+    }
+
+    #[test]
+    fn split_handles_missing_final_newline_and_empty() {
+        let (lines, final_nl) = split_content_lines("a\nb");
+        assert_eq!(lines, vec!["a".to_string(), "b".to_string()]);
+        assert!(!final_nl);
+        let (empty, empty_nl) = split_content_lines("");
+        assert!(empty.is_empty());
+        assert!(empty_nl);
+    }
+
+    #[test]
+    fn inline_model_anchors_removed_before_next_line() {
+        use super::DiffLine;
+        let diff = vec![
+            DiffLine {
+                kind: DiffLineKind::HunkHeader,
+                old_lineno: None,
+                new_lineno: None,
+                content: "@@ -1,3 +1,3 @@".to_string(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                old_lineno: Some(1),
+                new_lineno: Some(1),
+                content: "keep".to_string(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_lineno: Some(2),
+                new_lineno: None,
+                content: "old".to_string(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                old_lineno: None,
+                new_lineno: Some(2),
+                content: "new".to_string(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                old_lineno: Some(3),
+                new_lineno: Some(3),
+                content: "tail".to_string(),
+            },
+        ];
+        let model = build_inline_model(&diff, 3);
+        assert_eq!(model.added_lines, HashSet::from([1]));
+        assert_eq!(
+            model.old_linenos,
+            vec![Some(1), None, Some(3)],
+            "added lines keep no old number"
+        );
+        let removed = model.removed_before.get(&1).expect("removed anchors at 1");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].content, "old");
+        assert!(model.hunks_before.contains_key(&0), "hunk anchors at start");
+    }
+
+    #[test]
+    fn inline_model_fallback_skips_claimed_positions() {
+        use super::DiffLine;
+        // The first line claims base 0 through its new line number while
+        // leaving `old_linenos[0]` as `None` (added line). A following line
+        // without a new line number must fall back to base 1, not reuse 0.
+        let diff = vec![
+            DiffLine {
+                kind: DiffLineKind::Added,
+                old_lineno: None,
+                new_lineno: Some(1),
+                content: "new".to_string(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                old_lineno: Some(9),
+                new_lineno: None,
+                content: "fallback".to_string(),
+            },
+        ];
+        let model = build_inline_model(&diff, 2);
+        assert_eq!(model.old_linenos, vec![None, Some(9)]);
+    }
+
+    #[test]
+    fn render_save_applies_edits_deletes_and_inserts() {
+        let base = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let overrides = HashMap::from([(1, "B".to_string())]);
+        let deleted = HashSet::from([0]);
+        let inserted = HashMap::from([(2, vec!["x".to_string()]), (3, vec!["z".to_string()])]);
+        let out = render_inline_save(&base, &overrides, &deleted, &inserted, true);
+        assert_eq!(out, "B\nx\nc\nz\n");
+    }
+
+    #[test]
+    fn render_save_restores_crlf_endings() {
+        let base = vec!["a\r".to_string(), "b\r".to_string()];
+        let overrides = HashMap::from([(0, "A".to_string())]);
+        let inserted = HashMap::from([(1, vec!["x".to_string()])]);
+        let out = render_inline_save(&base, &overrides, &HashSet::new(), &inserted, true);
+        assert_eq!(out, "A\r\nx\r\nb\r\n");
+    }
+
+    #[test]
+    fn render_save_preserves_missing_final_newline() {
+        let base = vec!["a".to_string()];
+        let out = render_inline_save(
+            &base,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+        );
+        assert_eq!(out, "a");
     }
 
     #[test]

@@ -14,7 +14,11 @@ pub mod status;
 mod workflow_tests;
 
 pub use commit::create_commit;
-pub use diff::{DiffLine, DiffLineKind, load_diff, load_file_content, save_file_content};
+pub use diff::{
+    DiffLine, DiffLineKind, build_inline_model, diff_covers_base, is_binary_diff,
+    is_truncated_diff, load_diff, load_text_content, render_inline_save, save_file_content,
+    split_content_lines, strip_trailing_cr,
+};
 pub use history::{
     CommitDetails, CommitSummary, HistoricFile, MAX_HISTORY_CACHE, load_commit_details,
     load_commit_file_diff, load_history,

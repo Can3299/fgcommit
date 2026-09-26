@@ -4,10 +4,12 @@
 //! commit → discard) using `git2` itself to create the fixture repo, so no
 //! system `git` binary is involved.
 
+use crate::git::diff::load_file_content;
 use crate::git::{
-    FileChangeKind, create_commit, discard_all_changes, discard_file, load_diff, load_file_content,
-    load_status, save_file_content, stage_file, unstage_file,
+    FileChangeKind, create_commit, discard_all_changes, discard_file, load_diff, load_status,
+    save_file_content, stage_file, unstage_file,
 };
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -86,6 +88,44 @@ fn stage_commit_modify_diff_discard_cycle() {
     assert!(files.is_empty(), "clean after discard");
     let content = load_file_content(&repo, Path::new("notes.txt")).expect("load must work");
     assert_eq!(content, "line one\n", "discard restores HEAD content");
+}
+
+#[test]
+fn inline_edit_save_roundtrip_preserves_file() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "code.txt", "one\ntwo\nthree\n");
+    stage_file(&repo, Path::new("code.txt")).expect("stage must work");
+    create_commit(&repo, "add", "").expect("commit must work");
+
+    write_file(&repo, "code.txt", "one\nTWO\nthree\n");
+    let diff = load_diff(&repo, Path::new("code.txt")).expect("diff must load");
+    let content =
+        crate::git::load_text_content(&repo, Path::new("code.txt")).expect("load must work");
+    let (base, final_newline) = crate::git::split_content_lines(&content);
+    assert!(crate::git::diff_covers_base(&diff, base.len()));
+
+    // Unedited model round-trips byte-identically.
+    let clean = crate::git::render_inline_save(
+        &base,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        final_newline,
+    );
+    assert_eq!(clean, "one\nTWO\nthree\n");
+
+    // Edited model saves only the intended line.
+    let overrides = HashMap::from([(1, "TWO edited".to_string())]);
+    let rendered = crate::git::render_inline_save(
+        &base,
+        &overrides,
+        &HashSet::new(),
+        &HashMap::new(),
+        final_newline,
+    );
+    save_file_content(&repo, Path::new("code.txt"), &rendered).expect("save must work");
+    let back = crate::git::load_text_content(&repo, Path::new("code.txt")).expect("load must work");
+    assert_eq!(back, "one\nTWO edited\nthree\n");
 }
 
 #[test]

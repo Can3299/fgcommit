@@ -1,30 +1,96 @@
 //! Central application state.
 
-use crate::git::{CommitDetails, CommitSummary, DiffLine, FileStatus};
+use crate::git::{
+    CommitDetails, CommitSummary, DiffLine, FileStatus, build_inline_model, diff_covers_base,
+    is_binary_diff, is_truncated_diff, strip_trailing_cr,
+};
 use iced::widget::text_editor;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+/// One inserted line in the inline diff editor.
+///
+/// Inserted lines have no counterpart in the loaded diff; they are anchored
+/// before a base-file position (`inserted_before` key, `base_lines.len()`
+/// means appended at end of file) and identified by a per-tab unique `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraLine {
+    pub id: u32,
+    pub text: String,
+}
+
+/// Identity of one editable row in the inline diff editor.
+///
+/// Base rows are stable by file position; inserted rows by anchor + id, so
+/// editor contents survive line insertions and deletions around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowKey {
+    Base(usize),
+    Extra { anchor: usize, id: u32 },
+}
+
 /// One open tab in the right-hand diff viewer.
+///
+/// The tab is a full inline editor over the workdir file: `base_lines` holds
+/// the last loaded/saved content, while `line_overrides`, `deleted_lines`
+/// and `inserted_before` stage unsaved edits on top of it (insertions after
+/// the last line use the anchor `base_lines.len()`).
+/// Removed diff lines are read-only anchors and never editable.
 #[derive(Debug)]
 pub struct DiffTab {
     /// Repository-relative path of the file shown in this tab.
     pub path: PathBuf,
     /// Parsed diff lines (bounded by `MAX_DIFF_LINES`).
     pub diff_lines: Vec<DiffLine>,
-    /// Editable workdir content of the file.
-    pub editor: text_editor::Content,
-    /// Whether the editor differs from the last loaded/saved content.
-    pub editor_dirty: bool,
     /// Whether the diff finished loading at least once.
     pub diff_loaded: bool,
-    /// Whether the editable content finished loading at least once.
+    /// Last loaded/saved workdir content, split into lines (no endings).
+    pub base_lines: Vec<String>,
+    /// Whether the loaded content ended with a trailing newline.
+    pub final_newline: bool,
+    /// Whether the workdir content finished loading at least once.
     pub content_loaded: bool,
-    /// When true the editor panel is visible below the diff.
-    pub editor_visible: bool,
+    /// Load failure for the workdir content (too large, unreadable, ...).
+    /// While set, inline editing is disabled.
+    pub content_error: Option<String>,
+    /// Base-file line kinds derived from the diff: indexes holding added lines.
+    /// Every other base line is unchanged context.
+    pub added_lines: HashSet<usize>,
+    /// Old (HEAD-side) line number per base line, used for gap ranges.
+    pub old_linenos: Vec<Option<u32>>,
+    /// Read-only removed lines shown before a base position
+    /// (`base_lines.len()` means after the last line).
+    pub removed_before: HashMap<usize, Vec<DiffLine>>,
+    /// Hunk headers shown before a base position.
+    pub hunks_before: HashMap<usize, Vec<DiffLine>>,
+    /// Unsaved per-line edits: base index -> replacement text.
+    pub line_overrides: HashMap<usize, String>,
+    /// Unsaved deletions: hidden base indexes.
+    pub deleted_lines: HashSet<usize>,
+    /// Unsaved insertions anchored before a base position
+    /// (`base_lines.len()` means appended after the last line).
+    pub inserted_before: HashMap<usize, Vec<ExtraLine>>,
+    /// Counter for the next inserted-line id.
+    pub next_extra_id: u32,
+    /// Per-row editor contents (single-line each). Built once the tab is
+    /// editable and kept in sync with `line_overrides`/`inserted_before`,
+    /// so typing, cursor and focus survive re-renders.
+    pub row_contents: HashMap<RowKey, text_editor::Content>,
     /// Per-hunk gap indexes currently expanded in this tab.
-    /// Gaps are numbered by `diff_viewer::collapse_diff_lines`.
+    /// Gaps are numbered by `diff_viewer::build_inline_items`.
     pub expanded_gaps: HashSet<usize>,
+    /// True when a background reload arrived while the tab had unsaved
+    /// edits, so colors/anchors may lag behind the edits.
+    pub stale_model: bool,
+}
+
+/// Keep only the first line of a text.
+///
+/// Row editors are single-line and show lines without `\r`; pasted or split
+/// line breaks become separate rows. Stripped carriage returns are restored
+/// on save from the replaced base line or the file ending.
+fn single_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_string()
 }
 
 impl DiffTab {
@@ -32,12 +98,22 @@ impl DiffTab {
         Self {
             path,
             diff_lines: Vec::new(),
-            editor: text_editor::Content::new(),
-            editor_dirty: false,
             diff_loaded: false,
+            base_lines: Vec::new(),
+            final_newline: true,
             content_loaded: false,
-            editor_visible: false,
+            content_error: None,
+            added_lines: HashSet::new(),
+            old_linenos: Vec::new(),
+            removed_before: HashMap::new(),
+            hunks_before: HashMap::new(),
+            line_overrides: HashMap::new(),
+            deleted_lines: HashSet::new(),
+            inserted_before: HashMap::new(),
+            next_extra_id: 0,
+            row_contents: HashMap::new(),
             expanded_gaps: HashSet::new(),
+            stale_model: false,
         }
     }
 
@@ -47,6 +123,205 @@ impl DiffTab {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
+
+    /// Whether any unsaved inline edit exists.
+    pub fn is_dirty(&self) -> bool {
+        !self.line_overrides.is_empty()
+            || !self.deleted_lines.is_empty()
+            || !self.inserted_before.is_empty()
+    }
+
+    /// Whether the tab can be edited inline right now.
+    ///
+    /// Editing requires loaded content without errors, a complete
+    /// (non-truncated, non-binary) diff model, and a base file that the
+    /// diff fully covers so saving cannot drop lines. Empty files with no
+    /// diff are editable so content can be added.
+    pub fn can_edit_inline(&self) -> bool {
+        self.content_loaded
+            && self.content_error.is_none()
+            && self.diff_loaded
+            && (!self.diff_lines.is_empty() || self.base_lines.is_empty())
+            && !is_truncated_diff(&self.diff_lines)
+            && !is_binary_diff(&self.diff_lines)
+            && diff_covers_base(&self.diff_lines, self.base_lines.len())
+    }
+
+    /// Drop every unsaved edit and reset model flags.
+    pub fn clear_edits(&mut self) {
+        self.line_overrides.clear();
+        self.deleted_lines.clear();
+        self.inserted_before.clear();
+        self.stale_model = false;
+        self.build_contents();
+    }
+
+    /// Rebuild diff-derived anchors from the loaded diff and base.
+    ///
+    /// Called once both sides finished loading and whenever a fresh diff
+    /// arrives for a clean tab. Dirty tabs keep their anchors so unsaved
+    /// edits never shift under the user.
+    pub fn rebuild_model(&mut self) {
+        let model = build_inline_model(&self.diff_lines, self.base_lines.len());
+        self.added_lines = model.added_lines;
+        self.old_linenos = model.old_linenos;
+        self.removed_before = model.removed_before;
+        self.hunks_before = model.hunks_before;
+        self.expanded_gaps.clear();
+        self.stale_model = false;
+        self.build_contents();
+    }
+
+    /// (Re)build per-row editor contents from the current texts.
+    ///
+    /// Rows always hold a single line; multi-line pastes are split into
+    /// rows by the update loop. Non-editable tabs keep no contents.
+    pub fn build_contents(&mut self) {
+        self.row_contents.clear();
+        if !self.can_edit_inline() {
+            return;
+        }
+        for (idx, base) in self.base_lines.iter().enumerate() {
+            if self.deleted_lines.contains(&idx) {
+                continue;
+            }
+            let text = self
+                .line_overrides
+                .get(&idx)
+                .map_or(base.as_str(), String::as_str);
+            self.row_contents.insert(
+                RowKey::Base(idx),
+                text_editor::Content::with_text(&single_line(text)),
+            );
+        }
+        let anchors: Vec<usize> = self.inserted_before.keys().copied().collect();
+        for anchor in anchors {
+            if let Some(extras) = self.inserted_before.get(&anchor) {
+                for extra in extras {
+                    self.row_contents.insert(
+                        RowKey::Extra {
+                            anchor,
+                            id: extra.id,
+                        },
+                        text_editor::Content::with_text(&single_line(&extra.text)),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Current single-line text held by a row editor.
+    pub fn row_text(&self, key: RowKey) -> String {
+        self.row_contents
+            .get(&key)
+            .map_or(String::new(), |content| {
+                content
+                    .line(0)
+                    .map_or(String::new(), |line| line.text.into_owned())
+            })
+    }
+
+    /// Replace a row editor with fresh content (cursor moves to the end).
+    pub fn set_row_text(&mut self, key: RowKey, text: &str) {
+        self.row_contents
+            .insert(key, text_editor::Content::with_text(&single_line(text)));
+    }
+
+    /// Push a row editor's text into the save model (`line_overrides` or the
+    /// matching inserted line).
+    ///
+    /// Comparison ignores a trailing `\r` on the base line because editors
+    /// display CRLF lines without it; the save path restores the ending.
+    pub fn sync_row(&mut self, key: RowKey) {
+        let text = self.row_text(key);
+        match key {
+            RowKey::Base(idx) => {
+                let base = self.base_lines.get(idx).cloned().unwrap_or_default();
+                if text == strip_trailing_cr(&base) {
+                    self.line_overrides.remove(&idx);
+                } else {
+                    self.line_overrides.insert(idx, text);
+                }
+            }
+            RowKey::Extra { anchor, id } => {
+                if let Some(extras) = self.inserted_before.get_mut(&anchor)
+                    && let Some(extra) = extras.iter_mut().find(|e| e.id == id)
+                {
+                    extra.text = text;
+                }
+            }
+        }
+    }
+
+    /// Insert an inserted line at `pos` within an anchor (`anchor` clamped by
+    /// the caller to `0..=base_lines.len()`). Returns the new line id.
+    pub fn insert_extra_at(&mut self, anchor: usize, pos: usize, text: String) -> u32 {
+        let id = self.next_extra_id;
+        self.next_extra_id = self.next_extra_id.saturating_add(1);
+        let entry = self.inserted_before.entry(anchor).or_default();
+        let clamped = pos.min(entry.len());
+        entry.insert(
+            clamped,
+            ExtraLine {
+                id,
+                text: single_line(&text),
+            },
+        );
+        self.row_contents.insert(
+            RowKey::Extra { anchor, id },
+            text_editor::Content::with_text(&single_line(&text)),
+        );
+        id
+    }
+
+    /// Forget an inserted line and its editor.
+    pub fn remove_extra(&mut self, anchor: usize, id: u32) {
+        if let Some(extras) = self.inserted_before.get_mut(&anchor) {
+            extras.retain(|e| e.id != id);
+            if extras.is_empty() {
+                self.inserted_before.remove(&anchor);
+            }
+        }
+        self.row_contents.remove(&RowKey::Extra { anchor, id });
+    }
+
+    /// Hide a base line absorbed by a neighbor (merge) and drop its editor.
+    pub fn absorb_base(&mut self, idx: usize) {
+        self.deleted_lines.insert(idx);
+        self.line_overrides.remove(&idx);
+        self.row_contents.remove(&RowKey::Base(idx));
+    }
+
+    /// Visible editable units in layout order (inserted lines interleaved at
+    /// their anchors, absorbed base lines omitted).
+    fn ordered_keys(&self) -> Vec<RowKey> {
+        let mut keys = Vec::new();
+        for anchor in 0..=self.base_lines.len() {
+            if let Some(extras) = self.inserted_before.get(&anchor) {
+                keys.extend(extras.iter().map(|e| RowKey::Extra { anchor, id: e.id }));
+            }
+            if anchor < self.base_lines.len() && !self.deleted_lines.contains(&anchor) {
+                keys.push(RowKey::Base(anchor));
+            }
+        }
+        keys
+    }
+
+    /// Previous visible editable row in layout order, if any.
+    pub fn prev_key(&self, key: RowKey) -> Option<RowKey> {
+        let keys = self.ordered_keys();
+        keys.iter()
+            .position(|k| *k == key)
+            .and_then(|pos| pos.checked_sub(1).and_then(|p| keys.get(p).copied()))
+    }
+
+    /// Next visible editable row in layout order, if any.
+    pub fn next_key(&self, key: RowKey) -> Option<RowKey> {
+        let keys = self.ordered_keys();
+        keys.iter()
+            .position(|k| *k == key)
+            .and_then(|pos| keys.get(pos.saturating_add(1)).copied())
     }
 }
 
@@ -180,5 +455,90 @@ impl AppState {
                 self.active_tab = Some(self.tabs.len().saturating_sub(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiffTab, RowKey};
+    use std::path::PathBuf;
+
+    fn tab_with_lines(count: usize) -> DiffTab {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = (0..count).map(|n| format!("line {n}")).collect();
+        tab
+    }
+
+    #[test]
+    fn neighbor_keys_skip_absorbed_lines() {
+        let mut tab = tab_with_lines(3);
+        tab.absorb_base(1);
+        assert_eq!(tab.prev_key(RowKey::Base(2)), Some(RowKey::Base(0)));
+        assert_eq!(tab.next_key(RowKey::Base(0)), Some(RowKey::Base(2)));
+        assert_eq!(tab.prev_key(RowKey::Base(0)), None);
+    }
+
+    #[test]
+    fn neighbor_keys_walk_through_inserted_lines() {
+        let mut tab = tab_with_lines(2);
+        let first = tab.insert_extra_at(1, 0, "a".to_string());
+        let second = tab.insert_extra_at(1, 1, "b".to_string());
+        let extra_first = RowKey::Extra {
+            anchor: 1,
+            id: first,
+        };
+        let extra_second = RowKey::Extra {
+            anchor: 1,
+            id: second,
+        };
+        assert_eq!(tab.prev_key(extra_first), Some(RowKey::Base(0)));
+        assert_eq!(tab.next_key(extra_first), Some(extra_second));
+        assert_eq!(tab.next_key(extra_second), Some(RowKey::Base(1)));
+        assert_eq!(tab.prev_key(RowKey::Base(1)), Some(extra_second));
+    }
+
+    #[test]
+    fn removing_last_extra_clears_anchor_and_dirty_flag() {
+        let mut tab = tab_with_lines(1);
+        assert!(!tab.is_dirty());
+        let id = tab.insert_extra_at(1, 0, "new".to_string());
+        assert!(tab.is_dirty());
+        assert_eq!(tab.row_text(RowKey::Extra { anchor: 1, id }), "new");
+        tab.remove_extra(1, id);
+        assert!(!tab.inserted_before.contains_key(&1));
+        assert!(!tab.is_dirty());
+    }
+
+    #[test]
+    fn sync_row_drops_override_matching_base() {
+        let mut tab = tab_with_lines(2);
+        tab.set_row_text(RowKey::Base(0), "changed");
+        tab.sync_row(RowKey::Base(0));
+        assert!(tab.is_dirty());
+        tab.set_row_text(RowKey::Base(0), "line 0");
+        tab.sync_row(RowKey::Base(0));
+        assert!(!tab.is_dirty());
+    }
+
+    #[test]
+    fn sync_row_ignores_crlf_ending_when_comparing() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["line 0\r".to_string()];
+        tab.set_row_text(RowKey::Base(0), "line 0");
+        tab.sync_row(RowKey::Base(0));
+        assert!(!tab.is_dirty());
+        tab.set_row_text(RowKey::Base(0), "edited");
+        tab.sync_row(RowKey::Base(0));
+        assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn empty_file_with_empty_diff_is_editable() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = Vec::new();
+        tab.diff_lines = Vec::new();
+        tab.diff_loaded = true;
+        tab.content_loaded = true;
+        assert!(tab.can_edit_inline());
     }
 }

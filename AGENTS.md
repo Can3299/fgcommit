@@ -28,7 +28,7 @@ The GUI needs a display server; verify logic via tests, do not try to launch the
 
 - **No `unwrap()` / `expect()` / `panic!()` in app code** (grep before finishing). `unwrap_or` / `unwrap_or_else` are fine. Tests may use `expect`.
 - **No `unwrap_or(None)`-style shortcuts on `JoinHandle`s** — match explicitly and log.
-- Diff streaming: always go through `git::diff::diff_lines_from` (bounded at `MAX_DIFF_LINES`, 3 context lines). Never load whole files except the capped editor path (`MAX_FILE_BYTES`).
+- Diff streaming: always go through `git::diff::diff_lines_from` (bounded at `MAX_DIFF_LINES`, full-context via `FULL_DIFF_CONTEXT` so the UI can collapse gaps client-side). Never load whole files except the capped editor path (`MAX_FILE_BYTES`).
 - `Message` and everything it carries must be `Clone + Debug` (holds across `Task::perform` + `spawn_blocking`).
 
 ## API quirks already hit (don't regress)

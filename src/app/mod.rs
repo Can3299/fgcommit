@@ -3,10 +3,13 @@
 pub mod state;
 pub mod styles;
 
-pub use state::{AppState, DiffTab, HistoricCommitView};
+pub use state::{AppState, DiffTab, HistoricCommitView, RowKey};
 
 use crate::git::{self, CommitDetails, CommitSummary, DiffLine, FileStatus};
 use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
+use iced::widget::text_editor::{
+    Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
+};
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Subscription, Task, Theme};
 use std::path::PathBuf;
@@ -38,28 +41,38 @@ pub enum Message {
     HistoryCommitClicked(String),
     HistoryFileClicked(PathBuf),
     BackToWorkingCopy,
-    // Tabs / editor
+    // Tabs / inline editor
     TabSelected(usize),
     TabClosed(usize),
-    ToggleEditor(usize),
-    FileEditorEdited(usize, iced::widget::text_editor::Action),
-    SaveFile(usize),
     ToggleDiffGap(usize, usize),
     ToggleHistoryDiffGap(PathBuf, usize),
+    ExpandAllGaps(usize),
+    CollapseAllGaps(usize),
+    RowAction(
+        usize,
+        crate::app::state::RowKey,
+        iced::widget::text_editor::Action,
+    ),
+    InlineAddLine(usize, usize),
+    RevertTabEdits(usize),
+    StageTab(usize),
+    UnstageTab(usize),
+    DiscardTab(usize),
+    SaveTab(usize),
     // Background results
     StatusLoaded(Result<Vec<FileStatus>, String>),
     HistoryLoaded(Result<Vec<CommitSummary>, String>),
     CommitDetailsLoaded(String, Result<CommitDetails, String>),
     HistoryFileDiffLoaded(String, PathBuf, Result<Vec<DiffLine>, String>),
     DiffLoaded(PathBuf, Result<Vec<DiffLine>, String>),
-    FileContentLoaded(usize, Result<String, String>),
+    FileContentLoaded(PathBuf, Result<String, String>),
     StageFinished(PathBuf, Result<(), String>),
     UnstageFinished(PathBuf, Result<(), String>),
     BulkStageFinished(Result<String, String>),
     CommitFinished(Result<String, String>),
     DiscardFinished(Result<(), String>),
     DiscardFileFinished(PathBuf, Result<(), String>),
-    SaveFinished(usize, Result<(), String>),
+    SaveFinished(PathBuf, String, Result<(), String>),
     // Misc
     Tick,
     DismissBanner,
@@ -96,16 +109,17 @@ fn diff_task_for(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
     )
 }
 
-fn file_content_task(repo_path: PathBuf, tab_index: usize, rel_path: PathBuf) -> Task<Message> {
+fn file_content_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
+    let msg_path = rel_path.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || git::load_file_content(&repo_path, &rel_path))
+            match tokio::task::spawn_blocking(move || git::load_text_content(&repo_path, &rel_path))
                 .await
             {
-                Ok(Ok(content)) => Message::FileContentLoaded(tab_index, Ok(content)),
-                Ok(Err(err)) => Message::FileContentLoaded(tab_index, Err(format!("{err:#}"))),
+                Ok(Ok(content)) => Message::FileContentLoaded(msg_path, Ok(content)),
+                Ok(Err(err)) => Message::FileContentLoaded(msg_path, Err(format!("{err:#}"))),
                 Err(err) => {
-                    Message::FileContentLoaded(tab_index, Err(format!("load task failed: {err}")))
+                    Message::FileContentLoaded(msg_path, Err(format!("load task failed: {err}")))
                 }
             }
         },
@@ -144,6 +158,180 @@ fn unstage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
         },
         |msg| msg,
     )
+}
+
+/// Whether a row cursor sits at the very start without a selection, i.e. a
+/// Backspace must merge the row upward instead of deleting a character.
+fn cursor_at_start(state: &AppState, tab_index: usize, key: RowKey) -> bool {
+    state
+        .tabs
+        .get(tab_index)
+        .and_then(|tab| tab.row_contents.get(&key))
+        .is_some_and(|content| {
+            let cursor = content.cursor();
+            cursor.position.line == 0 && cursor.position.column == 0 && cursor.selection.is_none()
+        })
+}
+
+/// Whether a row cursor sits at the very end without a selection, i.e. a
+/// Delete must merge the next row downward instead of deleting a character.
+///
+/// The end check is conservative (`>=`): cursor columns of exotic text may
+/// lag behind the char count, in which case Delete safely does nothing.
+fn cursor_at_end(state: &AppState, tab_index: usize, key: RowKey) -> bool {
+    state
+        .tabs
+        .get(tab_index)
+        .and_then(|tab| tab.row_contents.get(&key))
+        .is_some_and(|content| {
+            let cursor = content.cursor();
+            let len = content.line(0).map_or(0, |line| line.text.chars().count());
+            cursor.position.line == 0 && cursor.selection.is_none() && cursor.position.column >= len
+        })
+}
+
+/// Drop a row absorbed by a neighbor (its text was merged elsewhere).
+fn remove_row(tab: &mut DiffTab, key: RowKey) {
+    match key {
+        RowKey::Base(idx) => tab.absorb_base(idx),
+        RowKey::Extra { anchor, id } => tab.remove_extra(anchor, id),
+    }
+}
+
+/// Move every line after the first of a row editor into new inserted rows.
+///
+/// Keeps the single-line invariant after Enter (performed by the caller so
+/// the break happens at the real cursor) and after multi-line pastes. When
+/// `focus_new`, focus moves to the first created row.
+fn break_row(
+    state: &mut AppState,
+    tab_index: usize,
+    key: RowKey,
+    focus_new: bool,
+) -> Task<Message> {
+    let parts: Vec<String> = match state
+        .tabs
+        .get(tab_index)
+        .and_then(|tab| tab.row_contents.get(&key))
+    {
+        Some(content) => content.lines().map(|line| line.text.into_owned()).collect(),
+        None => return Task::none(),
+    };
+    let Some((first, rest)) = parts.split_first() else {
+        return Task::none();
+    };
+    if rest.is_empty() {
+        if let Some(tab) = state.tabs.get_mut(tab_index) {
+            tab.sync_row(key);
+        }
+        return Task::none();
+    }
+    let Some(tab) = state.tabs.get_mut(tab_index) else {
+        return Task::none();
+    };
+    let inserted_total: usize = tab.inserted_before.values().map(Vec::len).sum();
+    if inserted_total.saturating_add(rest.len()) > crate::git::diff::MAX_DIFF_LINES {
+        state.error = Some("Too many inserted lines.".to_string());
+        // Roll the break back so the editor matches the model.
+        tab.build_contents();
+        return Task::none();
+    }
+    tab.set_row_text(key, first);
+    tab.sync_row(key);
+    let (anchor, start_pos) = match key {
+        RowKey::Base(idx) => (idx.saturating_add(1).min(tab.base_lines.len()), 0),
+        RowKey::Extra { anchor, id } => {
+            let pos = tab.inserted_before.get(&anchor).map_or(0, |extras| {
+                extras
+                    .iter()
+                    .position(|e| e.id == id)
+                    .map_or(extras.len(), |i| i.saturating_add(1))
+            });
+            (anchor, pos)
+        }
+    };
+    let mut first_id = None;
+    for (offset, line) in rest.iter().enumerate() {
+        let id = tab.insert_extra_at(anchor, start_pos.saturating_add(offset), line.clone());
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
+    }
+    match (focus_new, first_id) {
+        (true, Some(id)) => iced::widget::operation::focus(diff_viewer::row_widget_id(
+            tab_index,
+            RowKey::Extra { anchor, id },
+        )),
+        _ => Task::none(),
+    }
+}
+
+/// Backspace at a row start: merge the row into the previous visible row.
+///
+/// The current text is appended to its neighbor, so nothing typed is lost;
+/// an empty line simply vanishes, like in a normal text editor.
+fn merge_up(state: &mut AppState, tab_index: usize, key: RowKey) -> Task<Message> {
+    let current = match state.tabs.get(tab_index) {
+        Some(tab) => tab.row_text(key),
+        None => return Task::none(),
+    };
+    let prev = state.tabs.get(tab_index).and_then(|tab| tab.prev_key(key));
+    let Some(prev_key) = prev else {
+        // First row: only an empty row can go away.
+        if current.is_empty()
+            && let Some(tab) = state.tabs.get_mut(tab_index)
+        {
+            remove_row(tab, key);
+        }
+        return Task::none();
+    };
+    let Some(tab) = state.tabs.get_mut(tab_index) else {
+        return Task::none();
+    };
+    let prev_text = tab.row_text(prev_key);
+    let junction = prev_text.chars().count();
+    let combined = format!("{prev_text}{current}");
+    if let Some(content) = tab.row_contents.get_mut(&prev_key) {
+        *content = iced::widget::text_editor::Content::with_text(&combined);
+        content.move_to(EditorCursor {
+            position: EditorPosition {
+                line: 0,
+                column: junction,
+            },
+            selection: None,
+        });
+    }
+    remove_row(tab, key);
+    tab.sync_row(prev_key);
+    iced::widget::operation::focus(diff_viewer::row_widget_id(tab_index, prev_key))
+}
+
+/// Delete at a row end: merge the next visible row into the current one.
+fn merge_down(state: &mut AppState, tab_index: usize, key: RowKey) -> Task<Message> {
+    let next = state.tabs.get(tab_index).and_then(|tab| tab.next_key(key));
+    let Some(next_key) = next else {
+        return Task::none();
+    };
+    let Some(tab) = state.tabs.get_mut(tab_index) else {
+        return Task::none();
+    };
+    let current = tab.row_text(key);
+    let junction = current.chars().count();
+    let following = tab.row_text(next_key);
+    let combined = format!("{current}{following}");
+    if let Some(content) = tab.row_contents.get_mut(&key) {
+        *content = iced::widget::text_editor::Content::with_text(&combined);
+        content.move_to(EditorCursor {
+            position: EditorPosition {
+                line: 0,
+                column: junction,
+            },
+            selection: None,
+        });
+    }
+    remove_row(tab, next_key);
+    tab.sync_row(key);
+    Task::none()
 }
 
 fn discard_file_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
@@ -373,11 +561,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
                 }
             }
-            tasks.push(file_content_task(
-                state.repo_path.clone(),
-                state.tabs.len(),
-                path,
-            ));
+            tasks.push(file_content_task(state.repo_path.clone(), path));
             state.tabs.push(tab);
             state.active_tab = Some(state.tabs.len().saturating_sub(1));
             Task::batch(tasks)
@@ -434,6 +618,11 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             match result {
                 Ok(()) => {
                     state.diff_cache.remove(&path);
+                    if let Some(tab) = state.find_tab(&path).and_then(|i| state.tabs.get_mut(i)) {
+                        // The workdir content changed on disk; drop staged
+                        // edits so the reload below rebuilds a clean model.
+                        tab.clear_edits();
+                    }
                     state.info = Some(format!("Discarded {}.", path.display()));
                     log::warn!(
                         "discarded {} in {}",
@@ -442,7 +631,8 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     );
                     let mut tasks = vec![status_task(state.repo_path.clone())];
                     if state.find_tab(&path).is_some() {
-                        tasks.push(diff_task_for(state.repo_path.clone(), path));
+                        tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
+                        tasks.push(file_content_task(state.repo_path.clone(), path));
                     }
                     Task::batch(tasks)
                 }
@@ -691,7 +881,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     {
                         tab.diff_lines = lines;
                         tab.diff_loaded = true;
-                        tab.expanded_gaps.clear();
+                        if tab.is_dirty() {
+                            // Never shift anchors under unsaved edits.
+                            tab.stale_model = true;
+                        } else if tab.content_loaded && tab.content_error.is_none() {
+                            tab.rebuild_model();
+                        }
                     }
                 }
                 Err(err) => {
@@ -708,38 +903,31 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::FileContentLoaded(tab_index, result) => {
+        Message::FileContentLoaded(path, result) => {
+            // Path-based lookup: tab indexes may have shifted while loading.
+            let tab_index = state.find_tab(&path);
             match result {
                 Ok(content) => {
-                    if let Some(tab) = state.tabs.get_mut(tab_index) {
-                        tab.editor = iced::widget::text_editor::Content::with_text(&content);
-                        tab.editor_dirty = false;
+                    if let Some(tab) = tab_index.and_then(|i| state.tabs.get_mut(i)) {
+                        let (lines, final_newline) = git::split_content_lines(&content);
+                        tab.base_lines = lines;
+                        tab.final_newline = final_newline;
                         tab.content_loaded = true;
+                        tab.content_error = None;
+                        if tab.diff_loaded && !tab.is_dirty() {
+                            tab.rebuild_model();
+                        }
                     }
                 }
                 Err(err) => {
-                    state.error = Some(err);
-                    if let Some(tab) = state.tabs.get_mut(tab_index) {
+                    // Expected read-only cases (binary, too large, unreadable)
+                    // are already explained by the tab status line, so keep
+                    // them out of the global error banner.
+                    if let Some(tab) = tab_index.and_then(|i| state.tabs.get_mut(i)) {
                         tab.content_loaded = true;
+                        tab.content_error = Some(err);
                     }
                 }
-            }
-            Task::none()
-        }
-        Message::ToggleEditor(tab_index) => {
-            let mut task = Task::none();
-            if let Some(tab) = state.tabs.get_mut(tab_index) {
-                tab.editor_visible = !tab.editor_visible;
-                if tab.editor_visible && !tab.content_loaded {
-                    task = file_content_task(state.repo_path.clone(), tab_index, tab.path.clone());
-                }
-            }
-            task
-        }
-        Message::FileEditorEdited(tab_index, action) => {
-            if let Some(tab) = state.tabs.get_mut(tab_index) {
-                tab.editor.perform(action);
-                tab.editor_dirty = true;
             }
             Task::none()
         }
@@ -770,14 +958,177 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::SaveFile(tab_index) => {
-            let (path, content) = match state.tabs.get(tab_index) {
-                Some(tab) => (tab.path.clone(), tab.editor.text()),
+        Message::RowAction(tab_index, key, action) => {
+            // Freeze editing while a background task runs so a save snapshot
+            // cannot race in-flight keystrokes.
+            if state.busy {
+                return Task::none();
+            }
+            let editable = state
+                .tabs
+                .get(tab_index)
+                .is_some_and(|tab| tab.can_edit_inline() && tab.row_contents.contains_key(&key));
+            if !editable {
+                return Task::none();
+            }
+            match action {
+                EditorAction::Edit(EditorEdit::Enter) => {
+                    if let Some(tab) = state.tabs.get_mut(tab_index)
+                        && let Some(content) = tab.row_contents.get_mut(&key)
+                    {
+                        // Let the editor break the line at the real cursor,
+                        // then move the trailing part into a new row below.
+                        content.perform(EditorAction::Edit(EditorEdit::Enter));
+                    }
+                    break_row(state, tab_index, key, true)
+                }
+                EditorAction::Edit(EditorEdit::Backspace)
+                    if cursor_at_start(state, tab_index, key) =>
+                {
+                    merge_up(state, tab_index, key)
+                }
+                EditorAction::Edit(EditorEdit::Delete) if cursor_at_end(state, tab_index, key) => {
+                    merge_down(state, tab_index, key)
+                }
+                other => {
+                    if let Some(tab) = state.tabs.get_mut(tab_index)
+                        && let Some(content) = tab.row_contents.get_mut(&key)
+                    {
+                        content.perform(other);
+                    }
+                    // Pastes may introduce line breaks; normalize them into rows.
+                    break_row(state, tab_index, key, false)
+                }
+            }
+        }
+        Message::InlineAddLine(tab_index, anchor) => {
+            if state.busy {
+                return Task::none();
+            }
+            let Some(tab) = state.tabs.get_mut(tab_index) else {
+                return Task::none();
+            };
+            if !tab.can_edit_inline() {
+                return Task::none();
+            }
+            let clamped = anchor.min(tab.base_lines.len());
+            let inserted_total: usize = tab.inserted_before.values().map(Vec::len).sum();
+            if inserted_total >= crate::git::diff::MAX_DIFF_LINES {
+                state.error = Some("Too many inserted lines.".to_string());
+                return Task::none();
+            }
+            let pos = tab.inserted_before.get(&clamped).map_or(0, Vec::len);
+            let id = tab.insert_extra_at(clamped, pos, String::new());
+            iced::widget::operation::focus(crate::ui::diff_viewer::row_widget_id(
+                tab_index,
+                crate::app::state::RowKey::Extra {
+                    anchor: clamped,
+                    id,
+                },
+            ))
+        }
+        Message::RevertTabEdits(tab_index) => {
+            if let Some(tab) = state.tabs.get_mut(tab_index) {
+                tab.clear_edits();
+                state.info = Some("Inline edits reverted.".to_string());
+            }
+            Task::none()
+        }
+        Message::ExpandAllGaps(tab_index) => {
+            if let Some(tab) = state.tabs.get_mut(tab_index) {
+                // Count gaps against a fully collapsed layout so already
+                // expanded gaps are included in the total.
+                tab.expanded_gaps.clear();
+                let count = crate::ui::diff_viewer::build_inline_items(tab)
+                    .iter()
+                    .filter(|i| matches!(i, crate::ui::diff_viewer::InlineItem::Gap { .. }))
+                    .count();
+                tab.expanded_gaps = (0..count).collect();
+            }
+            Task::none()
+        }
+        Message::CollapseAllGaps(tab_index) => {
+            if let Some(tab) = state.tabs.get_mut(tab_index) {
+                tab.expanded_gaps.clear();
+            }
+            Task::none()
+        }
+        Message::StageTab(tab_index) => {
+            let path = match state.tabs.get(tab_index) {
+                Some(tab) => tab.path.clone(),
+                None => return Task::none(),
+            };
+            if state.tabs.get(tab_index).is_some_and(|t| t.is_dirty()) {
+                state.info = Some("Save changes before staging.".to_string());
+                return Task::none();
+            }
+            state.selected_commit = None;
+            state.pending_discard = None;
+            state.busy = true;
+            state.error = None;
+            stage_task(state.repo_path.clone(), path)
+        }
+        Message::UnstageTab(tab_index) => {
+            let path = match state.tabs.get(tab_index) {
+                Some(tab) => tab.path.clone(),
+                None => return Task::none(),
+            };
+            state.selected_commit = None;
+            state.pending_discard = None;
+            state.busy = true;
+            state.error = None;
+            unstage_task(state.repo_path.clone(), path)
+        }
+        Message::DiscardTab(tab_index) => {
+            state.selected_commit = None;
+            let path = match state.tabs.get(tab_index) {
+                Some(tab) => tab.path.clone(),
+                None => return Task::none(),
+            };
+            let armed = state.pending_discard.as_ref().is_some_and(|p| p == &path);
+            if !armed {
+                state.pending_discard = Some(path.clone());
+                state.info = Some(format!(
+                    "Press discard again to confirm discarding {}.",
+                    path.display()
+                ));
+                return Task::none();
+            }
+            state.pending_discard = None;
+            state.busy = true;
+            state.error = None;
+            state.info = None;
+            discard_file_task(state.repo_path.clone(), path)
+        }
+        Message::SaveTab(tab_index) => {
+            let content = match state.tabs.get(tab_index) {
+                Some(tab) if tab.can_edit_inline() && tab.is_dirty() => {
+                    let inserted: std::collections::HashMap<usize, Vec<String>> = tab
+                        .inserted_before
+                        .iter()
+                        .map(|(anchor, extras)| {
+                            (*anchor, extras.iter().map(|e| e.text.clone()).collect())
+                        })
+                        .collect();
+                    git::render_inline_save(
+                        &tab.base_lines,
+                        &tab.line_overrides,
+                        &tab.deleted_lines,
+                        &inserted,
+                        tab.final_newline,
+                    )
+                }
+                _ => return Task::none(),
+            };
+            let path = match state.tabs.get(tab_index) {
+                Some(tab) => tab.path.clone(),
                 None => return Task::none(),
             };
             state.busy = true;
             state.error = None;
             let repo = state.repo_path.clone();
+            let msg_path = path.clone();
+            let saved = content.clone();
             Task::perform(
                 async move {
                     let outcome = tokio::task::spawn_blocking(move || {
@@ -785,31 +1136,36 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     })
                     .await;
                     match outcome {
-                        Ok(Ok(())) => Message::SaveFinished(tab_index, Ok(())),
-                        Ok(Err(err)) => Message::SaveFinished(tab_index, Err(format!("{err:#}"))),
-                        Err(err) => {
-                            Message::SaveFinished(tab_index, Err(format!("save failed: {err}")))
+                        Ok(Ok(())) => Message::SaveFinished(msg_path, saved, Ok(())),
+                        Ok(Err(err)) => {
+                            Message::SaveFinished(msg_path, String::new(), Err(format!("{err:#}")))
                         }
+                        Err(err) => Message::SaveFinished(
+                            msg_path,
+                            String::new(),
+                            Err(format!("save failed: {err}")),
+                        ),
                     }
                 },
                 |msg| msg,
             )
         }
-        Message::SaveFinished(tab_index, result) => {
+        Message::SaveFinished(path, saved, result) => {
             state.busy = false;
             match result {
                 Ok(()) => {
-                    if let Some(tab) = state.tabs.get_mut(tab_index) {
-                        tab.editor_dirty = false;
-                        let path = tab.path.clone();
+                    if let Some(tab) = state.find_tab(&path).and_then(|i| state.tabs.get_mut(i)) {
+                        let (lines, final_newline) = git::split_content_lines(&saved);
+                        tab.base_lines = lines;
+                        tab.final_newline = final_newline;
+                        tab.clear_edits();
                         state.diff_cache.remove(&path);
                         state.info = Some("File saved.".to_string());
-                        return Task::batch(vec![
-                            diff_task_for(state.repo_path.clone(), path.clone()),
-                            status_task(state.repo_path.clone()),
-                        ]);
                     }
-                    Task::none()
+                    Task::batch(vec![
+                        diff_task_for(state.repo_path.clone(), path.clone()),
+                        status_task(state.repo_path.clone()),
+                    ])
                 }
                 Err(err) => {
                     state.error = Some(err);
@@ -1023,7 +1379,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let right: Element<'_, Message> = match &state.selected_commit {
         Some(selected) => commit_detail::view(selected, state.busy),
-        None => diff_viewer::view(&state.tabs, state.active_tab, state.busy),
+        None => diff_viewer::view(
+            &state.tabs,
+            state.active_tab,
+            &state.files,
+            state.busy,
+            state.pending_discard.as_deref(),
+        ),
     };
 
     page = page.push(row![left, right].spacing(6).height(Fill));
