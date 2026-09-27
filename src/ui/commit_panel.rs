@@ -44,7 +44,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
     .color(styles::text_muted());
 
     let buttons = row![commit_button, discard_button, staged_hint]
-        .spacing(10)
+        .spacing(5)
         .align_y(iced::Alignment::Center);
 
     container(
@@ -56,7 +56,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
             body_editor,
             buttons,
         ]
-        .spacing(10),
+        .spacing(5),
     )
     .padding(14)
     .width(Fill)

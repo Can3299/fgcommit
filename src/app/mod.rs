@@ -1333,7 +1333,7 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
             open,
             status
         ]
-        .spacing(10)
+        .spacing(5)
         .align_y(iced::Alignment::Center),
     )
     .padding([10, 14])
@@ -1358,7 +1358,7 @@ fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
                 .on_press(Message::DismissToast)
                 .padding([4, 10]),
         ]
-        .spacing(6)
+        .spacing(3)
     } else {
         row![
             button(text("Dismiss").size(12))
@@ -1368,7 +1368,7 @@ fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
     };
     let pill = container(
         row![text(toast.text.clone()).size(13), actions]
-            .spacing(12)
+            .spacing(6)
             .align_y(iced::Alignment::Center),
     )
     .padding([10, 18])
@@ -1389,19 +1389,44 @@ fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
 }
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
-    let mut page = column![repo_bar(state)].spacing(6);
+    // Shared layout metrics so the left and right panes stay symmetric:
+    // equal outer padding, equal gap between panes and equal gaps between
+    // stacked sections.
+    const OUTER_PADDING: f32 = 6.0;
+    const PANE_GAP: f32 = 6.0;
+    const SECTION_GAP: f32 = 6.0;
+    const SCROLL_GAP: f32 = 4.0;
+    const LEFT_PANE_WIDTH: f32 = 400.0;
+
+    let mut page = column![repo_bar(state)].spacing(PANE_GAP);
 
     // The whole left column scrolls as one page: commit panel, Changes
     // and History stay reachable together without nested scroll areas.
-    let left = scrollable(
-        column![
-            commit_panel::view(state),
-            file_list::view(&state.files, state.busy, state.pending_discard.as_deref()),
-            history_panel::view(state),
-        ]
-        .spacing(6)
-        .width(430),
+    // The scrollbar is embedded (takes layout space beside the cards with
+    // a gap) instead of floating over them, so card corner radii on the
+    // right edge stay fully visible and the left pane mirrors the right.
+    let left = container(
+        scrollable(
+            column![
+                commit_panel::view(state),
+                file_list::view(&state.files, state.busy, state.pending_discard.as_deref()),
+                history_panel::view(state),
+            ]
+            .spacing(SECTION_GAP)
+            .width(Fill),
+        )
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(10)
+                .margin(1)
+                .scroller_width(6),
+        ))
+        .spacing(SCROLL_GAP)
+        .style(styles::scrollable_style)
+        .height(Fill)
+        .width(Fill),
     )
+    .width(LEFT_PANE_WIDTH)
     .height(Fill);
 
     let right: Element<'_, Message> = match &state.selected_commit {
@@ -1415,9 +1440,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         ),
     };
 
-    page = page.push(row![left, right].spacing(6).height(Fill));
+    page = page.push(row![left, right].spacing(PANE_GAP).height(Fill));
 
-    let base: Element<'_, Message> = container(page).padding(8).width(Fill).height(Fill).into();
+    let base: Element<'_, Message> = container(page)
+        .padding(OUTER_PADDING)
+        .width(Fill)
+        .height(Fill)
+        .into();
     match toast_overlay(state) {
         Some(overlay) => stack![base, overlay].width(Fill).height(Fill).into(),
         None => base,

@@ -5,6 +5,7 @@
 //! accent. Widget styles are derived from the theme defaults and only
 //! override what is needed, so they keep working across theme tweaks.
 
+use iced::widget::scrollable as iced_scrollable;
 use iced::widget::{button, container, text_editor, text_input};
 use iced::{Background, Border, Color, Theme};
 
@@ -96,6 +97,43 @@ pub fn card(theme: &Theme) -> container::Style {
     style.border = rounded_border(12.0);
     style.text_color = Some(text_primary());
     style
+}
+
+/// Subtle dark scrollbars shared by every scrollable pane.
+///
+/// Transparent rails with a soft thumb keep the scrollbar visible without
+/// stealing visual weight, and the thumb brightens on hover/drag for
+/// feedback. Used together with an embedded scrollbar
+/// (`Scrollbar::spacing`) so the bar takes layout space instead of floating
+/// over card corners.
+pub fn scrollable_style(theme: &Theme, status: iced_scrollable::Status) -> iced_scrollable::Style {
+    let mut base = iced_scrollable::default(theme, status);
+    let hovered_or_dragged = match status {
+        iced_scrollable::Status::Active { .. } => false,
+        iced_scrollable::Status::Hovered { .. } | iced_scrollable::Status::Dragged { .. } => true,
+    };
+    let thumb: Color = if hovered_or_dragged {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.28)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+    };
+    let rail = iced_scrollable::Rail {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+        border: Border {
+            radius: 5.0.into(),
+            ..Default::default()
+        },
+        scroller: iced_scrollable::Scroller {
+            background: Background::Color(thumb),
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+        },
+    };
+    base.vertical_rail = rail;
+    base.horizontal_rail = rail;
+    base
 }
 
 /// Subtle row background for file entries.

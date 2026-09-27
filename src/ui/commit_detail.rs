@@ -31,7 +31,7 @@ fn historic_file_row(file: &crate::git::HistoricFile, open: bool) -> Element<'_,
 
     container(
         row![badge, name_button]
-            .spacing(8)
+            .spacing(4)
             .align_y(iced::Alignment::Center),
     )
     .padding([6, 8])
@@ -58,7 +58,7 @@ pub fn view(selected: &HistoricCommitView, _busy: bool) -> Element<'_, Message> 
         .size(11)
         .color(styles::text_muted());
 
-    let mut content = column![row![back].spacing(0), id_badge, title, meta,].spacing(8);
+    let mut content = column![row![back].spacing(0), id_badge, title, meta,].spacing(4);
 
     if !summary.body.is_empty() {
         content = content.push(
@@ -81,7 +81,7 @@ pub fn view(selected: &HistoricCommitView, _busy: bool) -> Element<'_, Message> 
                 .color(styles::text_muted()),
         );
     } else {
-        let mut list = column![].spacing(4);
+        let mut list = column![].spacing(2);
         for file in selected.details.files.iter() {
             let is_open = selected.open_file.as_ref() == Some(&file.path);
             list = list.push(historic_file_row(file, is_open));
@@ -101,7 +101,7 @@ pub fn view(selected: &HistoricCommitView, _busy: bool) -> Element<'_, Message> 
         } else {
             match selected.file_diffs.get(open_path) {
                 Some(lines) if !lines.is_empty() => {
-                    let mut diff_lines = column![].spacing(2);
+                    let mut diff_lines = column![].spacing(1);
                     let empty_gaps = std::collections::HashSet::new();
                     let expanded = selected.expanded_gaps.get(open_path).unwrap_or(&empty_gaps);
                     for item in collapse_diff_lines(lines, expanded) {
@@ -141,10 +141,21 @@ pub fn view(selected: &HistoricCommitView, _busy: bool) -> Element<'_, Message> 
         }
     }
 
-    container(scrollable(content.spacing(10)).height(Fill))
-        .padding(14)
-        .width(Fill)
-        .height(Fill)
-        .style(styles::card)
-        .into()
+    container(
+        scrollable(content.spacing(5))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(10)
+                    .margin(1)
+                    .scroller_width(6),
+            ))
+            .spacing(4)
+            .style(styles::scrollable_style)
+            .height(Fill),
+    )
+    .padding(14)
+    .width(Fill)
+    .height(Fill)
+    .style(styles::card)
+    .into()
 }

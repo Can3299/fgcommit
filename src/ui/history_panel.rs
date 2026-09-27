@@ -48,8 +48,8 @@ fn history_row(commit: &CommitSummary, selected: bool) -> Element<'_, Message> {
     .size(11)
     .color(styles::text_muted());
 
-    let content = row![badge, column![title, meta].spacing(2)]
-        .spacing(8)
+    let content = row![badge, column![title, meta].spacing(1)]
+        .spacing(4)
         .align_y(iced::Alignment::Center);
 
     let style = if selected {
@@ -77,7 +77,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
             .color(styles::text_primary()),
         refresh,
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(iced::Alignment::Center);
 
     let selected_oid: Option<&str> = state
@@ -85,17 +85,17 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
         .as_ref()
         .map(|selected| selected.oid());
 
-    let mut body = column![header].spacing(10);
+    let mut body = column![header].spacing(4);
 
     if state.history.is_empty() {
         body = body.push(
             container(text("No commits yet.").size(13).color(styles::text_muted()))
-                .padding(14)
+                .padding(12)
                 .width(Fill)
                 .style(styles::row_card),
         );
     } else {
-        let mut list = column![].spacing(4);
+        let mut list = column![].spacing(2);
         for commit in state.history.iter() {
             let is_selected = selected_oid == Some(commit.id.as_str());
             list = list.push(history_row(commit, is_selected));
@@ -110,7 +110,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
     }
 
     container(body)
-        .padding(14)
+        .padding(12)
         .width(Fill)
         .style(styles::card)
         .into()

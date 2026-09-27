@@ -50,7 +50,7 @@ fn file_row(
         .width(Fill);
     let name_cell = container(name_button).width(Fill).clip(true);
 
-    let mut actions = row![].spacing(4);
+    let mut actions = row![].spacing(2);
     if file.unstaged {
         let stage = button(text(STAGE_ICON).size(14))
             .style(styles::icon_button)
@@ -91,7 +91,7 @@ fn file_row(
 
     container(
         row![badge, staged_marker, name_cell, actions]
-            .spacing(8)
+            .spacing(4)
             .width(Fill)
             .align_y(iced::Alignment::Center),
     )
@@ -131,7 +131,7 @@ pub fn view<'a>(
         stage_all,
         unstage_all,
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(iced::Alignment::Center);
 
     if files.is_empty() {
@@ -142,19 +142,19 @@ pub fn view<'a>(
                     .size(13)
                     .color(styles::text_muted())
             )
-            .padding(14)
+            .padding(12)
             .width(Fill)
             .style(styles::row_card),
         ]
-        .spacing(10);
+        .spacing(4);
         return container(empty)
-            .padding(14)
+            .padding(12)
             .width(Fill)
             .style(styles::card)
             .into();
     }
 
-    let mut list = column![].spacing(4);
+    let mut list = column![].spacing(2);
     for (index, file) in files.iter().enumerate() {
         let discard_armed = match pending_discard {
             Some(pending) => pending == file.path,
@@ -165,10 +165,10 @@ pub fn view<'a>(
 
     // No internal scrollable: the whole left column scrolls as one page,
     // so Changes and History stay visible together while scrolling.
-    let body = column![header, list].spacing(10);
+    let body = column![header, list].spacing(4);
 
     container(body)
-        .padding(14)
+        .padding(12)
         .width(Fill)
         .style(styles::card)
         .into()

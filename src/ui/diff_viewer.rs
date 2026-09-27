@@ -197,7 +197,7 @@ pub fn gap_row(
             .color(styles::status_color(crate::git::FileChangeKind::Renamed)),
         text(label).size(12).color(styles::text_primary()),
     ]
-    .spacing(8);
+    .spacing(4);
     button(content)
         .style(styles::hunk_gap_button)
         .on_press(toggle)
@@ -238,7 +238,7 @@ pub(crate) fn diff_row(line: &DiffLine) -> Element<'_, Message> {
         text(sign_of(line.kind)).size(12).color(sign_color),
         text(&line.content).size(12).color(code_color),
     ]
-    .spacing(8);
+    .spacing(4);
 
     match background_of(&tone) {
         Some(background) => container(content)
@@ -449,7 +449,7 @@ fn editable_file_row(tab: &DiffTab, tab_index: usize, base_idx: usize) -> Elemen
         text(sign).size(12).color(sign_color),
         container(row_editor(tab_index, RowKey::Base(base_idx), content)).width(Fill),
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(iced::Alignment::Center);
 
     if added {
@@ -481,7 +481,7 @@ fn readonly_file_row(tab: &DiffTab, base_idx: usize) -> Element<'_, Message> {
         text(sign).size(12).color(sign_color),
         text(value).size(12).color(styles::text_primary()),
     ]
-    .spacing(8);
+    .spacing(4);
 
     if added {
         container(content)
@@ -510,7 +510,7 @@ fn editable_extra_row(
             .color(styles::status_color(crate::git::FileChangeKind::Added)),
         container(row_editor(tab_index, key, content)).width(Fill),
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(iced::Alignment::Center);
 
     container(content)
@@ -532,7 +532,7 @@ fn removed_anchor_row(line: &DiffLine) -> Element<'_, Message> {
             .color(styles::status_color(crate::git::FileChangeKind::Deleted)),
         text(&line.content).size(12).color(styles::text_primary()),
     ]
-    .spacing(8);
+    .spacing(4);
     container(content)
         .padding([2, 8])
         .width(Fill)
@@ -550,7 +550,7 @@ fn hunk_anchor_row(line: &DiffLine) -> Element<'_, Message> {
             .color(styles::status_color(crate::git::FileChangeKind::Renamed)),
         text(&line.content).size(12).color(styles::text_muted()),
     ]
-    .spacing(8);
+    .spacing(4);
     container(content)
         .padding([2, 8])
         .width(Fill)
@@ -569,7 +569,7 @@ fn tab_bar(tabs: &[DiffTab], active: Option<usize>) -> Element<'_, Message> {
         .padding(10)
         .into();
     }
-    let mut bar = row![].spacing(6);
+    let mut bar = row![].spacing(3);
     for (index, tab) in tabs.iter().enumerate() {
         let is_active = Some(index) == active;
         let label = if is_active {
@@ -591,15 +591,19 @@ fn tab_bar(tabs: &[DiffTab], active: Option<usize>) -> Element<'_, Message> {
             .on_press(Message::TabClosed(index))
             .padding([6, 9]);
         bar = bar.push(
-            container(row![select, close].spacing(2))
+            container(row![select, close].spacing(1))
                 .padding(0)
                 .style(styles::row_card),
         );
     }
     scrollable(bar)
         .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::default(),
+            scrollable::Scrollbar::new()
+                .width(8)
+                .margin(1)
+                .scroller_width(6),
         ))
+        .style(styles::scrollable_style)
         .into()
 }
 
@@ -627,7 +631,7 @@ fn toolbar(
     let path_label = text(tab.path.to_string_lossy().into_owned())
         .size(13)
         .color(styles::text_primary());
-    let mut actions = row![].spacing(4).align_y(iced::Alignment::Center);
+    let mut actions = row![].spacing(2).align_y(iced::Alignment::Center);
 
     let expand_tip = if all_expanded {
         "Collapse all"
@@ -697,7 +701,7 @@ fn toolbar(
     actions = actions.push(with_tooltip(save.into(), save_tip));
 
     row![marker, path_label, actions]
-        .spacing(8)
+        .spacing(2)
         .align_y(iced::Alignment::Center)
         .into()
 }
@@ -739,7 +743,7 @@ fn status_line(
             .on_press(Message::RevertTabEdits(tab_index))
             .padding([4, 10]);
         row![text(label).size(12).color(styles::text_muted()), revert,]
-            .spacing(10)
+            .spacing(5)
             .align_y(iced::Alignment::Center)
             .into()
     } else {
@@ -781,7 +785,7 @@ fn active_tab_view(
         gap_count,
         all_expanded,
     );
-    let mut content = column![bar, status_line(tab, tab_index, editable, busy)].spacing(6);
+    let mut content = column![bar, status_line(tab, tab_index, editable, busy)].spacing(3);
 
     if !tab.diff_loaded || !tab.content_loaded {
         content = content.push(text("Loading diff...").size(13).color(styles::text_muted()));
@@ -801,7 +805,7 @@ fn active_tab_view(
                 .color(styles::text_muted()),
         );
     } else {
-        let mut lines = column![].spacing(2);
+        let mut lines = column![].spacing(1);
         for item in &items {
             match item {
                 InlineItem::Hunk { anchor, pos } => {
@@ -839,7 +843,18 @@ fn active_tab_view(
                 }
             }
         }
-        content = content.push(scrollable(lines).height(Fill).spacing(2));
+        content = content.push(
+            scrollable(lines)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(10)
+                        .margin(1)
+                        .scroller_width(6),
+                ))
+                .spacing(4)
+                .style(styles::scrollable_style)
+                .height(Fill),
+        );
         if editable && !busy {
             let add = button(text(format!("{ADD_LINE_ICON} Add line")).size(12))
                 .style(styles::soft_button)
@@ -885,8 +900,7 @@ pub fn view<'a>(
         .into(),
     };
 
-    container(column![bar, body].spacing(10))
-        .padding(6)
+    container(column![bar, body].spacing(6))
         .width(Fill)
         .height(Fill)
         .into()
