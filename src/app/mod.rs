@@ -40,6 +40,8 @@ pub enum Message {
     LoadMoreHistory,
     HistoryCommitClicked(String),
     HistoryFileClicked(PathBuf),
+    HistoryTabSelected(usize),
+    HistoryTabClosed(usize),
     BackToWorkingCopy,
     // Tabs / inline editor
     TabSelected(usize),
@@ -485,7 +487,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CommitPressed => {
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             if !state.can_commit() {
                 return show_error(
@@ -524,7 +526,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.diff_cache.clear();
                     state.tabs.clear();
                     state.active_tab = None;
-                    state.selected_commit = None;
+                    state.show_working_copy();
                     let expiry = show_success(state, format!("Committed {short}"));
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
@@ -582,7 +584,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::FileClicked(index) => {
             // Working-copy interaction always returns to the working-copy
             // pane when a historic commit is open.
-            state.selected_commit = None;
+            state.show_working_copy();
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -609,7 +611,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::batch(tasks)
         }
         Message::StageFile(index) => {
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
@@ -620,7 +622,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             stage_task(state.repo_path.clone(), path)
         }
         Message::UnstageFile(index) => {
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
@@ -631,7 +633,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             unstage_task(state.repo_path.clone(), path)
         }
         Message::DiscardFile(index) => {
-            state.selected_commit = None;
+            state.show_working_copy();
             let path = match state.files.get(index) {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
@@ -684,7 +686,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::StageAll => {
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             state.busy = true;
             state.clear_toast();
@@ -707,7 +709,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             )
         }
         Message::UnstageAll => {
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             state.busy = true;
             state.clear_toast();
@@ -790,14 +792,21 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::HistoryCommitClicked(oid) => {
+            // Reuse an already open tab when possible.
+            if let Some(index) = state.find_history_tab(&oid) {
+                state.active_history_tab = Some(index);
+                return Task::none();
+            }
             if let Some(cached) = state.history_cache.get(&oid) {
-                state.selected_commit = Some(HistoricCommitView {
+                let view = HistoricCommitView {
                     details: cached.details.clone(),
                     open_file: cached.open_file.clone(),
                     file_diffs: cached.file_diffs.clone(),
                     loading_diff: false,
                     expanded_gaps: cached.expanded_gaps.clone(),
-                });
+                };
+                state.history_tabs.push(view);
+                state.active_history_tab = Some(state.history_tabs.len().saturating_sub(1));
                 return Task::none();
             }
             state.busy = true;
@@ -813,24 +822,29 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     }
                     state
                         .history_cache
-                        .insert(oid, HistoricCommitView::new(details.clone()));
-                    state.selected_commit = Some(HistoricCommitView::new(details));
+                        .insert(oid.clone(), HistoricCommitView::new(details.clone()));
+                    // A second click may have opened the tab while loading.
+                    if let Some(index) = state.find_history_tab(&oid) {
+                        state.active_history_tab = Some(index);
+                    } else {
+                        state.history_tabs.push(HistoricCommitView::new(details));
+                        state.active_history_tab = Some(state.history_tabs.len().saturating_sub(1));
+                    }
                     Task::none()
                 }
                 Err(err) => show_error(state, err),
             }
         }
         Message::HistoryFileClicked(path) => {
-            let oid = match state.selected_commit.as_ref() {
+            let oid = match state.active_history() {
                 Some(selected) => selected.oid().to_string(),
                 None => return Task::none(),
             };
             let cached = state
-                .selected_commit
-                .as_ref()
+                .active_history()
                 .and_then(|selected| selected.file_diffs.get(&path))
                 .is_some();
-            if let Some(selected) = state.selected_commit.as_mut() {
+            if let Some(selected) = state.active_history_mut() {
                 selected.open_file = Some(path.clone());
                 selected.loading_diff = !cached;
             }
@@ -841,41 +855,47 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::HistoryFileDiffLoaded(oid, path, result) => {
-            let selected_oid = match state.selected_commit.as_ref() {
-                Some(selected) => selected.oid().to_string(),
+            let tab_index = match state.find_history_tab(&oid) {
+                Some(index) => index,
                 None => return Task::none(),
             };
-            if selected_oid != oid {
-                // The user navigated elsewhere while loading; drop it.
-                return Task::none();
-            }
             match result {
                 Ok(lines) => {
-                    if let Some(selected) = state.selected_commit.as_mut() {
-                        selected.file_diffs.insert(path.clone(), lines);
-                        selected.loading_diff = false;
-                        selected.expanded_gaps.remove(&path);
+                    if let Some(tab) = state.history_tabs.get_mut(tab_index) {
+                        tab.file_diffs.insert(path.clone(), lines);
+                        tab.loading_diff = false;
+                        tab.expanded_gaps.remove(&path);
                     }
                     // Refresh the cache entry as well.
                     if let Some(cached) = state.history_cache.get_mut(&oid)
-                        && let Some(selected) = state.selected_commit.as_ref()
+                        && let Some(tab) = state.history_tabs.get(tab_index)
                     {
-                        cached.file_diffs = selected.file_diffs.clone();
-                        cached.open_file = selected.open_file.clone();
-                        cached.expanded_gaps = selected.expanded_gaps.clone();
+                        cached.file_diffs = tab.file_diffs.clone();
+                        cached.open_file = tab.open_file.clone();
+                        cached.expanded_gaps = tab.expanded_gaps.clone();
                     }
                     Task::none()
                 }
                 Err(err) => {
-                    if let Some(selected) = state.selected_commit.as_mut() {
-                        selected.loading_diff = false;
+                    if let Some(tab) = state.history_tabs.get_mut(tab_index) {
+                        tab.loading_diff = false;
                     }
                     show_error(state, format!("diff failed: {err}"))
                 }
             }
         }
+        Message::HistoryTabSelected(index) => {
+            if index < state.history_tabs.len() {
+                state.active_history_tab = Some(index);
+            }
+            Task::none()
+        }
+        Message::HistoryTabClosed(index) => {
+            state.close_history_tab(index);
+            Task::none()
+        }
         Message::BackToWorkingCopy => {
-            state.selected_commit = None;
+            state.show_working_copy();
             Task::none()
         }
         Message::StatusLoaded(result) => {
@@ -966,17 +986,17 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ToggleHistoryDiffGap(path, gap_index) => {
-            let oid = match state.selected_commit.as_ref() {
+            let oid = match state.active_history() {
                 Some(selected) => selected.oid().to_string(),
                 None => return Task::none(),
             };
-            if let Some(selected) = state.selected_commit.as_mut() {
+            if let Some(selected) = state.active_history_mut() {
                 let entry = selected.expanded_gaps.entry(path.clone()).or_default();
                 if !entry.remove(&gap_index) {
                     entry.insert(gap_index);
                 }
             }
-            if let Some(selected) = state.selected_commit.as_ref() {
+            if let Some(selected) = state.active_history() {
                 let gaps = selected.expanded_gaps.clone();
                 if let Some(cached) = state.history_cache.get_mut(&oid) {
                     cached.expanded_gaps = gaps;
@@ -1096,7 +1116,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             if state.tabs.get(tab_index).is_some_and(|t| t.is_dirty()) {
                 return show_info(state, "Save changes before staging.".to_string());
             }
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             state.busy = true;
             state.clear_toast();
@@ -1107,14 +1127,14 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Some(tab) => tab.path.clone(),
                 None => return Task::none(),
             };
-            state.selected_commit = None;
+            state.show_working_copy();
             state.pending_discard = None;
             state.busy = true;
             state.clear_toast();
             unstage_task(state.repo_path.clone(), path)
         }
         Message::DiscardTab(tab_index) => {
-            state.selected_commit = None;
+            state.show_working_copy();
             let path = match state.tabs.get(tab_index) {
                 Some(tab) => tab.path.clone(),
                 None => return Task::none(),
@@ -1244,7 +1264,8 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.diff_cache.clear();
                     state.history.clear();
                     state.history_cache.clear();
-                    state.selected_commit = None;
+                    state.history_tabs.clear();
+                    state.show_working_copy();
                     state.clear_toast();
                     state.confirm_discard = false;
                     state.pending_discard = None;
@@ -1259,6 +1280,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::TabSelected(index) => {
             if index < state.tabs.len() {
+                state.show_working_copy();
                 state.active_tab = Some(index);
             }
             Task::none()
@@ -1388,6 +1410,83 @@ fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
     )
 }
 
+/// Unified tab bar of the right pane: working-copy file tabs and open
+/// historic commits side by side, like a single tab strip.
+fn right_tab_bar(state: &AppState) -> Element<'_, Message> {
+    if state.tabs.is_empty() && state.history_tabs.is_empty() {
+        return container(
+            text("No file selected. Click a file on the left.")
+                .size(13)
+                .color(styles::text_muted()),
+        )
+        .padding(10)
+        .into();
+    }
+    let mut bar = row![].spacing(3);
+    for (index, tab) in state.tabs.iter().enumerate() {
+        let is_active = state.active_history_tab.is_none() && Some(index) == state.active_tab;
+        let label = if is_active {
+            format!("● {}", tab.title())
+        } else {
+            tab.title()
+        };
+        let tab_style = if is_active {
+            styles::tab_active
+        } else {
+            styles::tab_inactive
+        };
+        let select = button(text(label).size(12))
+            .style(tab_style)
+            .on_press(Message::TabSelected(index))
+            .padding([6, 12]);
+        let close = button(text("×").size(13))
+            .style(styles::close_button)
+            .on_press(Message::TabClosed(index))
+            .padding([6, 9]);
+        bar = bar.push(
+            container(row![select, close].spacing(1))
+                .padding(0)
+                .style(styles::row_card),
+        );
+    }
+    for (index, tab) in state.history_tabs.iter().enumerate() {
+        let is_active = Some(index) == state.active_history_tab;
+        let title = tab.tab_title();
+        let label = if is_active {
+            format!("● {title}")
+        } else {
+            title
+        };
+        let tab_style = if is_active {
+            styles::tab_active
+        } else {
+            styles::tab_inactive
+        };
+        let select = button(text(label).size(12))
+            .style(tab_style)
+            .on_press(Message::HistoryTabSelected(index))
+            .padding([6, 12]);
+        let close = button(text("×").size(13))
+            .style(styles::close_button)
+            .on_press(Message::HistoryTabClosed(index))
+            .padding([6, 9]);
+        bar = bar.push(
+            container(row![select, close].spacing(1))
+                .padding(0)
+                .style(styles::row_card),
+        );
+    }
+    scrollable(bar)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new()
+                .width(8)
+                .margin(2)
+                .scroller_width(6),
+        ))
+        .style(styles::scrollable_style)
+        .into()
+}
+
 pub fn view(state: &AppState) -> Element<'_, Message> {
     // Shared layout metrics so the left and right panes stay symmetric:
     // equal outer padding, equal gap between panes and equal gaps between
@@ -1429,9 +1528,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .width(LEFT_PANE_WIDTH)
     .height(Fill);
 
-    let right: Element<'_, Message> = match &state.selected_commit {
+    let body: Element<'_, Message> = match state
+        .active_history_tab
+        .and_then(|i| state.history_tabs.get(i))
+    {
         Some(selected) => commit_detail::view(selected, state.busy),
-        None => diff_viewer::view(
+        None => diff_viewer::working_body(
             &state.tabs,
             state.active_tab,
             &state.files,
@@ -1439,6 +1541,11 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             state.pending_discard.as_deref(),
         ),
     };
+
+    let right: Element<'_, Message> = container(column![right_tab_bar(state), body].spacing(6))
+        .width(Fill)
+        .height(Fill)
+        .into();
 
     page = page.push(row![left, right].spacing(PANE_GAP).height(Fill));
 

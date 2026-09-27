@@ -558,53 +558,35 @@ fn hunk_anchor_row(line: &DiffLine) -> Element<'_, Message> {
         .into()
 }
 
-/// Render the tab bar (closable tabs).
-fn tab_bar(tabs: &[DiffTab], active: Option<usize>) -> Element<'_, Message> {
-    if tabs.is_empty() {
-        return container(
-            text("No file selected. Click a file on the left.")
+/// Render the working-copy body without a tab bar (the unified right-pane
+/// tab bar in `crate::app` lists working files and historic commits side by
+/// side, so the file tab strip no longer lives here).
+pub fn working_body<'a>(
+    tabs: &'a [DiffTab],
+    active: Option<usize>,
+    files: &[FileStatus],
+    busy: bool,
+    pending_discard: Option<&Path>,
+) -> Element<'a, Message> {
+    match active.and_then(|i| tabs.get(i)) {
+        Some(tab) => {
+            let index = active.unwrap_or(0);
+            let entry = files.iter().find(|f| f.path == tab.path);
+            let staged = entry.is_some_and(|f| f.staged);
+            let unstaged = entry.is_some_and(|f| f.unstaged);
+            let discard_armed = pending_discard.is_some_and(|p| p == tab.path);
+            active_tab_view(tab, index, staged, unstaged, discard_armed, busy)
+        }
+        None => container(
+            text("Select a file to preview its diff.")
                 .size(13)
                 .color(styles::text_muted()),
         )
-        .padding(10)
-        .into();
+        .padding(14)
+        .width(Fill)
+        .style(styles::card)
+        .into(),
     }
-    let mut bar = row![].spacing(3);
-    for (index, tab) in tabs.iter().enumerate() {
-        let is_active = Some(index) == active;
-        let label = if is_active {
-            format!("● {}", tab.title())
-        } else {
-            tab.title()
-        };
-        let tab_style = if is_active {
-            styles::tab_active
-        } else {
-            styles::tab_inactive
-        };
-        let select = button(text(label).size(12))
-            .style(tab_style)
-            .on_press(Message::TabSelected(index))
-            .padding([6, 12]);
-        let close = button(text("×").size(13))
-            .style(styles::close_button)
-            .on_press(Message::TabClosed(index))
-            .padding([6, 9]);
-        bar = bar.push(
-            container(row![select, close].spacing(1))
-                .padding(0)
-                .style(styles::row_card),
-        );
-    }
-    scrollable(bar)
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new()
-                .width(8)
-                .margin(1)
-                .scroller_width(6),
-        ))
-        .style(styles::scrollable_style)
-        .into()
 }
 
 /// Icon-only toolbar: path, expand-all toggle, stage/unstage, discard, save.
@@ -869,40 +851,6 @@ fn active_tab_view(
         .width(Fill)
         .height(Fill)
         .style(styles::card)
-        .into()
-}
-
-pub fn view<'a>(
-    tabs: &'a [DiffTab],
-    active: Option<usize>,
-    files: &[FileStatus],
-    busy: bool,
-    pending_discard: Option<&Path>,
-) -> Element<'a, Message> {
-    let bar = tab_bar(tabs, active);
-    let body: Element<'_, Message> = match active.and_then(|i| tabs.get(i)) {
-        Some(tab) => {
-            let index = active.unwrap_or(0);
-            let entry = files.iter().find(|f| f.path == tab.path);
-            let staged = entry.is_some_and(|f| f.staged);
-            let unstaged = entry.is_some_and(|f| f.unstaged);
-            let discard_armed = pending_discard.is_some_and(|p| p == tab.path);
-            active_tab_view(tab, index, staged, unstaged, discard_armed, busy)
-        }
-        None => container(
-            text("Select a file to preview its diff.")
-                .size(13)
-                .color(styles::text_muted()),
-        )
-        .padding(14)
-        .width(Fill)
-        .style(styles::card)
-        .into(),
-    };
-
-    container(column![bar, body].spacing(6))
-        .width(Fill)
-        .height(Fill)
         .into()
 }
 

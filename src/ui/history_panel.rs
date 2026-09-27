@@ -80,10 +80,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
     .spacing(4)
     .align_y(iced::Alignment::Center);
 
-    let selected_oid: Option<&str> = state
-        .selected_commit
-        .as_ref()
-        .map(|selected| selected.oid());
+    let selected_oid: Option<&str> = state.active_history_oid();
 
     let mut body = column![header].spacing(4);
 

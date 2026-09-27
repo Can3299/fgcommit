@@ -354,6 +354,23 @@ impl HistoricCommitView {
     pub fn oid(&self) -> &str {
         &self.details.summary.id
     }
+
+    /// Short tab title: short id plus a truncated commit title.
+    pub fn tab_title(&self) -> String {
+        const MAX_TITLE_CHARS: usize = 24;
+        let title: String = self
+            .details
+            .summary
+            .title
+            .chars()
+            .take(MAX_TITLE_CHARS)
+            .collect();
+        if title.is_empty() {
+            self.details.summary.short_id.clone()
+        } else {
+            format!("{} {}", self.details.summary.short_id, title)
+        }
+    }
 }
 
 /// Severity of a floating toast notification.
@@ -407,9 +424,13 @@ pub struct AppState {
     pub history_limit: usize,
     /// Cached historic commit details by full commit id.
     pub history_cache: HashMap<String, HistoricCommitView>,
-    /// Historic commit currently shown in the right pane. `None` means the
-    /// working-copy diff tabs are shown.
-    pub selected_commit: Option<HistoricCommitView>,
+    /// Open historic commits, each shown as a tab in the right pane.
+    /// Empty with `active_history_tab == None` means the working-copy
+    /// diff tabs are shown.
+    pub history_tabs: Vec<HistoricCommitView>,
+    /// Index into `history_tabs` of the visible historic commit.
+    /// `None` means the working-copy diff tabs are shown.
+    pub active_history_tab: Option<usize>,
     /// True while a background git task is running.
     pub busy: bool,
     /// Two-step discard confirmation flag.
@@ -434,7 +455,8 @@ impl AppState {
             history: Vec::new(),
             history_limit: crate::git::history::INITIAL_HISTORY_LIMIT,
             history_cache: HashMap::new(),
-            selected_commit: None,
+            history_tabs: Vec::new(),
+            active_history_tab: None,
             busy: false,
             confirm_discard: false,
             pending_discard: None,
@@ -484,6 +506,54 @@ impl AppState {
         self.tabs.iter().position(|t| &t.path == path)
     }
 
+    /// Find the history tab index showing commit `oid`, if any.
+    pub fn find_history_tab(&self, oid: &str) -> Option<usize> {
+        self.history_tabs.iter().position(|t| t.oid() == oid)
+    }
+
+    /// Currently visible historic commit, if the right pane shows history.
+    pub fn active_history(&self) -> Option<&HistoricCommitView> {
+        self.active_history_tab
+            .and_then(|i| self.history_tabs.get(i))
+    }
+
+    /// Currently visible historic commit, mutably.
+    pub fn active_history_mut(&mut self) -> Option<&mut HistoricCommitView> {
+        match self.active_history_tab {
+            Some(i) => self.history_tabs.get_mut(i),
+            None => None,
+        }
+    }
+
+    /// Commit id of the visible historic commit, if any.
+    pub fn active_history_oid(&self) -> Option<&str> {
+        self.active_history().map(HistoricCommitView::oid)
+    }
+
+    /// Show the working-copy diff tabs, keeping history tabs open.
+    pub fn show_working_copy(&mut self) {
+        self.active_history_tab = None;
+    }
+
+    /// Close the history tab at `index`, fixing the active tab.
+    pub fn close_history_tab(&mut self, index: usize) {
+        if index >= self.history_tabs.len() {
+            return;
+        }
+        self.history_tabs.remove(index);
+        self.active_history_tab = match self.active_history_tab {
+            Some(active) if active == index => {
+                if self.history_tabs.is_empty() {
+                    None
+                } else {
+                    Some(index.min(self.history_tabs.len().saturating_sub(1)))
+                }
+            }
+            Some(active) if active > index => Some(active.saturating_sub(1)),
+            other => other,
+        };
+    }
+
     /// Drop cached diffs for paths that no longer exist in the file list,
     /// keeping the cache small and fresh.
     pub fn prune_cache(&mut self) {
@@ -507,13 +577,28 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, DiffTab, RowKey, ToastKind};
+    use super::{AppState, DiffTab, HistoricCommitView, RowKey, ToastKind};
+    use crate::git::{CommitDetails, CommitSummary};
     use std::path::PathBuf;
 
     fn tab_with_lines(count: usize) -> DiffTab {
         let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
         tab.base_lines = (0..count).map(|n| format!("line {n}")).collect();
         tab
+    }
+
+    fn historic_view(id: &str, short_id: &str, title: &str) -> HistoricCommitView {
+        HistoricCommitView::new(CommitDetails {
+            summary: CommitSummary {
+                id: id.to_string(),
+                short_id: short_id.to_string(),
+                title: title.to_string(),
+                body: String::new(),
+                author: "author".to_string(),
+                timestamp: 0,
+            },
+            files: Vec::new(),
+        })
     }
 
     #[test]
@@ -599,5 +684,72 @@ mod tests {
         tab.diff_loaded = true;
         tab.content_loaded = true;
         assert!(tab.can_edit_inline());
+    }
+
+    #[test]
+    fn history_tabs_find_and_activate_by_oid() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state
+            .history_tabs
+            .push(historic_view("aaa", "aaa", "First"));
+        state
+            .history_tabs
+            .push(historic_view("bbb", "bbb", "Second"));
+        assert_eq!(state.find_history_tab("bbb"), Some(1));
+        assert_eq!(state.find_history_tab("missing"), None);
+        state.active_history_tab = Some(1);
+        assert_eq!(state.active_history_oid(), Some("bbb"));
+        state.show_working_copy();
+        assert_eq!(state.active_history_tab, None);
+        assert_eq!(state.history_tabs.len(), 2);
+    }
+
+    #[test]
+    fn close_history_tab_keeps_neighbor_active() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state
+            .history_tabs
+            .push(historic_view("aaa", "aaa", "First"));
+        state
+            .history_tabs
+            .push(historic_view("bbb", "bbb", "Second"));
+        state
+            .history_tabs
+            .push(historic_view("ccc", "ccc", "Third"));
+        state.active_history_tab = Some(1);
+        state.close_history_tab(1);
+        assert_eq!(state.history_tabs.len(), 2);
+        assert_eq!(state.active_history_tab, Some(1));
+        assert_eq!(state.active_history_oid(), Some("ccc"));
+        state.close_history_tab(1);
+        assert_eq!(state.active_history_tab, Some(0));
+        state.close_history_tab(0);
+        assert_eq!(state.active_history_tab, None);
+        assert!(state.history_tabs.is_empty());
+    }
+
+    #[test]
+    fn close_history_tab_before_active_shifts_index() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state
+            .history_tabs
+            .push(historic_view("aaa", "aaa", "First"));
+        state
+            .history_tabs
+            .push(historic_view("bbb", "bbb", "Second"));
+        state.active_history_tab = Some(1);
+        state.close_history_tab(0);
+        assert_eq!(state.active_history_tab, Some(0));
+        assert_eq!(state.active_history_oid(), Some("bbb"));
+    }
+
+    #[test]
+    fn history_tab_title_truncates_long_titles() {
+        let view = historic_view("aaa", "abcdef12", "Short title");
+        assert_eq!(view.tab_title(), "abcdef12 Short title");
+        let long = "x".repeat(40);
+        let view = historic_view("bbb", "12345678", &long);
+        let expected: String = "x".repeat(24);
+        assert_eq!(view.tab_title(), format!("12345678 {expected}"));
     }
 }
