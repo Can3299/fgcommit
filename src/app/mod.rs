@@ -3,14 +3,16 @@
 pub mod state;
 pub mod styles;
 
-pub use state::{AppState, DiffTab, HistoricCommitView, RowKey, ToastKind};
+pub use state::{AppState, DiffTab, HistoricCommitView, HistoryContextMenu, RowKey, ToastKind};
 
 use crate::git::{self, CommitDetails, CommitSummary, DiffLine, FileStatus};
 use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
 use iced::widget::text_editor::{
     Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
 };
-use iced::widget::{button, column, container, row, scrollable, stack, text};
+use iced::widget::{
+    MouseArea, button, column, container, row, scrollable, stack, text, text_input,
+};
 use iced::{Element, Fill, Shrink, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -43,6 +45,20 @@ pub enum Message {
     HistoryTabSelected(usize),
     HistoryTabClosed(usize),
     BackToWorkingCopy,
+    // History context menu (right click on a history row)
+    HistoryContextMenuOpened(String),
+    HistoryContextMenuClosed,
+    CursorMoved(iced::Point),
+    HistoryMenuHovered,
+    HistoryMenuUnhovered,
+    HistoryMenuCloseExpired(u64),
+    HistoryBranchNameChanged(String),
+    HistoryCopyId(String),
+    HistoryCheckoutRequested(String),
+    HistoryResetRequested(String),
+    HistoryResetConfirmed,
+    HistoryRevertRequested(String),
+    HistoryBranchRequested(String),
     // Tabs / inline editor
     TabSelected(usize),
     TabClosed(usize),
@@ -74,6 +90,7 @@ pub enum Message {
     CommitFinished(Result<String, String>),
     DiscardFinished(Result<(), String>),
     DiscardFileFinished(PathBuf, Result<(), String>),
+    HistoryActionFinished(Result<String, String>),
     SaveFinished(PathBuf, String, Result<(), String>),
     // Misc
     Tick,
@@ -418,6 +435,40 @@ fn history_file_diff_task(repo_path: PathBuf, oid: String, rel_path: PathBuf) ->
     )
 }
 
+/// Run a history context-menu git operation in a blocking thread.
+fn history_action_task(
+    action: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(action).await {
+                Ok(Ok(info)) => Message::HistoryActionFinished(Ok(info)),
+                Ok(Err(err)) => Message::HistoryActionFinished(Err(format!("{err:#}"))),
+                Err(err) => {
+                    Message::HistoryActionFinished(Err(format!("history action failed: {err}")))
+                }
+            }
+        },
+        |msg| msg,
+    )
+}
+
+fn checkout_task(repo_path: PathBuf, oid: String) -> Task<Message> {
+    history_action_task(move || git::checkout_commit(&repo_path, &oid))
+}
+
+fn reset_task(repo_path: PathBuf, oid: String) -> Task<Message> {
+    history_action_task(move || git::reset_hard_to_commit(&repo_path, &oid))
+}
+
+fn revert_task(repo_path: PathBuf, oid: String) -> Task<Message> {
+    history_action_task(move || git::revert_commit(&repo_path, &oid))
+}
+
+fn branch_task(repo_path: PathBuf, name: String, oid: String) -> Task<Message> {
+    history_action_task(move || git::create_branch_at_commit(&repo_path, &name, &oid))
+}
+
 /// How long success and guidance toasts stay visible.
 const INFO_TOAST_DURATION: Duration = Duration::from_secs(3);
 /// How long error toasts stay visible.
@@ -456,6 +507,49 @@ fn show_error(state: &mut AppState, text: String) -> Task<Message> {
 /// Show a confirmation prompt that stays until dismissed or acted upon.
 fn show_persistent_info(state: &mut AppState, text: String) {
     state.set_toast(text, ToastKind::Info);
+}
+
+/// Delay after the cursor leaves the context menu before it closes.
+/// Re-entering the menu cancels the pending close.
+const MENU_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(1000);
+
+/// Schedule closing the context menu unless the cursor re-enters it first.
+fn menu_close_task(seq: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(MENU_HOVER_CLOSE_DELAY).await;
+            Message::HistoryMenuCloseExpired(seq)
+        },
+        |msg| msg,
+    )
+}
+
+/// Whether a delayed menu-close timer may close the menu now.
+///
+/// Stale timers (superseded by a newer hover enter/leave) never close, and a
+/// re-hovered menu stays open.
+fn should_close_menu(timer_seq: u64, current_seq: u64, hovered: bool) -> bool {
+    timer_seq == current_seq && !hovered
+}
+
+/// Clamp a cursor position to a menu offset that stays on screen.
+///
+/// Keeps a small margin from the top-left corner and leaves room for the
+/// menu card at the right/bottom edges. History rows live in the left pane,
+/// so the right clamp rarely triggers in practice.
+fn menu_offset(position: iced::Point) -> (f32, f32) {
+    const MENU_WIDTH: f32 = 300.0;
+    const MENU_HEIGHT: f32 = 480.0;
+    const MARGIN: f32 = 8.0;
+    const MAX_X: f32 = 1280.0;
+    const MAX_Y: f32 = 800.0;
+    let x = (position.x + 4.0)
+        .max(MARGIN)
+        .min((MAX_X - MENU_WIDTH).max(MARGIN));
+    let y = (position.y + 4.0)
+        .max(MARGIN)
+        .min((MAX_Y - MENU_HEIGHT).max(MARGIN));
+    (x, y)
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +659,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::CancelDiscard => {
             state.confirm_discard = false;
             state.pending_discard = None;
+            state.pending_history_reset = None;
             state.clear_toast();
             Task::none()
         }
@@ -897,6 +992,129 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::BackToWorkingCopy => {
             state.show_working_copy();
             Task::none()
+        }
+        Message::HistoryContextMenuOpened(oid) => {
+            let position = state.last_cursor.unwrap_or(iced::Point::ORIGIN);
+            state.history_context_menu = Some(HistoryContextMenu { oid, position });
+            state.menu_hovered = false;
+            // Invalidate any pending delayed-close timer.
+            state.menu_close_seq = state.menu_close_seq.wrapping_add(1);
+            state.pending_history_reset = None;
+            Task::none()
+        }
+        Message::HistoryContextMenuClosed => {
+            state.history_context_menu = None;
+            state.menu_hovered = false;
+            // Invalidate any pending delayed-close timer.
+            state.menu_close_seq = state.menu_close_seq.wrapping_add(1);
+            state.pending_history_reset = None;
+            state.new_branch_name.clear();
+            state.clear_toast();
+            Task::none()
+        }
+        Message::CursorMoved(point) => {
+            state.last_cursor = Some(point);
+            Task::none()
+        }
+        Message::HistoryMenuHovered => {
+            state.menu_hovered = true;
+            // Cancel the pending delayed close, if any.
+            state.menu_close_seq = state.menu_close_seq.wrapping_add(1);
+            Task::none()
+        }
+        Message::HistoryMenuUnhovered => {
+            state.menu_hovered = false;
+            state.menu_close_seq = state.menu_close_seq.wrapping_add(1);
+            menu_close_task(state.menu_close_seq)
+        }
+        Message::HistoryMenuCloseExpired(seq) => {
+            if state.history_context_menu.is_some()
+                && should_close_menu(seq, state.menu_close_seq, state.menu_hovered)
+            {
+                state.history_context_menu = None;
+                state.pending_history_reset = None;
+                state.new_branch_name.clear();
+                state.clear_toast();
+            }
+            Task::none()
+        }
+        Message::HistoryBranchNameChanged(name) => {
+            state.new_branch_name = name;
+            Task::none()
+        }
+        Message::HistoryCopyId(oid) => {
+            state.history_context_menu = None;
+            state.pending_history_reset = None;
+            let short: String = oid.chars().take(8).collect();
+            let expiry = show_success(state, format!("Commit {short} copied."));
+            Task::batch(vec![iced::clipboard::write::<Message>(oid), expiry])
+        }
+        Message::HistoryCheckoutRequested(oid) => {
+            state.history_context_menu = None;
+            state.pending_history_reset = None;
+            state.busy = true;
+            state.clear_toast();
+            checkout_task(state.repo_path.clone(), oid)
+        }
+        Message::HistoryResetRequested(oid) => {
+            state.pending_history_reset = Some(oid.clone());
+            let short: String = oid.chars().take(8).collect();
+            show_persistent_info(
+                state,
+                format!(
+                    "Reset current branch to {short}? Press Reset again to confirm, or Cancel."
+                ),
+            );
+            Task::none()
+        }
+        Message::HistoryResetConfirmed => {
+            let oid = match state.pending_history_reset.clone() {
+                Some(oid) => oid,
+                None => return Task::none(),
+            };
+            state.pending_history_reset = None;
+            state.history_context_menu = None;
+            state.busy = true;
+            state.clear_toast();
+            reset_task(state.repo_path.clone(), oid)
+        }
+        Message::HistoryRevertRequested(oid) => {
+            state.history_context_menu = None;
+            state.pending_history_reset = None;
+            state.busy = true;
+            state.clear_toast();
+            revert_task(state.repo_path.clone(), oid)
+        }
+        Message::HistoryBranchRequested(oid) => {
+            let name = state.new_branch_name.trim().to_string();
+            if name.is_empty() {
+                return show_error(state, "Enter a branch name first.".to_string());
+            }
+            state.new_branch_name.clear();
+            state.history_context_menu = None;
+            state.pending_history_reset = None;
+            state.busy = true;
+            state.clear_toast();
+            branch_task(state.repo_path.clone(), name, oid)
+        }
+        Message::HistoryActionFinished(result) => {
+            state.busy = false;
+            state.pending_history_reset = None;
+            match result {
+                Ok(info) => {
+                    log::info!("history action: {info}");
+                    state.history_context_menu = None;
+                    state.new_branch_name.clear();
+                    state.diff_cache.clear();
+                    let expiry = show_success(state, info);
+                    Task::batch(vec![
+                        status_task(state.repo_path.clone()),
+                        history_task(state.repo_path.clone(), state.history_limit),
+                        expiry,
+                    ])
+                }
+                Err(err) => show_error(state, err),
+            }
         }
         Message::StatusLoaded(result) => {
             state.busy = false;
@@ -1269,6 +1487,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.clear_toast();
                     state.confirm_discard = false;
                     state.pending_discard = None;
+                    state.history_context_menu = None;
+                    state.pending_history_reset = None;
+                    state.new_branch_name.clear();
                     state.busy = true;
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
@@ -1318,14 +1539,37 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.clear_toast();
             state.confirm_discard = false;
             state.pending_discard = None;
+            state.pending_history_reset = None;
             Task::none()
         }
     }
 }
 
-/// Poll the repository every 2 seconds (cheap `git status`, no `notify`).
+/// Poll the repository every 2 seconds (cheap `git status`, no `notify`)
+/// and listen for `Esc` to dismiss the history context menu.
 pub fn subscription(_state: &AppState) -> Subscription<Message> {
-    iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)
+    Subscription::batch([
+        iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
+        iced::event::listen_with(history_event_mapper),
+    ])
+}
+
+/// Map global events to messages: `Esc` dismisses the context menu.
+///
+/// Cursor tracking intentionally does not go through here (every mouse move
+/// would re-render); history rows report their own cursor position instead.
+fn history_event_mapper(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::HistoryContextMenuClosed),
+        _ => None,
+    }
 }
 
 pub fn theme(_state: &AppState) -> Theme {
@@ -1371,7 +1615,10 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
 fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
     let toast = state.toast.as_ref()?;
     let kind = toast.kind;
-    let actions = if state.confirm_discard || state.pending_discard.is_some() {
+    let actions = if state.confirm_discard
+        || state.pending_discard.is_some()
+        || state.pending_history_reset.is_some()
+    {
         row![
             button(text("Cancel").size(12))
                 .on_press(Message::CancelDiscard)
@@ -1487,6 +1734,140 @@ fn right_tab_bar(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
+/// Context menu for the right-clicked history commit, placed next to the mouse.
+///
+/// iced has no native popup menu, so the menu renders above the content
+/// (same `stack` pattern as the toast). A transparent backdrop closes the
+/// menu when the empty area is clicked; leaving the menu starts a short
+/// timer that re-hovering cancels, and `Esc` closes it too. There is
+/// deliberately no close button.
+fn history_context_overlay(state: &AppState) -> Option<Element<'_, Message>> {
+    let menu = state.history_context_menu.clone()?;
+    let oid = menu.oid;
+    let summary = state.history.iter().find(|c| c.id == oid);
+    let short = summary.map_or("????????".to_string(), |c| c.short_id.clone());
+    let title: String = summary
+        .map_or("Unknown commit".to_string(), |c| c.title.clone())
+        .chars()
+        .take(40)
+        .collect();
+    let meta = summary.map_or(String::new(), |c| c.author.clone());
+    let reset_armed = state.pending_history_reset.as_ref() == Some(&oid);
+
+    let badge = container(text(short).size(11))
+        .padding([3, 6])
+        .style(styles::accent_badge);
+    let header = column![
+        text("COMMIT ACTIONS").size(10).color(styles::text_muted()),
+        row![
+            badge,
+            column![
+                text(title).size(13).color(styles::text_primary()),
+                text(meta).size(11).color(styles::text_muted()),
+            ]
+            .spacing(1),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
+    ]
+    .spacing(4);
+
+    let divider = || {
+        container(column![])
+            .width(Fill)
+            .height(1)
+            .style(styles::menu_divider)
+    };
+
+    let copy = button(text("Copy commit ID").size(13))
+        .style(styles::soft_button)
+        .on_press_maybe((!state.busy).then_some(Message::HistoryCopyId(oid.clone())))
+        .padding([6, 12])
+        .width(Fill);
+    let checkout = button(text("Check out this commit").size(13))
+        .style(styles::soft_button)
+        .on_press_maybe((!state.busy).then_some(Message::HistoryCheckoutRequested(oid.clone())))
+        .padding([6, 12])
+        .width(Fill);
+    let revert = button(text("Revert this commit").size(13))
+        .style(styles::soft_button)
+        .on_press_maybe((!state.busy).then_some(Message::HistoryRevertRequested(oid.clone())))
+        .padding([6, 12])
+        .width(Fill);
+    let branch_input = text_input("New branch name...", &state.new_branch_name)
+        .on_input(Message::HistoryBranchNameChanged)
+        .padding(6)
+        .style(styles::rounded_input);
+    let branch = button(text("Create branch here").size(13))
+        .style(styles::soft_button)
+        .on_press_maybe((!state.busy).then_some(Message::HistoryBranchRequested(oid.clone())))
+        .padding([6, 12])
+        .width(Fill);
+    let reset_label = if reset_armed {
+        "Confirm reset --hard to here"
+    } else {
+        "Reset current branch here (--hard)"
+    };
+    let reset = button(text(reset_label).size(13))
+        .style(styles::danger_button)
+        .on_press_maybe(if state.busy {
+            None
+        } else if reset_armed {
+            Some(Message::HistoryResetConfirmed)
+        } else {
+            Some(Message::HistoryResetRequested(oid.clone()))
+        })
+        .padding([6, 12])
+        .width(Fill);
+
+    let card = container(
+        column![
+            header,
+            divider(),
+            copy,
+            checkout,
+            revert,
+            divider(),
+            text("CREATE BRANCH").size(10).color(styles::text_muted()),
+            branch_input,
+            branch,
+            divider(),
+            text("DANGER ZONE").size(10).color(styles::text_muted()),
+            reset,
+        ]
+        .spacing(6)
+        .width(Fill),
+    )
+    .padding(10)
+    .width(iced::Length::Fixed(300.0))
+    .style(styles::context_menu);
+
+    let hovered = MouseArea::new(card)
+        .on_enter(Message::HistoryMenuHovered)
+        .on_exit(Message::HistoryMenuUnhovered);
+
+    // Transparent backdrop: clicks on the empty area dismiss the menu.
+    // Menu items sit above it, so their clicks never reach the backdrop.
+    let backdrop = MouseArea::new(container(column![]).width(Fill).height(Fill))
+        .on_press(Message::HistoryContextMenuClosed)
+        .on_right_press(Message::HistoryContextMenuClosed);
+
+    let (offset_x, offset_y) = menu_offset(menu.position);
+    let placed = container(hovered)
+        .width(Fill)
+        .height(Fill)
+        .padding(iced::Padding {
+            top: offset_y,
+            right: 0.0,
+            bottom: 0.0,
+            left: offset_x,
+        })
+        .align_x(iced::alignment::Horizontal::Left)
+        .align_y(iced::alignment::Vertical::Top);
+
+    Some(stack![backdrop, placed].width(Fill).height(Fill).into())
+}
+
 pub fn view(state: &AppState) -> Element<'_, Message> {
     // Shared layout metrics so the left and right panes stay symmetric:
     // equal outer padding, equal gap between panes and equal gaps between
@@ -1522,6 +1903,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         ))
         .spacing(SCROLL_GAP)
         .style(styles::scrollable_style)
+        .id("left-pane")
         .height(Fill)
         .width(Fill),
     )
@@ -1554,10 +1936,22 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Fill)
         .height(Fill)
         .into();
-    match toast_overlay(state) {
-        Some(overlay) => stack![base, overlay].width(Fill).height(Fill).into(),
-        None => base,
-    }
+    // Always render both overlay layers (empty when hidden) so opening or
+    // closing an overlay never reshapes the widget tree: reshaping moves the
+    // left pane's scrollable, which resets its scroll offset and makes the
+    // menu appear offset from the mouse.
+    let toast_layer: Element<'_, Message> = match toast_overlay(state) {
+        Some(overlay) => overlay,
+        None => container(column![]).into(),
+    };
+    let menu_layer: Element<'_, Message> = match history_context_overlay(state) {
+        Some(overlay) => overlay,
+        None => container(column![]).into(),
+    };
+    stack![base, toast_layer, menu_layer]
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 /// Build and run the iced application.
@@ -1567,4 +1961,27 @@ pub fn run() -> iced::Result {
         .theme(theme)
         .title("FGCommit — Git Commit GUI")
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{menu_offset, should_close_menu};
+
+    #[test]
+    fn stale_close_timer_does_not_close_menu() {
+        assert!(should_close_menu(3, 3, false));
+        assert!(!should_close_menu(2, 3, false));
+        assert!(!should_close_menu(3, 3, true));
+    }
+
+    #[test]
+    fn menu_offset_keeps_margin_and_stays_on_screen() {
+        let (x, y) = menu_offset(iced::Point::ORIGIN);
+        assert!(x >= 8.0 && y >= 8.0);
+        let (x, y) = menu_offset(iced::Point::new(200.0, 150.0));
+        assert!((x - 204.0).abs() < f32::EPSILON);
+        assert!((y - 154.0).abs() < f32::EPSILON);
+        let (x, y) = menu_offset(iced::Point::new(5000.0, 5000.0));
+        assert!(x <= 1280.0 - 300.0 && y <= 800.0 - 480.0);
+    }
 }

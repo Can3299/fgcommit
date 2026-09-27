@@ -7,7 +7,7 @@
 use crate::app::Message;
 use crate::app::styles;
 use crate::git::CommitSummary;
-use iced::widget::{button, column, container, row, text};
+use iced::widget::{MouseArea, button, column, container, row, text};
 use iced::{Element, Fill};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,8 +31,8 @@ fn relative_time(timestamp_secs: i64) -> String {
     }
 }
 
-/// One history row: short id badge + title + author/time. The whole row is a
-/// button that opens the commit in the right pane.
+/// One history row: short id badge + title + author/time. Left click opens
+/// the commit in the right pane; right click opens the context menu.
 fn history_row(commit: &CommitSummary, selected: bool) -> Element<'_, Message> {
     let oid = commit.id.clone();
     let badge = container(text(&commit.short_id).size(11))
@@ -57,11 +57,14 @@ fn history_row(commit: &CommitSummary, selected: bool) -> Element<'_, Message> {
     } else {
         styles::soft_button
     };
-    button(content)
+    let row_button = button(content)
         .style(style)
-        .on_press(Message::HistoryCommitClicked(oid))
+        .on_press(Message::HistoryCommitClicked(oid.clone()))
         .padding(8)
-        .width(Fill)
+        .width(Fill);
+    MouseArea::new(row_button)
+        .on_right_press(Message::HistoryContextMenuOpened(oid))
+        .on_move(Message::CursorMoved)
         .into()
 }
 

@@ -202,6 +202,35 @@ pub fn diff_row(background: Background) -> container::Style {
     }
 }
 
+/// Floating right-click context menu card.
+///
+/// Lifted above `card` with a stronger shadow so it reads as a native
+/// popup menu next to the mouse instead of an inline panel.
+pub fn context_menu(theme: &Theme) -> container::Style {
+    let mut style = container::rounded_box(theme);
+    style.background = Some(Background::Color(Color::from_rgb(0.13, 0.13, 0.17)));
+    style.border = Border {
+        color: border_color(),
+        width: 1.0,
+        radius: 12.0.into(),
+    };
+    style.shadow = iced::Shadow {
+        color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+        offset: iced::Vector::new(0.0, 10.0),
+        blur_radius: 28.0,
+    };
+    style.text_color = Some(text_primary());
+    style
+}
+
+/// Thin divider line between context menu sections.
+pub fn menu_divider(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+        ..Default::default()
+    }
+}
+
 /// Floating toast notification near the bottom edge.
 ///
 /// A dark pill with a soft shadow and a tinted border per severity, so it

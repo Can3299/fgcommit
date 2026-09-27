@@ -373,6 +373,19 @@ impl HistoricCommitView {
     }
 }
 
+/// Open state of the history right-click context menu.
+///
+/// `position` is the last cursor position seen over a history row when the
+/// menu was opened, so the menu renders next to the mouse instead of
+/// centered on the screen.
+#[derive(Debug, Clone)]
+pub struct HistoryContextMenu {
+    /// Full commit id the menu acts on.
+    pub oid: String,
+    /// Cursor position the menu is anchored to.
+    pub position: iced::Point,
+}
+
 /// Severity of a floating toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -438,6 +451,21 @@ pub struct AppState {
     /// Repository-relative path awaiting per-file discard confirmation.
     /// `None` means no per-file discard is armed.
     pub pending_discard: Option<PathBuf>,
+    /// Open state of the history right-click context menu. `None` hides it.
+    pub history_context_menu: Option<HistoryContextMenu>,
+    /// Last cursor position seen over a history row. Used to place the
+    /// context menu next to the mouse.
+    pub last_cursor: Option<iced::Point>,
+    /// Whether the cursor currently hovers the open context menu.
+    pub menu_hovered: bool,
+    /// Sequence counter for delayed menu-close timers after hover ends.
+    /// Every hover enter/leave bumps it so stale timers cannot close a
+    /// re-hovered menu.
+    pub menu_close_seq: u64,
+    /// Commit id awaiting hard-reset confirmation (two-step, like discard).
+    pub pending_history_reset: Option<String>,
+    /// Branch name typed into the history context menu.
+    pub new_branch_name: String,
 }
 
 impl AppState {
@@ -460,6 +488,12 @@ impl AppState {
             busy: false,
             confirm_discard: false,
             pending_discard: None,
+            history_context_menu: None,
+            last_cursor: None,
+            menu_hovered: false,
+            menu_close_seq: 0,
+            pending_history_reset: None,
+            new_branch_name: String::new(),
         }
     }
 

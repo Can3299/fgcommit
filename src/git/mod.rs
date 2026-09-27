@@ -6,6 +6,7 @@
 pub mod commit;
 pub mod diff;
 pub mod history;
+pub mod history_ops;
 pub mod repository;
 pub mod stage;
 pub mod status;
@@ -22,6 +23,9 @@ pub use diff::{
 pub use history::{
     CommitDetails, CommitSummary, HistoricFile, MAX_HISTORY_CACHE, load_commit_details,
     load_commit_file_diff, load_history,
+};
+pub use history_ops::{
+    checkout_commit, create_branch_at_commit, reset_hard_to_commit, revert_commit,
 };
 pub use repository::{default_repo_path, discard_all_changes, discard_file, discover_repo};
 pub use stage::{stage_file, unstage_file};
