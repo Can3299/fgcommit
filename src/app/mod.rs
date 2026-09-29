@@ -11,7 +11,7 @@ use iced::widget::text_editor::{
     Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
 };
 use iced::widget::{
-    MouseArea, button, column, container, row, scrollable, stack, text, text_input,
+    MouseArea, Space, button, column, container, row, scrollable, stack, text, text_input,
 };
 use iced::{Element, Fill, Shrink, Subscription, Task, Theme};
 use std::path::PathBuf;
@@ -1585,27 +1585,22 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
         .style(styles::soft_button)
         .on_press(Message::OpenRepo)
         .padding([6, 12]);
-    let status = if state.busy {
-        text("Working...").size(12).color(styles::text_muted())
-    } else {
-        text(format!("{} file(s) changed", state.files.len()))
-            .size(12)
-            .color(styles::text_muted())
-    };
-    container(
-        row![
-            text("Repo:").size(13).color(styles::text_muted()),
-            path,
-            open,
-            status
-        ]
-        .spacing(5)
-        .align_y(iced::Alignment::Center),
-    )
-    .padding([10, 14])
-    .width(Fill)
-    .style(styles::card)
-    .into()
+    let mut bar = row![
+        text("Repo:").size(13).color(styles::text_muted()),
+        path,
+        Space::new().width(Fill),
+        open,
+    ]
+    .spacing(5)
+    .align_y(iced::Alignment::Center);
+    if state.busy {
+        bar = bar.push(text("Working...").size(12).color(styles::text_muted()));
+    }
+    container(bar)
+        .padding([10, 14])
+        .width(Fill)
+        .style(styles::card)
+        .into()
 }
 
 /// Floating toast notification near the bottom edge, Android-style.
@@ -1661,13 +1656,7 @@ fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
 /// historic commits side by side, like a single tab strip.
 fn right_tab_bar(state: &AppState) -> Element<'_, Message> {
     if state.tabs.is_empty() && state.history_tabs.is_empty() {
-        return container(
-            text("No file selected. Click a file on the left.")
-                .size(13)
-                .color(styles::text_muted()),
-        )
-        .padding(10)
-        .into();
+        return container(row![]).padding(0).into();
     }
     let mut bar = row![].spacing(3);
     for (index, tab) in state.tabs.iter().enumerate() {

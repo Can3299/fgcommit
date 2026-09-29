@@ -8,11 +8,17 @@ license = "Apache-2.0"
 anyhow = "1.0.104"
 env_logger = "0.11.11"
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
-iced = { version = "0.14.0", features = ["tokio", "svg", "advanced", "highlighter"] }
+iced = { version = "0.14.0", features = ["tokio"] }
 log = "0.4.34"
 rfd = "0.17.2"
 thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.53.1", features = ["rt", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.dev]
+# Faster debug builds: limited debuginfo shrinks link input and more
+# codegen units increase parallelism. Runtime stays at opt-level 0.
+debug = 1
+codegen-units = 256

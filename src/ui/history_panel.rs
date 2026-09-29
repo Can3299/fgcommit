@@ -7,9 +7,24 @@
 use crate::app::Message;
 use crate::app::styles;
 use crate::git::CommitSummary;
-use iced::widget::{MouseArea, button, column, container, row, text};
+use iced::widget::{MouseArea, Space, button, column, container, row, text, tooltip};
 use iced::{Element, Fill};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Refresh glyph shared with the Changes panel (no extra font needed).
+const REFRESH_ICON: &str = "\u{21bb}";
+
+/// Wrap an icon button with a hover tooltip.
+fn with_tooltip<'a>(content: Element<'a, Message>, tip: &'a str) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(12))
+            .padding(6)
+            .style(styles::tooltip_bubble),
+        tooltip::Position::Top,
+    )
+    .into()
+}
 
 /// Human friendly relative time ("5m ago", "3h ago", "4d ago").
 fn relative_time(timestamp_secs: i64) -> String {
@@ -69,19 +84,22 @@ fn history_row(commit: &CommitSummary, selected: bool) -> Element<'_, Message> {
 }
 
 pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
-    let refresh = button(text("Refresh").size(13))
-        .style(styles::soft_button)
+    let refresh = button(text(REFRESH_ICON).size(14))
+        .style(styles::icon_button)
         .on_press_maybe((!state.busy).then_some(Message::RefreshHistory))
-        .padding([6, 12]);
+        .padding([4, 9]);
+    let refresh = with_tooltip(refresh.into(), "Refresh history");
 
     let header = row![
         text(format!("History ({})", state.history.len()))
             .size(14)
             .color(styles::text_primary()),
+        Space::new().width(Fill),
         refresh,
     ]
     .spacing(4)
-    .align_y(iced::Alignment::Center);
+    .align_y(iced::Alignment::Center)
+    .width(Fill);
 
     let selected_oid: Option<&str> = state.active_history_oid();
 

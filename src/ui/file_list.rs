@@ -4,7 +4,7 @@ use crate::app::Message;
 use crate::app::styles::{self, status_color};
 use crate::git::FileStatus;
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, text, tooltip};
+use iced::widget::{Space, button, column, container, row, text, tooltip};
 use iced::{Element, Fill};
 use std::path::Path;
 
@@ -127,12 +127,14 @@ pub fn view<'a>(
         text(format!("Changes ({})", files.len()))
             .size(14)
             .color(styles::text_primary()),
-        refresh,
+        Space::new().width(Fill),
         stage_all,
         unstage_all,
+        refresh,
     ]
     .spacing(4)
-    .align_y(iced::Alignment::Center);
+    .align_y(iced::Alignment::Center)
+    .width(Fill);
 
     if files.is_empty() {
         let empty = column![
