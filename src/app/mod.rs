@@ -147,6 +147,44 @@ fn file_content_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
     )
 }
 
+/// One open tab selected for background refresh: the path plus whether its
+/// workdir content may be reloaded (`false` for dirty tabs, where only the
+/// diff refreshes so unsaved edits never shift).
+type TabRefresh = (PathBuf, bool);
+
+/// Which open tabs need a background refresh after a status load.
+///
+/// Tabs still loading their first diff/content are skipped (their in-flight
+/// tasks will finish). Otherwise a manual refresh reloads every open tab,
+/// while automatic polls reload only tabs whose on-disk fingerprint changed,
+/// so unchanged tabs keep their expanded gaps and avoid wasted diff work.
+fn open_tab_refresh_paths(state: &AppState) -> Vec<TabRefresh> {
+    state
+        .tabs
+        .iter()
+        .filter(|tab| tab.diff_loaded && tab.content_loaded)
+        .filter(|tab| state.force_tab_refresh || tab.disk_changed(&state.repo_path))
+        .map(|tab| {
+            let needs_content = !tab.is_dirty();
+            (tab.path.clone(), needs_content)
+        })
+        .collect()
+}
+
+/// Background diff/content tasks for the tabs selected by
+/// [`open_tab_refresh_paths`]. Callers invalidate `diff_cache` entries for
+/// these paths first so a concurrent open cannot serve the stale cache.
+fn open_tab_refresh_tasks(state: &AppState, refresh: &[TabRefresh]) -> Vec<Task<Message>> {
+    let mut tasks = Vec::new();
+    for (path, needs_content) in refresh {
+        tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
+        if *needs_content {
+            tasks.push(file_content_task(state.repo_path.clone(), path.clone()));
+        }
+    }
+    tasks
+}
+
 fn stage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
     let msg_path = rel_path.clone();
     Task::perform(
@@ -688,13 +726,17 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 state.active_tab = Some(tab_index);
                 return Task::none();
             }
-            // Serve from cache when available; otherwise load in background.
+            // Serve from cache when available, but still revalidate in
+            // background so an external edit cannot leave a stale diff on
+            // screen. The content task below snapshots the disk fingerprint
+            // on arrival, which keeps later polls quiet when unchanged.
             let mut tab = DiffTab::new(path.clone());
             let mut tasks = Vec::new();
             match state.diff_cache.get(&path) {
                 Some(cached) => {
                     tab.diff_lines = cached.clone();
                     tab.diff_loaded = true;
+                    tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
                 }
                 None => {
                     tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
@@ -861,6 +903,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::RefreshStatus => {
             state.busy = true;
             state.clear_toast();
+            // Force open tabs to reload even when their on-disk fingerprint
+            // looks unchanged; consumed by the next `StatusLoaded`.
+            state.force_tab_refresh = true;
             status_task(state.repo_path.clone())
         }
         Message::RefreshHistory => {
@@ -1130,9 +1175,24 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     {
                         state.pending_discard = None;
                     }
-                    Task::none()
+                    // Reload open tabs whose workdir file changed externally
+                    // (or every tab after a manual refresh). Dirty tabs get a
+                    // diff-only refresh so the model is marked stale without
+                    // moving anchors under unsaved edits. Manual refresh sets
+                    // `force_tab_refresh`; automatic polls rely on the
+                    // on-disk fingerprint so unchanged tabs keep their gaps.
+                    let refresh = open_tab_refresh_paths(state);
+                    state.force_tab_refresh = false;
+                    for (path, _) in &refresh {
+                        state.diff_cache.remove(path);
+                    }
+                    let tasks = open_tab_refresh_tasks(state, &refresh);
+                    Task::batch(tasks)
                 }
-                Err(err) => show_error(state, err),
+                Err(err) => {
+                    state.force_tab_refresh = false;
+                    show_error(state, err)
+                }
             }
         }
         Message::DiffLoaded(path, result) => {
@@ -1173,23 +1233,41 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             match result {
                 Ok(content) => {
                     if let Some(tab) = tab_index.and_then(|i| state.tabs.get_mut(i)) {
-                        let (lines, final_newline) = git::split_content_lines(&content);
-                        tab.base_lines = lines;
-                        tab.final_newline = final_newline;
-                        tab.content_loaded = true;
-                        tab.content_error = None;
-                        if tab.diff_loaded && !tab.is_dirty() {
-                            tab.rebuild_model();
+                        if tab.is_dirty() {
+                            // A load queued while clean raced unsaved edits:
+                            // keep the editing base and flag the model stale
+                            // instead of shifting anchors under the user.
+                            if tab.diff_loaded {
+                                tab.stale_model = true;
+                            }
+                        } else {
+                            let (lines, final_newline) = git::split_content_lines(&content);
+                            tab.base_lines = lines;
+                            tab.final_newline = final_newline;
+                            tab.content_loaded = true;
+                            tab.content_error = None;
+                            tab.snapshot_disk_state(&state.repo_path);
+                            if tab.diff_loaded {
+                                tab.rebuild_model();
+                            }
                         }
                     }
                 }
                 Err(err) => {
                     // Expected read-only cases (binary, too large, unreadable)
                     // are already explained by the tab status line, so keep
-                    // them out of the global error banner.
+                    // them out of the global error banner. Dirty tabs keep
+                    // their editing base; only flag staleness.
                     if let Some(tab) = tab_index.and_then(|i| state.tabs.get_mut(i)) {
-                        tab.content_loaded = true;
-                        tab.content_error = Some(err);
+                        if tab.is_dirty() {
+                            if tab.diff_loaded {
+                                tab.stale_model = true;
+                            }
+                        } else {
+                            tab.content_loaded = true;
+                            tab.content_error = Some(err);
+                            tab.snapshot_disk_state(&state.repo_path);
+                        }
                     }
                 }
             }
@@ -1434,6 +1512,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                         tab.base_lines = lines;
                         tab.final_newline = final_newline;
                         tab.clear_edits();
+                        tab.snapshot_disk_state(&state.repo_path);
                     }
                     state.diff_cache.remove(&path);
                     let mut tasks = vec![
@@ -1490,6 +1569,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.history_context_menu = None;
                     state.pending_history_reset = None;
                     state.new_branch_name.clear();
+                    state.force_tab_refresh = false;
                     state.busy = true;
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
@@ -1954,7 +2034,18 @@ pub fn run() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{menu_offset, should_close_menu};
+    use super::{menu_offset, open_tab_refresh_paths, should_close_menu};
+    use crate::app::state::{AppState, DiffTab};
+    use std::path::PathBuf;
+
+    fn loaded_tab(repo: &std::path::Path, name: &str) -> DiffTab {
+        let mut tab = DiffTab::new(PathBuf::from(name));
+        tab.diff_loaded = true;
+        tab.content_loaded = true;
+        tab.base_lines = vec!["one".to_string()];
+        tab.snapshot_disk_state(repo);
+        tab
+    }
 
     #[test]
     fn stale_close_timer_does_not_close_menu() {
@@ -1972,5 +2063,65 @@ mod tests {
         assert!((y - 154.0).abs() < f32::EPSILON);
         let (x, y) = menu_offset(iced::Point::new(5000.0, 5000.0));
         assert!(x <= 1280.0 - 300.0 && y <= 800.0 - 480.0);
+    }
+
+    #[test]
+    fn unchanged_tabs_stay_quiet_on_automatic_poll() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut state = AppState::new(dir.path().to_path_buf());
+        state.tabs.push(loaded_tab(dir.path(), "demo.txt"));
+        assert!(open_tab_refresh_paths(&state).is_empty());
+    }
+
+    #[test]
+    fn changed_clean_tab_reloads_diff_and_content() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut state = AppState::new(dir.path().to_path_buf());
+        state.tabs.push(loaded_tab(dir.path(), "demo.txt"));
+        std::fs::write(dir.path().join("demo.txt"), "one\ntwo\n").expect("write must work");
+        let refresh = open_tab_refresh_paths(&state);
+        assert_eq!(refresh.len(), 1);
+        assert_eq!(refresh[0].0, PathBuf::from("demo.txt"));
+        assert!(refresh[0].1, "clean tab reloads diff and content");
+    }
+
+    #[test]
+    fn changed_dirty_tab_reloads_diff_only() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut state = AppState::new(dir.path().to_path_buf());
+        let mut tab = loaded_tab(dir.path(), "demo.txt");
+        tab.insert_extra_at(0, 0, "unsaved".to_string());
+        assert!(tab.is_dirty());
+        state.tabs.push(tab);
+        std::fs::write(dir.path().join("demo.txt"), "one\ntwo\n").expect("write must work");
+        let refresh = open_tab_refresh_paths(&state);
+        assert_eq!(refresh.len(), 1);
+        assert_eq!(refresh[0].0, PathBuf::from("demo.txt"));
+        assert!(!refresh[0].1, "dirty tab reloads diff only");
+    }
+
+    #[test]
+    fn manual_refresh_reloads_unchanged_tabs() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut state = AppState::new(dir.path().to_path_buf());
+        state.tabs.push(loaded_tab(dir.path(), "demo.txt"));
+        state.force_tab_refresh = true;
+        let refresh = open_tab_refresh_paths(&state);
+        assert_eq!(refresh.len(), 1);
+        assert!(refresh[0].1);
+    }
+
+    #[test]
+    fn tabs_still_loading_are_skipped() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut state = AppState::new(dir.path().to_path_buf());
+        state.tabs.push(DiffTab::new(PathBuf::from("demo.txt")));
+        state.force_tab_refresh = true;
+        assert!(open_tab_refresh_paths(&state).is_empty());
     }
 }

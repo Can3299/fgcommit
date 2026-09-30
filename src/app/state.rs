@@ -6,7 +6,8 @@ use crate::git::{
 };
 use iced::widget::text_editor;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// One inserted line in the inline diff editor.
 ///
@@ -82,6 +83,12 @@ pub struct DiffTab {
     /// True when a background reload arrived while the tab had unsaved
     /// edits, so colors/anchors may lag behind the edits.
     pub stale_model: bool,
+    /// Last observed workdir fingerprint (mtime + size) for this file.
+    /// `None` means the file was never successfully snapshotted (new tab
+    /// or previously missing/unreadable).
+    pub disk_mtime: Option<SystemTime>,
+    /// Last observed workdir file size in bytes (companion of `disk_mtime`).
+    pub disk_size: u64,
 }
 
 /// Keep only the first line of a text.
@@ -114,6 +121,51 @@ impl DiffTab {
             row_contents: HashMap::new(),
             expanded_gaps: HashSet::new(),
             stale_model: false,
+            disk_mtime: None,
+            disk_size: 0,
+        }
+    }
+
+    /// Record the current on-disk fingerprint of this tab's file.
+    ///
+    /// Called after content is loaded or saved so later polls can tell
+    /// external edits apart from an unchanged file. Missing or unreadable
+    /// files reset the snapshot so the next poll treats them as changed.
+    pub fn snapshot_disk_state(&mut self, repo_path: &Path) {
+        let absolute = repo_path.join(&self.path);
+        match std::fs::metadata(&absolute) {
+            Ok(meta) => {
+                self.disk_mtime = meta.modified().ok();
+                self.disk_size = meta.len();
+            }
+            Err(_) => {
+                self.disk_mtime = None;
+                self.disk_size = 0;
+            }
+        }
+    }
+
+    /// Whether the workdir file differs from the last snapshot.
+    ///
+    /// Compares current mtime + size against the stored fingerprint without
+    /// reading file contents, so status polls stay cheap. A tab without a
+    /// snapshot, or one whose file vanished, counts as changed so the UI
+    /// reloads instead of showing stale content.
+    pub fn disk_changed(&self, repo_path: &Path) -> bool {
+        let absolute = repo_path.join(&self.path);
+        match std::fs::metadata(&absolute) {
+            Ok(meta) => {
+                let mtime = meta.modified().ok();
+                let size = meta.len();
+                match self.disk_mtime {
+                    None => true,
+                    Some(known) => match mtime {
+                        None => true,
+                        Some(current) => current != known || size != self.disk_size,
+                    },
+                }
+            }
+            Err(_) => self.disk_mtime.is_some() || self.content_loaded,
         }
     }
 
@@ -466,6 +518,10 @@ pub struct AppState {
     pub pending_history_reset: Option<String>,
     /// Branch name typed into the history context menu.
     pub new_branch_name: String,
+    /// Manual refresh forces open tabs to reload even when their on-disk
+    /// fingerprint looks unchanged. Set by `RefreshStatus`, consumed by the
+    /// next `StatusLoaded` so automatic polls stay cheap and quiet.
+    pub force_tab_refresh: bool,
 }
 
 impl AppState {
@@ -494,6 +550,7 @@ impl AppState {
             menu_close_seq: 0,
             pending_history_reset: None,
             new_branch_name: String::new(),
+            force_tab_refresh: false,
         }
     }
 
@@ -785,5 +842,33 @@ mod tests {
         let view = historic_view("bbb", "12345678", &long);
         let expected: String = "x".repeat(24);
         assert_eq!(view.tab_title(), format!("12345678 {expected}"));
+    }
+
+    #[test]
+    fn disk_snapshot_detects_external_change() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        // No snapshot yet: counts as changed so the first poll reloads.
+        assert!(tab.disk_changed(dir.path()));
+        tab.snapshot_disk_state(dir.path());
+        assert!(!tab.disk_changed(dir.path()));
+        // External edit with different size is detected even when the
+        // filesystem mtime granularity is coarse.
+        std::fs::write(dir.path().join("demo.txt"), "one\ntwo\n").expect("write must work");
+        assert!(tab.disk_changed(dir.path()));
+        tab.snapshot_disk_state(dir.path());
+        assert!(!tab.disk_changed(dir.path()));
+    }
+
+    #[test]
+    fn disk_snapshot_treats_missing_file_as_changed() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.snapshot_disk_state(dir.path());
+        assert!(!tab.disk_changed(dir.path()));
+        std::fs::remove_file(dir.path().join("demo.txt")).expect("remove must work");
+        assert!(tab.disk_changed(dir.path()));
     }
 }
