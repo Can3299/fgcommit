@@ -229,7 +229,16 @@ pub fn diff_lines_from(diff: &git2::Diff) -> Result<(Vec<DiffLine>, bool)> {
     );
 
     if let Err(err) = foreach_result {
-        return Err(anyhow::anyhow!("failed to stream diff: {}", err.message()));
+        // Returning `false` from a `foreach` callback aborts iteration with
+        // `GIT_EUSER`. The only abort path above is hitting `MAX_DIFF_LINES`,
+        // so treat that code as expected truncation instead of a failure.
+        // `libgit2` sets no message for user aborts, which previously surfaced
+        // as the confusing "failed to stream diff: no error".
+        let is_truncation_abort =
+            err.code() == git2::ErrorCode::User && lines.borrow().len() >= MAX_DIFF_LINES;
+        if !is_truncation_abort {
+            return Err(anyhow::anyhow!("failed to stream diff: {}", err.message()));
+        }
     }
 
     let mut lines = lines.into_inner();
@@ -538,8 +547,8 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_inline_model, load_diff_with_context, render_inline_save, split_content_lines,
-        truncate,
+        MAX_DIFF_LINES, build_inline_model, load_diff, load_diff_with_context, render_inline_save,
+        split_content_lines, truncate,
     };
     use crate::git::DiffLineKind;
     use std::collections::{HashMap, HashSet};
@@ -717,5 +726,42 @@ mod tests {
             .count();
         assert!(full_context > minimal_context);
         assert!(full_context >= 39);
+    }
+
+    #[test]
+    fn large_diff_truncates_instead_of_failing() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let repo_path = dir.path();
+        git2::Repository::init(repo_path).expect("test repo must init");
+        let line_count = MAX_DIFF_LINES + 600;
+        let body: String = (1..=line_count).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(repo_path.join("huge.txt"), &body).expect("write must work");
+        crate::git::stage_file(repo_path, std::path::Path::new("huge.txt"))
+            .expect("stage must work");
+        crate::git::create_commit(repo_path, "add huge", "").expect("commit must work");
+
+        let edited: String = (1..=line_count)
+            .map(|n| {
+                if n == line_count / 2 {
+                    "changed line\n".to_string()
+                } else {
+                    format!("line {n}\n")
+                }
+            })
+            .collect();
+        std::fs::write(repo_path.join("huge.txt"), &edited).expect("write must work");
+
+        // Full-context workdir diffs exceed the cap here. The user-abort from
+        // `Diff::foreach` must surface as a truncated diff, not as
+        // "failed to stream diff: no error".
+        let lines = load_diff(repo_path, std::path::Path::new("huge.txt"))
+            .expect("large diff must load without error");
+        assert_eq!(lines.len(), MAX_DIFF_LINES + 1);
+        let footer = lines.last().expect("truncated diff must have a footer");
+        assert!(
+            footer.content.contains("diff truncated at"),
+            "last line must explain truncation, got: {}",
+            footer.content
+        );
     }
 }
