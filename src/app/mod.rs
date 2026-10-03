@@ -24,6 +24,8 @@ pub enum Message {
     CommitTitleChanged(String),
     CommitBodyEdited(iced::widget::text_editor::Action),
     CommitPressed,
+    CommitOptionsToggled,
+    CommitOptionsClosed,
     DiscardPressed,
     CancelDiscard,
     // Change list
@@ -638,6 +640,14 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.commit_body.perform(action);
             Task::none()
         }
+        Message::CommitOptionsToggled => {
+            state.commit_options_open = !state.commit_options_open;
+            Task::none()
+        }
+        Message::CommitOptionsClosed => {
+            state.commit_options_open = false;
+            Task::none()
+        }
         Message::CommitPressed => {
             state.show_working_copy();
             state.pending_discard = None;
@@ -679,6 +689,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.tabs.clear();
                     state.active_tab = None;
                     state.show_working_copy();
+                    state.commit_options_open = false;
                     let expiry = show_success(state, format!("Committed {short}"));
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
@@ -728,6 +739,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Ok(()) => {
                     log::warn!("all changes discarded in {}", state.repo_path.display());
                     state.diff_cache.clear();
+                    state.commit_options_open = false;
                     let expiry = show_success(state, "All changes discarded.".to_string());
                     Task::batch(vec![status_task(state.repo_path.clone()), expiry])
                 }
@@ -1610,6 +1622,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.show_working_copy();
                     state.clear_toast();
                     state.confirm_discard = false;
+                    state.commit_options_open = false;
                     state.pending_discard = None;
                     state.history_context_menu = None;
                     state.pending_history_reset = None;
@@ -2081,7 +2094,7 @@ pub fn run() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{menu_offset, open_tab_refresh_paths, should_close_menu};
+    use super::{Message, menu_offset, open_tab_refresh_paths, should_close_menu, update};
     use crate::app::state::{AppState, DiffTab};
     use std::path::PathBuf;
 
@@ -2092,6 +2105,19 @@ mod tests {
         tab.base_lines = vec!["one".to_string()];
         tab.snapshot_disk_state(repo);
         tab
+    }
+
+    #[test]
+    fn commit_options_toggle_and_close() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert!(!state.commit_options_open);
+        let _ = update(&mut state, Message::CommitOptionsToggled);
+        assert!(state.commit_options_open);
+        let _ = update(&mut state, Message::CommitOptionsToggled);
+        assert!(!state.commit_options_open);
+        let _ = update(&mut state, Message::CommitOptionsToggled);
+        let _ = update(&mut state, Message::CommitOptionsClosed);
+        assert!(!state.commit_options_open);
     }
 
     #[test]

@@ -286,6 +286,60 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
+/// Left half of the split Commit button (main action).
+///
+/// Shares the primary indigo look but rounds only the left corners so it
+/// visually joins the chevron toggle on its right.
+pub fn primary_split_main(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = primary_button(theme, status);
+    style.border.radius = iced::border::left(8.0);
+    style
+}
+
+/// Right half of the split Commit button (menu toggle).
+///
+/// Shares the primary indigo look but rounds only the right corners so it
+/// visually joins the main Commit action on its left. The idle background is
+/// a touch darker than the main half, leaving a subtle hairline separation
+/// between the two halves; hover and pressed states reunite them.
+pub fn primary_split_toggle(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = primary_button(theme, status);
+    if matches!(status, button::Status::Active) {
+        style.background = Some(Background::Color(Color::from_rgb(0.40, 0.45, 0.88)));
+    }
+    style.border.radius = iced::border::right(8.0);
+    style
+}
+
+/// Danger entry inside a floating dropdown menu (discard actions).
+///
+/// Borderless variant of `danger_button` tuned for menu cards: soft red tint
+/// with red text at rest, solid red with white text on hover/press, so the
+/// menu matches the dark surfaces instead of drawing a heavy red outline.
+pub fn dropdown_danger_item(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::danger(theme, status);
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            (Color::from_rgb(0.68, 0.22, 0.24), Color::WHITE)
+        }
+        button::Status::Disabled => (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.02),
+            Color::from_rgb(0.50, 0.50, 0.55),
+        ),
+        button::Status::Active => (
+            Color::from_rgba(0.85, 0.30, 0.33, 0.16),
+            Color::from_rgb(1.0, 0.55, 0.57),
+        ),
+    };
+    style.background = Some(Background::Color(background));
+    style.text_color = text_color;
+    style.border = Border {
+        radius: 8.0.into(),
+        ..Default::default()
+    };
+    style
+}
+
 /// Soft neutral button (Refresh, Stage all, toggles).
 pub fn soft_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = button::secondary(theme, status);

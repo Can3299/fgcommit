@@ -500,6 +500,9 @@ pub struct AppState {
     pub busy: bool,
     /// Two-step discard confirmation flag.
     pub confirm_discard: bool,
+    /// Whether the commit options menu (secondary actions under the
+    /// split Commit button) is expanded.
+    pub commit_options_open: bool,
     /// Repository-relative path awaiting per-file discard confirmation.
     /// `None` means no per-file discard is armed.
     pub pending_discard: Option<PathBuf>,
@@ -551,6 +554,7 @@ impl AppState {
             active_history_tab: None,
             busy: false,
             confirm_discard: false,
+            commit_options_open: false,
             pending_discard: None,
             history_context_menu: None,
             last_cursor: None,
@@ -591,11 +595,6 @@ impl AppState {
     /// Number of files with staged changes.
     pub fn staged_count(&self) -> usize {
         self.files.iter().filter(|f| f.staged).count()
-    }
-
-    /// Number of files with unstaged changes.
-    pub fn unstaged_count(&self) -> usize {
-        self.files.iter().filter(|f| f.unstaged).count()
     }
 
     /// Whether the commit button should be enabled.

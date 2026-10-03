@@ -1,10 +1,34 @@
 //! Small widgets for the top commit panel:
-//! title input, body editor, Commit / Discard buttons.
+//! title input, body editor and the split Commit button with its
+//! expandable secondary-actions menu.
 
 use crate::app::Message;
 use crate::app::styles;
+use crate::ui::drop_menu::DropMenu;
 use iced::widget::{button, column, container, row, text, text_editor, text_input};
 use iced::{Element, Fill};
+
+/// Secondary action shown in the expandable menu under the Commit button.
+///
+/// Add new entries to [`secondary_actions`] to extend the menu; the view
+/// below renders every entry as a full-width button automatically.
+struct SecondaryAction {
+    label: String,
+    message: Message,
+}
+
+/// Secondary actions available under the Commit split button.
+fn secondary_actions(state: &crate::app::AppState) -> Vec<SecondaryAction> {
+    let discard_label = if state.confirm_discard {
+        "Click again to confirm discard"
+    } else {
+        "Discard all changes"
+    };
+    vec![SecondaryAction {
+        label: discard_label.to_string(),
+        message: Message::DiscardPressed,
+    }]
+}
 
 /// Render the commit message panel (top of the left column).
 pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
@@ -20,32 +44,53 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
         .style(styles::rounded_editor)
         .on_action(Message::CommitBodyEdited);
 
-    let commit_button = button(text("Commit").size(14))
-        .on_press_maybe(state.can_commit().then_some(Message::CommitPressed))
-        .style(styles::primary_button)
-        .padding([9, 20]);
-
-    let discard_label = if state.confirm_discard {
-        "Confirm discard?"
+    let staged = state.staged_count();
+    let commit_label = if staged > 0 {
+        format!("Commit ({staged})")
     } else {
-        "Discard all"
+        "Commit".to_string()
     };
-    let discard_button = button(text(discard_label).size(14))
-        .on_press_maybe((!state.busy).then_some(Message::DiscardPressed))
-        .style(styles::danger_button)
-        .padding([9, 16]);
+    let commit_button = button(text(commit_label).size(14))
+        .on_press_maybe(state.can_commit().then_some(Message::CommitPressed))
+        .style(styles::primary_split_main)
+        .padding([9, 20])
+        .width(Fill);
 
-    let staged_hint = text(format!(
-        "{} staged • {} unstaged",
-        state.staged_count(),
-        state.unstaged_count()
-    ))
-    .size(12)
-    .color(styles::text_muted());
+    let chevron = if state.commit_options_open {
+        "\u{25B4}"
+    } else {
+        "\u{25BE}"
+    };
+    let menu_toggle = button(text(chevron).size(14))
+        .on_press_maybe((!state.busy).then_some(Message::CommitOptionsToggled))
+        .style(styles::primary_split_toggle)
+        .padding([9, 14]);
 
-    let buttons = row![commit_button, discard_button, staged_hint]
-        .spacing(5)
-        .align_y(iced::Alignment::Center);
+    let split_button = row![commit_button, menu_toggle]
+        .spacing(0)
+        .align_y(iced::Alignment::Center)
+        .width(Fill);
+
+    // The menu floats above the widgets below instead of pushing them
+    // aside: `DropMenu` reports only the split button size to the layout.
+    // Extend `secondary_actions` to add new entries to the floating card.
+    let mut dropdown = DropMenu::new(split_button, Message::CommitOptionsClosed);
+    if state.commit_options_open {
+        let mut items = column![].spacing(6);
+        for action in secondary_actions(state) {
+            let item = button(text(action.label).size(13))
+                .on_press_maybe((!state.busy).then_some(action.message))
+                .style(styles::dropdown_danger_item)
+                .padding([8, 12])
+                .width(Fill);
+            items = items.push(item);
+        }
+        let floating = container(items)
+            .padding(10)
+            .width(Fill)
+            .style(styles::context_menu);
+        dropdown = dropdown.menu(floating);
+    }
 
     container(
         column![
@@ -54,7 +99,7 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
                 .color(styles::text_primary()),
             title_input,
             body_editor,
-            buttons,
+            Element::new(dropdown),
         ]
         .spacing(5),
     )
