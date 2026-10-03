@@ -9,6 +9,7 @@ pub mod history;
 pub mod history_ops;
 pub mod repository;
 pub mod stage;
+pub mod stats;
 pub mod status;
 
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub use history_ops::{
 };
 pub use repository::{default_repo_path, discard_all_changes, discard_file, discover_repo};
 pub use stage::{stage_file, unstage_file};
+pub use stats::{ChangesStats, compute_changes_stats};
 pub use status::{FileChangeKind, FileStatus, load_status};
 
 use thiserror::Error;

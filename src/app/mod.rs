@@ -5,7 +5,7 @@ pub mod styles;
 
 pub use state::{AppState, DiffTab, HistoricCommitView, HistoryContextMenu, RowKey, ToastKind};
 
-use crate::git::{self, CommitDetails, CommitSummary, DiffLine, FileStatus};
+use crate::git::{self, ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus};
 use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
 use iced::widget::text_editor::{
     Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
@@ -34,6 +34,7 @@ pub enum Message {
     StageAll,
     UnstageAll,
     RefreshStatus,
+    ChangesStatsHovered,
     // Repository picker
     OpenRepo,
     RepoPicked(Option<PathBuf>),
@@ -79,6 +80,7 @@ pub enum Message {
     SaveTab(usize),
     // Background results
     StatusLoaded(Result<Vec<FileStatus>, String>),
+    ChangesStatsLoaded(Result<ChangesStats, String>),
     HistoryLoaded(Result<Vec<CommitSummary>, String>),
     CommitDetailsLoaded(String, Result<CommitDetails, String>),
     HistoryFileDiffLoaded(String, PathBuf, Result<Vec<DiffLine>, String>),
@@ -183,6 +185,24 @@ fn open_tab_refresh_tasks(state: &AppState, refresh: &[TabRefresh]) -> Vec<Task<
         }
     }
     tasks
+}
+
+/// Load aggregate change statistics in a blocking thread.
+///
+/// Only spawned when the Changes info button is hovered, so idle polls and
+/// renders never pay for line counting.
+fn changes_stats_task(repo_path: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::compute_changes_stats(&repo_path)).await
+            {
+                Ok(Ok(stats)) => Message::ChangesStatsLoaded(Ok(stats)),
+                Ok(Err(err)) => Message::ChangesStatsLoaded(Err(format!("{err:#}"))),
+                Err(err) => Message::ChangesStatsLoaded(Err(format!("stats failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
 }
 
 fn stage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
@@ -908,6 +928,28 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.force_tab_refresh = true;
             status_task(state.repo_path.clone())
         }
+        Message::ChangesStatsHovered => {
+            // Stale-while-revalidate: keep showing the cached summary while
+            // a fresh computation runs, so the tooltip never flickers.
+            if state.changes_stats_loading {
+                return Task::none();
+            }
+            state.changes_stats_loading = true;
+            changes_stats_task(state.repo_path.clone())
+        }
+        Message::ChangesStatsLoaded(result) => {
+            state.changes_stats_loading = false;
+            match result {
+                Ok(stats) => {
+                    state.changes_stats = Some(stats);
+                    state.changes_stats_error = None;
+                }
+                Err(err) => {
+                    state.changes_stats_error = Some(err);
+                }
+            }
+            Task::none()
+        }
         Message::RefreshHistory => {
             state.busy = true;
             state.clear_toast();
@@ -1165,6 +1207,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(files) => {
+                    if files != state.files {
+                        state.invalidate_changes_stats();
+                    }
                     state.files = files;
                     state.prune_cache();
                     state.prune_tabs();
@@ -1570,6 +1615,8 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.pending_history_reset = None;
                     state.new_branch_name.clear();
                     state.force_tab_refresh = false;
+                    state.invalidate_changes_stats();
+                    state.changes_stats_loading = false;
                     state.busy = true;
                     Task::batch(vec![
                         status_task(state.repo_path.clone()),
@@ -1958,7 +2005,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         scrollable(
             column![
                 commit_panel::view(state),
-                file_list::view(&state.files, state.busy, state.pending_discard.as_deref()),
+                file_list::view(state),
                 history_panel::view(state),
             ]
             .spacing(SECTION_GAP)

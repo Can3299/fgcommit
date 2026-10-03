@@ -1,8 +1,8 @@
 //! Central application state.
 
 use crate::git::{
-    CommitDetails, CommitSummary, DiffLine, FileStatus, build_inline_model, diff_covers_base,
-    is_binary_diff, is_truncated_diff, strip_trailing_cr,
+    ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, build_inline_model,
+    diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
 };
 use iced::widget::text_editor;
 use std::collections::{HashMap, HashSet};
@@ -522,6 +522,14 @@ pub struct AppState {
     /// fingerprint looks unchanged. Set by `RefreshStatus`, consumed by the
     /// next `StatusLoaded` so automatic polls stay cheap and quiet.
     pub force_tab_refresh: bool,
+    /// Cached aggregate change statistics shown in the Changes info tooltip.
+    /// Computed lazily on hover so polls and renders stay cheap; cleared
+    /// when the file list changes.
+    pub changes_stats: Option<ChangesStats>,
+    /// True while a background statistics computation is running.
+    pub changes_stats_loading: bool,
+    /// Last statistics failure, shown in the tooltip until the next hover.
+    pub changes_stats_error: Option<String>,
 }
 
 impl AppState {
@@ -551,6 +559,9 @@ impl AppState {
             pending_history_reset: None,
             new_branch_name: String::new(),
             force_tab_refresh: false,
+            changes_stats: None,
+            changes_stats_loading: false,
+            changes_stats_error: None,
         }
     }
 
@@ -650,6 +661,12 @@ impl AppState {
     pub fn prune_cache(&mut self) {
         self.diff_cache
             .retain(|path, _| self.files.iter().any(|f| &f.path == path));
+    }
+
+    /// Drop cached change statistics so the next hover recomputes them.
+    pub fn invalidate_changes_stats(&mut self) {
+        self.changes_stats = None;
+        self.changes_stats_error = None;
     }
 
     /// Remove tabs whose files vanished from the change list.
