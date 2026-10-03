@@ -5,7 +5,9 @@ pub mod styles;
 
 pub use state::{AppState, DiffTab, HistoricCommitView, HistoryContextMenu, RowKey, ToastKind};
 
-use crate::git::{self, ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus};
+use crate::git::{
+    self, ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, StashEntry,
+};
 use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
 use iced::widget::text_editor::{
     Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
@@ -28,6 +30,21 @@ pub enum Message {
     CommitOptionsClosed,
     DiscardPressed,
     CancelDiscard,
+    // Stash (commit options `>` menus)
+    StashPressed,
+    StashEditorOpened,
+    StashEditorClosed,
+    StashMessageChanged(String),
+    StashIncludeUntrackedToggled,
+    StashConfirmed,
+    StashFinished(Result<String, String>),
+    PopStashPressed,
+    StashListOpened,
+    StashListClosed,
+    StashListLoaded(Result<Vec<StashEntry>, String>),
+    PopStashRequested(usize),
+    DropStashRequested(usize),
+    StashActionFinished(Result<String, String>),
     // Change list
     FileClicked(usize),
     StageFile(usize),
@@ -529,6 +546,68 @@ fn branch_task(repo_path: PathBuf, name: String, oid: String) -> Task<Message> {
     history_action_task(move || git::create_branch_at_commit(&repo_path, &name, &oid))
 }
 
+/// Stash current changes in a blocking thread.
+///
+/// `message` is `None` for the git-standard generated WIP message.
+fn stash_push_task(
+    repo_path: PathBuf,
+    message: Option<String>,
+    include_untracked: bool,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                git::stash_push(&repo_path, message.as_deref(), include_untracked)
+            })
+            .await
+            {
+                Ok(Ok(info)) => Message::StashFinished(Ok(info)),
+                Ok(Err(err)) => Message::StashFinished(Err(format!("{err:#}"))),
+                Err(err) => Message::StashFinished(Err(format!("stash failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
+}
+
+/// Load the stash list in a blocking thread.
+fn stash_list_task(repo_path: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || git::list_stashes(&repo_path)).await {
+                Ok(Ok(entries)) => Message::StashListLoaded(Ok(entries)),
+                Ok(Err(err)) => Message::StashListLoaded(Err(format!("{err:#}"))),
+                Err(err) => Message::StashListLoaded(Err(format!("stash list failed: {err}"))),
+            }
+        },
+        |msg| msg,
+    )
+}
+
+/// Pop or drop one stash entry in a blocking thread.
+fn stash_entry_task(repo_path: PathBuf, index: usize, drop: bool) -> Task<Message> {
+    Task::perform(
+        async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                if drop {
+                    git::drop_stash(&repo_path, index)
+                } else {
+                    git::pop_stash(&repo_path, index)
+                }
+            })
+            .await;
+            match outcome {
+                Ok(Ok(info)) => Message::StashActionFinished(Ok(info)),
+                Ok(Err(err)) => Message::StashActionFinished(Err(format!("{err:#}"))),
+                Err(err) => {
+                    Message::StashActionFinished(Err(format!("stash action failed: {err}")))
+                }
+            }
+        },
+        |msg| msg,
+    )
+}
+
 /// How long success and guidance toasts stay visible.
 const INFO_TOAST_DURATION: Duration = Duration::from_secs(3);
 /// How long error toasts stay visible.
@@ -729,6 +808,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.confirm_discard = false;
             state.pending_discard = None;
             state.pending_history_reset = None;
+            state.pending_stash_drop = None;
             state.clear_toast();
             Task::none()
         }
@@ -742,6 +822,163 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.commit_options_open = false;
                     let expiry = show_success(state, "All changes discarded.".to_string());
                     Task::batch(vec![status_task(state.repo_path.clone()), expiry])
+                }
+                Err(err) => show_error(state, err),
+            }
+        }
+        Message::StashPressed => {
+            if state.busy {
+                return Task::none();
+            }
+            state.show_working_copy();
+            state.pending_discard = None;
+            state.commit_options_open = false;
+            state.stash_editor_open = false;
+            state.busy = true;
+            state.clear_toast();
+            stash_push_task(state.repo_path.clone(), None, state.stash_include_untracked)
+        }
+        Message::StashEditorOpened => {
+            state.commit_options_open = false;
+            state.stash_editor_open = true;
+            state.pending_stash_drop = None;
+            Task::none()
+        }
+        Message::StashEditorClosed => {
+            state.stash_editor_open = false;
+            Task::none()
+        }
+        Message::StashMessageChanged(message) => {
+            state.stash_message = message;
+            Task::none()
+        }
+        Message::StashIncludeUntrackedToggled => {
+            state.stash_include_untracked = !state.stash_include_untracked;
+            Task::none()
+        }
+        Message::StashConfirmed => {
+            if state.busy {
+                return Task::none();
+            }
+            state.show_working_copy();
+            state.pending_discard = None;
+            state.commit_options_open = false;
+            state.busy = true;
+            state.clear_toast();
+            let message = if state.stash_message.trim().is_empty() {
+                None
+            } else {
+                Some(state.stash_message.clone())
+            };
+            stash_push_task(
+                state.repo_path.clone(),
+                message,
+                state.stash_include_untracked,
+            )
+        }
+        Message::StashFinished(result) => {
+            state.busy = false;
+            match result {
+                Ok(info) => {
+                    log::info!("stash: {info}");
+                    state.diff_cache.clear();
+                    state.commit_options_open = false;
+                    state.stash_editor_open = false;
+                    state.stash_message.clear();
+                    let expiry = show_success(state, info);
+                    let mut tasks = vec![status_task(state.repo_path.clone()), expiry];
+                    if state.stash_list_open {
+                        state.stash_list_loading = true;
+                        tasks.push(stash_list_task(state.repo_path.clone()));
+                    }
+                    Task::batch(tasks)
+                }
+                Err(err) => show_error(state, err),
+            }
+        }
+        Message::PopStashPressed => {
+            if state.busy {
+                return Task::none();
+            }
+            state.show_working_copy();
+            state.pending_discard = None;
+            state.commit_options_open = false;
+            state.stash_list_open = false;
+            state.busy = true;
+            state.clear_toast();
+            stash_entry_task(state.repo_path.clone(), 0, false)
+        }
+        Message::StashListOpened => {
+            state.commit_options_open = false;
+            state.stash_list_open = true;
+            state.stash_list_loading = true;
+            state.pending_stash_drop = None;
+            state.clear_toast();
+            stash_list_task(state.repo_path.clone())
+        }
+        Message::StashListClosed => {
+            state.stash_list_open = false;
+            state.stash_list_loading = false;
+            state.pending_stash_drop = None;
+            state.clear_toast();
+            Task::none()
+        }
+        Message::StashListLoaded(result) => {
+            state.stash_list_loading = false;
+            match result {
+                Ok(entries) => {
+                    state.stash_list = entries;
+                    Task::none()
+                }
+                Err(err) => show_error(state, err),
+            }
+        }
+        Message::PopStashRequested(index) => {
+            if state.busy {
+                return Task::none();
+            }
+            state.show_working_copy();
+            state.pending_discard = None;
+            state.pending_stash_drop = None;
+            state.busy = true;
+            state.clear_toast();
+            stash_entry_task(state.repo_path.clone(), index, false)
+        }
+        Message::DropStashRequested(index) => {
+            if state.busy {
+                return Task::none();
+            }
+            let armed = state.pending_stash_drop == Some(index);
+            if !armed {
+                state.pending_stash_drop = Some(index);
+                show_persistent_info(
+                    state,
+                    format!("Click Drop again to permanently delete stash #{index}."),
+                );
+                return Task::none();
+            }
+            state.pending_stash_drop = None;
+            state.busy = true;
+            state.clear_toast();
+            stash_entry_task(state.repo_path.clone(), index, true)
+        }
+        Message::StashActionFinished(result) => {
+            state.busy = false;
+            state.pending_stash_drop = None;
+            match result {
+                Ok(info) => {
+                    log::info!("stash action: {info}");
+                    state.diff_cache.clear();
+                    state.commit_options_open = false;
+                    let expiry = show_success(state, info);
+                    let mut tasks = vec![status_task(state.repo_path.clone()), expiry];
+                    if state.stash_list_open {
+                        state.stash_list_loading = true;
+                        tasks.push(stash_list_task(state.repo_path.clone()));
+                    } else {
+                        state.stash_list_open = false;
+                    }
+                    Task::batch(tasks)
                 }
                 Err(err) => show_error(state, err),
             }
@@ -1108,6 +1345,10 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.menu_close_seq = state.menu_close_seq.wrapping_add(1);
             state.pending_history_reset = None;
             state.new_branch_name.clear();
+            state.stash_editor_open = false;
+            state.stash_list_open = false;
+            state.stash_list_loading = false;
+            state.pending_stash_drop = None;
             state.clear_toast();
             Task::none()
         }
@@ -1627,6 +1868,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.history_context_menu = None;
                     state.pending_history_reset = None;
                     state.new_branch_name.clear();
+                    state.stash_editor_open = false;
+                    state.stash_message.clear();
+                    state.stash_list_open = false;
+                    state.stash_list_loading = false;
+                    state.stash_list.clear();
+                    state.pending_stash_drop = None;
                     state.force_tab_refresh = false;
                     state.invalidate_changes_stats();
                     state.changes_stats_loading = false;
@@ -1680,6 +1927,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.confirm_discard = false;
             state.pending_discard = None;
             state.pending_history_reset = None;
+            state.pending_stash_drop = None;
             Task::none()
         }
     }
@@ -1997,6 +2245,174 @@ fn history_context_overlay(state: &AppState) -> Option<Element<'_, Message>> {
     Some(stack![backdrop, placed].width(Fill).height(Fill).into())
 }
 
+/// Stash message editor opened via the `>` button next to `Stash changes`.
+///
+/// Centered modal in the same style as the history context menu. The message
+/// is optional: an empty input falls back to the git-standard WIP message.
+fn stash_editor_overlay(state: &AppState) -> Option<Element<'_, Message>> {
+    if !state.stash_editor_open {
+        return None;
+    }
+    let backdrop = MouseArea::new(container(column![]).width(Fill).height(Fill))
+        .on_press(Message::StashEditorClosed)
+        .on_right_press(Message::StashEditorClosed);
+    let message_input = text_input("Message (optional)...", &state.stash_message)
+        .on_input(Message::StashMessageChanged)
+        .padding(8)
+        .style(styles::rounded_input);
+    let untracked_label = if state.stash_include_untracked {
+        "☑ Include untracked files"
+    } else {
+        "☐ Include untracked files"
+    };
+    let untracked = button(text(untracked_label).size(13))
+        .style(styles::soft_button)
+        .on_press_maybe((!state.busy).then_some(Message::StashIncludeUntrackedToggled))
+        .padding([6, 12])
+        .width(Fill);
+    let cancel = button(text("Cancel").size(13))
+        .style(styles::soft_button)
+        .on_press(Message::StashEditorClosed)
+        .padding([6, 12])
+        .width(Fill);
+    let confirm = button(text("Stash changes").size(13))
+        .style(styles::primary_button)
+        .on_press_maybe((!state.busy).then_some(Message::StashConfirmed))
+        .padding([6, 12])
+        .width(Fill);
+    let card = container(
+        column![
+            text("STASH CHANGES").size(10).color(styles::text_muted()),
+            text("Temporarily save your changes.")
+                .size(13)
+                .color(styles::text_primary()),
+            message_input,
+            untracked,
+            row![cancel, confirm].spacing(6),
+        ]
+        .spacing(8)
+        .width(Fill),
+    )
+    .padding(12)
+    .width(iced::Length::Fixed(360.0))
+    .style(styles::context_menu);
+    let centered = container(card)
+        .width(Fill)
+        .height(Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center);
+    Some(stack![backdrop, centered].width(Fill).height(Fill).into())
+}
+
+/// Stash list opened via the `>` button next to `Pop stash`.
+///
+/// Centered modal with one row per saved stash and Pop/Drop actions.
+fn stash_list_overlay(state: &AppState) -> Option<Element<'_, Message>> {
+    if !state.stash_list_open {
+        return None;
+    }
+    let backdrop = MouseArea::new(container(column![]).width(Fill).height(Fill))
+        .on_press(Message::StashListClosed)
+        .on_right_press(Message::StashListClosed);
+    let divider = || {
+        container(column![])
+            .width(Fill)
+            .height(1)
+            .style(styles::menu_divider)
+    };
+    let count = if state.stash_list_loading {
+        "Loading...".to_string()
+    } else if state.stash_list.is_empty() {
+        "No stashes yet".to_string()
+    } else if state.stash_list.len() == 1 {
+        "1 stash".to_string()
+    } else {
+        format!("{} stashes", state.stash_list.len())
+    };
+    let mut entries = column![].spacing(6);
+    for entry in &state.stash_list {
+        let badge = container(text(format!("#{}", entry.index)).size(12))
+            .padding([3, 6])
+            .style(styles::accent_badge);
+        let label = text(entry.message.clone())
+            .size(13)
+            .color(styles::text_primary());
+        let pop = button(text("Pop").size(13))
+            .style(styles::soft_button)
+            .on_press_maybe((!state.busy).then_some(Message::PopStashRequested(entry.index)))
+            .padding([6, 12]);
+        let drop_label = if state.pending_stash_drop == Some(entry.index) {
+            "Confirm drop"
+        } else {
+            "Drop"
+        };
+        let drop = button(text(drop_label).size(13))
+            .style(styles::danger_button)
+            .on_press_maybe((!state.busy).then_some(Message::DropStashRequested(entry.index)))
+            .padding([6, 12]);
+        let entry_row = container(
+            column![
+                row![badge, label]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                row![pop, drop].spacing(6),
+            ]
+            .spacing(6),
+        )
+        .padding(8)
+        .width(Fill)
+        .style(styles::row_card);
+        entries = entries.push(entry_row);
+    }
+    if !state.stash_list_loading && state.stash_list.is_empty() {
+        entries = entries.push(
+            text("No saved stashes yet.")
+                .size(13)
+                .color(styles::text_muted()),
+        );
+    }
+    let list: Element<'_, Message> = scrollable(entries).height(280).into();
+    let refresh = button(text("Refresh").size(13))
+        .style(styles::soft_button)
+        .on_press_maybe((!state.busy).then_some(Message::StashListOpened))
+        .padding([6, 12])
+        .width(Fill);
+    let close = button(text("Close").size(13))
+        .style(styles::soft_button)
+        .on_press(Message::StashListClosed)
+        .padding([6, 12])
+        .width(Fill);
+    let show_meta = state.stash_list_loading || !state.stash_list.is_empty();
+    let mut card_col = column![text("STASH LIST").size(10).color(styles::text_muted()),];
+    if show_meta {
+        card_col = card_col
+            .push(text(count).size(13).color(styles::text_muted()))
+            .push(
+                text("Pop restores a stash. Drop deletes it permanently.")
+                    .size(13)
+                    .color(styles::text_muted()),
+            );
+    }
+    let card = container(
+        card_col
+            .push(divider())
+            .push(list)
+            .push(divider())
+            .push(row![refresh, close].spacing(6))
+            .spacing(8)
+            .width(Fill),
+    )
+    .padding(12)
+    .width(iced::Length::Fixed(420.0))
+    .style(styles::context_menu);
+    let centered = container(card)
+        .width(Fill)
+        .height(Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center);
+    Some(stack![backdrop, centered].width(Fill).height(Fill).into())
+}
+
 pub fn view(state: &AppState) -> Element<'_, Message> {
     // Shared layout metrics so the left and right panes stay symmetric:
     // equal outer padding, equal gap between panes and equal gaps between
@@ -2077,10 +2493,24 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         Some(overlay) => overlay,
         None => container(column![]).into(),
     };
-    stack![base, toast_layer, menu_layer]
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let stash_editor_layer: Element<'_, Message> = match stash_editor_overlay(state) {
+        Some(overlay) => overlay,
+        None => container(column![]).into(),
+    };
+    let stash_list_layer: Element<'_, Message> = match stash_list_overlay(state) {
+        Some(overlay) => overlay,
+        None => container(column![]).into(),
+    };
+    stack![
+        base,
+        toast_layer,
+        menu_layer,
+        stash_editor_layer,
+        stash_list_layer
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
 }
 
 /// Build and run the iced application.
@@ -2210,5 +2640,54 @@ mod tests {
         state.tabs.push(DiffTab::new(PathBuf::from("demo.txt")));
         state.force_tab_refresh = true;
         assert!(open_tab_refresh_paths(&state).is_empty());
+    }
+
+    #[test]
+    fn stash_editor_opens_closes_and_tracks_input() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let _ = update(&mut state, Message::StashEditorOpened);
+        assert!(state.stash_editor_open);
+        assert!(!state.commit_options_open);
+        let _ = update(
+            &mut state,
+            Message::StashMessageChanged("my stash".to_string()),
+        );
+        assert_eq!(state.stash_message, "my stash");
+        let before = state.stash_include_untracked;
+        let _ = update(&mut state, Message::StashIncludeUntrackedToggled);
+        assert_eq!(state.stash_include_untracked, !before);
+        let _ = update(&mut state, Message::StashEditorClosed);
+        assert!(!state.stash_editor_open);
+    }
+
+    #[test]
+    fn stash_list_open_load_and_close() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let _ = update(&mut state, Message::StashListOpened);
+        assert!(state.stash_list_open);
+        assert!(state.stash_list_loading);
+        let entry = crate::git::StashEntry {
+            index: 0,
+            message: "my stash".to_string(),
+            oid: "abc123".to_string(),
+        };
+        let _ = update(&mut state, Message::StashListLoaded(Ok(vec![entry])));
+        assert!(!state.stash_list_loading);
+        assert_eq!(state.stash_list.len(), 1);
+        let _ = update(&mut state, Message::StashListClosed);
+        assert!(!state.stash_list_open);
+    }
+
+    #[test]
+    fn drop_stash_requires_confirm_and_escape_closes_overlays() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let _ = update(&mut state, Message::StashListOpened);
+        let _ = update(&mut state, Message::DropStashRequested(0));
+        assert_eq!(state.pending_stash_drop, Some(0));
+        assert!(state.toast.is_some());
+        let _ = update(&mut state, Message::HistoryContextMenuClosed);
+        assert!(!state.stash_list_open);
+        assert!(!state.stash_editor_open);
+        assert_eq!(state.pending_stash_drop, None);
     }
 }

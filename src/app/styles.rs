@@ -340,6 +340,53 @@ pub fn dropdown_danger_item(theme: &Theme, status: button::Status) -> button::St
     style
 }
 
+/// Neutral entry inside a floating dropdown menu (stash actions).
+///
+/// Borderless soft entry matching the dark menu card: subtle surface at
+/// rest, indigo tint on hover/press.
+pub fn dropdown_item(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::secondary(theme, status);
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            (Color::from_rgba(0.45, 0.50, 0.96, 0.22), Color::WHITE)
+        }
+        button::Status::Disabled => (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.02),
+            Color::from_rgb(0.50, 0.50, 0.55),
+        ),
+        button::Status::Active => (Color::from_rgba(1.0, 1.0, 1.0, 0.06), text_primary()),
+    };
+    style.background = Some(Background::Color(background));
+    style.text_color = text_color;
+    style.border = Border {
+        radius: 8.0.into(),
+        ..Default::default()
+    };
+    style
+}
+
+/// Left half of a split dropdown entry (main action).
+///
+/// Shares the neutral `dropdown_item` look but rounds only the left corners
+/// so it visually joins the redirect toggle on its right, like the Commit
+/// split button.
+pub fn dropdown_split_main(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = dropdown_item(theme, status);
+    style.border.radius = iced::border::left(8.0);
+    style
+}
+
+/// Right half of a split dropdown entry (redirect toggle).
+///
+/// Shares the neutral `dropdown_item` look but rounds only the right corners
+/// so it visually joins the main action on its left, like the Commit split
+/// button.
+pub fn dropdown_split_toggle(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = dropdown_item(theme, status);
+    style.border.radius = iced::border::right(8.0);
+    style
+}
+
 /// Soft neutral button (Refresh, Stage all, toggles).
 pub fn soft_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = button::secondary(theme, status);

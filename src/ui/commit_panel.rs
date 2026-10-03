@@ -10,11 +10,15 @@ use iced::{Element, Fill};
 
 /// Secondary action shown in the expandable menu under the Commit button.
 ///
-/// Add new entries to [`secondary_actions`] to extend the menu; the view
-/// below renders every entry as a full-width button automatically.
+/// Entries with a `redirect` render an extra `>` button on the right that
+/// opens the related GUI instead of running the default action: the main
+/// button stashes/pops immediately, while `>` opens the stash editor or the
+/// stash list.
 struct SecondaryAction {
     label: String,
     message: Message,
+    redirect: Option<Message>,
+    danger: bool,
 }
 
 /// Secondary actions available under the Commit split button.
@@ -24,10 +28,26 @@ fn secondary_actions(state: &crate::app::AppState) -> Vec<SecondaryAction> {
     } else {
         "Discard all changes"
     };
-    vec![SecondaryAction {
-        label: discard_label.to_string(),
-        message: Message::DiscardPressed,
-    }]
+    vec![
+        SecondaryAction {
+            label: "Stash changes".to_string(),
+            message: Message::StashPressed,
+            redirect: Some(Message::StashEditorOpened),
+            danger: false,
+        },
+        SecondaryAction {
+            label: "Pop stash".to_string(),
+            message: Message::PopStashPressed,
+            redirect: Some(Message::StashListOpened),
+            danger: false,
+        },
+        SecondaryAction {
+            label: discard_label.to_string(),
+            message: Message::DiscardPressed,
+            redirect: None,
+            danger: true,
+        },
+    ]
 }
 
 /// Render the commit message panel (top of the left column).
@@ -78,12 +98,34 @@ pub fn view(state: &crate::app::AppState) -> Element<'_, Message> {
     if state.commit_options_open {
         let mut items = column![].spacing(6);
         for action in secondary_actions(state) {
-            let item = button(text(action.label).size(13))
-                .on_press_maybe((!state.busy).then_some(action.message))
-                .style(styles::dropdown_danger_item)
-                .padding([8, 12])
-                .width(Fill);
-            items = items.push(item);
+            let entry: Element<'_, Message> = match action.redirect {
+                Some(redirect) => {
+                    let main = button(text(action.label).size(13))
+                        .on_press_maybe((!state.busy).then_some(action.message))
+                        .style(styles::dropdown_split_main)
+                        .padding([8, 12])
+                        .width(Fill);
+                    let open = button(text("›").size(14))
+                        .on_press_maybe((!state.busy).then_some(redirect))
+                        .style(styles::dropdown_split_toggle)
+                        .padding([8, 12]);
+                    row![main, open].spacing(0).width(Fill).into()
+                }
+                None => {
+                    let style = if action.danger {
+                        styles::dropdown_danger_item
+                    } else {
+                        styles::dropdown_item
+                    };
+                    button(text(action.label).size(13))
+                        .on_press_maybe((!state.busy).then_some(action.message))
+                        .style(style)
+                        .padding([8, 12])
+                        .width(Fill)
+                        .into()
+                }
+            };
+            items = items.push(entry);
         }
         let floating = container(items)
             .padding(10)

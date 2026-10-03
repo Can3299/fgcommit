@@ -1,8 +1,8 @@
 //! Central application state.
 
 use crate::git::{
-    ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, build_inline_model,
-    diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
+    ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, StashEntry,
+    build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
 };
 use iced::widget::text_editor;
 use std::collections::{HashMap, HashSet};
@@ -533,6 +533,23 @@ pub struct AppState {
     pub changes_stats_loading: bool,
     /// Last statistics failure, shown in the tooltip until the next hover.
     pub changes_stats_error: Option<String>,
+    /// Whether the stash message editor (opened via the `>` button next to
+    /// `Stash changes`) is visible.
+    pub stash_editor_open: bool,
+    /// Custom stash message typed into the stash editor. Empty means the
+    /// git-standard WIP message is generated on confirm.
+    pub stash_message: String,
+    /// Whether stashing also stashes untracked files.
+    pub stash_include_untracked: bool,
+    /// Whether the stash list (opened via the `>` button next to
+    /// `Pop stash`) is visible.
+    pub stash_list_open: bool,
+    /// True while the stash list loads in the background.
+    pub stash_list_loading: bool,
+    /// Cached stash entries shown in the stash list overlay.
+    pub stash_list: Vec<StashEntry>,
+    /// Stash index awaiting drop confirmation (two-step, like discard).
+    pub pending_stash_drop: Option<usize>,
 }
 
 impl AppState {
@@ -566,6 +583,13 @@ impl AppState {
             changes_stats: None,
             changes_stats_loading: false,
             changes_stats_error: None,
+            stash_editor_open: false,
+            stash_message: String::new(),
+            stash_include_untracked: true,
+            stash_list_open: false,
+            stash_list_loading: false,
+            stash_list: Vec::new(),
+            pending_stash_drop: None,
         }
     }
 
