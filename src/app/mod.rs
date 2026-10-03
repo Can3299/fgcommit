@@ -2084,11 +2084,25 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 }
 
 /// Build and run the iced application.
+///
+/// The default window is a landscape rectangle sized for the two-pane
+/// layout (400px left pane plus diff viewer), instead of the square
+/// default from iced.
 pub fn run() -> iced::Result {
+    const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+    const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+    const MIN_WINDOW_WIDTH: f32 = 960.0;
+    const MIN_WINDOW_HEIGHT: f32 = 600.0;
     iced::application(boot, update, view)
         .subscription(subscription)
         .theme(theme)
         .title("FGCommit — Git Commit GUI")
+        .window(iced::window::Settings {
+            size: iced::Size::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            min_size: Some(iced::Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
+            position: iced::window::Position::Centered,
+            ..iced::window::Settings::default()
+        })
         .run()
 }
 
