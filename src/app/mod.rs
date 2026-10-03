@@ -2320,15 +2320,6 @@ fn stash_list_overlay(state: &AppState) -> Option<Element<'_, Message>> {
             .height(1)
             .style(styles::menu_divider)
     };
-    let count = if state.stash_list_loading {
-        "Loading...".to_string()
-    } else if state.stash_list.is_empty() {
-        "No stashes yet".to_string()
-    } else if state.stash_list.len() == 1 {
-        "1 stash".to_string()
-    } else {
-        format!("{} stashes", state.stash_list.len())
-    };
     let mut entries = column![].spacing(6);
     for entry in &state.stash_list {
         let badge = container(text(format!("#{}", entry.index)).size(12))
@@ -2382,16 +2373,14 @@ fn stash_list_overlay(state: &AppState) -> Option<Element<'_, Message>> {
         .on_press(Message::StashListClosed)
         .padding([6, 12])
         .width(Fill);
-    let show_meta = state.stash_list_loading || !state.stash_list.is_empty();
+    let show_hint = state.stash_list_loading || !state.stash_list.is_empty();
     let mut card_col = column![text("STASH LIST").size(10).color(styles::text_muted()),];
-    if show_meta {
-        card_col = card_col
-            .push(text(count).size(13).color(styles::text_muted()))
-            .push(
-                text("Pop restores a stash. Drop deletes it permanently.")
-                    .size(13)
-                    .color(styles::text_muted()),
-            );
+    if show_hint {
+        card_col = card_col.push(
+            text("Pop restores a stash. Drop deletes it permanently.")
+                .size(13)
+                .color(styles::text_muted()),
+        );
     }
     let card = container(
         card_col
