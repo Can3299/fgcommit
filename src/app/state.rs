@@ -498,6 +498,15 @@ pub struct AppState {
     pub active_history_tab: Option<usize>,
     /// True while a background git task is running.
     pub busy: bool,
+    /// Sequence counter for delayed working-indicator timers. Every busy
+    /// start bumps it so a stale timer cannot show the indicator after the
+    /// operation already finished.
+    pub busy_seq: u64,
+    /// Whether the delayed working indicator is currently visible. Set only
+    /// when a busy operation outlasts `WORKING_DELAY`, cleared with `busy`.
+    pub working_visible: bool,
+    /// Current animation frame of the working indicator spinner.
+    pub spinner_frame: usize,
     /// Two-step discard confirmation flag.
     pub confirm_discard: bool,
     /// Whether the commit options menu (secondary actions under the
@@ -570,6 +579,9 @@ impl AppState {
             history_tabs: Vec::new(),
             active_history_tab: None,
             busy: false,
+            busy_seq: 0,
+            working_visible: false,
+            spinner_frame: 0,
             confirm_discard: false,
             commit_options_open: false,
             pending_discard: None,
@@ -614,6 +626,40 @@ impl AppState {
             self.toast = None;
         }
         current
+    }
+
+    /// Mark the start of a background operation and return the timer seq.
+    ///
+    /// The working indicator stays hidden until the matching delayed timer
+    /// fires, so fast operations never flash it.
+    pub fn mark_busy(&mut self) -> u64 {
+        self.busy = true;
+        self.working_visible = false;
+        self.busy_seq = self.busy_seq.wrapping_add(1);
+        self.busy_seq
+    }
+
+    /// Mark the end of a background operation, hiding the indicator.
+    pub fn clear_busy(&mut self) {
+        self.busy = false;
+        self.working_visible = false;
+    }
+
+    /// Reveal the delayed working indicator when its timer fires. Returns
+    /// true when the timer belongs to the current busy operation; stale
+    /// timers after a fast finish are ignored.
+    pub fn show_working_if_current(&mut self, seq: u64) -> bool {
+        if self.busy && seq == self.busy_seq {
+            self.working_visible = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advance the working indicator spinner by one frame.
+    pub fn advance_spinner(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
     }
 
     /// Number of files with staged changes.
@@ -910,5 +956,45 @@ mod tests {
         assert!(!tab.disk_changed(dir.path()));
         std::fs::remove_file(dir.path().join("demo.txt")).expect("remove must work");
         assert!(tab.disk_changed(dir.path()));
+    }
+
+    #[test]
+    fn busy_indicator_stays_hidden_until_delay_expires() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let seq = state.mark_busy();
+        assert!(state.busy);
+        assert!(!state.working_visible);
+        assert!(state.show_working_if_current(seq));
+        assert!(state.working_visible);
+    }
+
+    #[test]
+    fn stale_busy_timer_never_shows_indicator() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let first = state.mark_busy();
+        let second = state.mark_busy();
+        assert_ne!(first, second);
+        assert!(!state.show_working_if_current(first));
+        assert!(!state.working_visible);
+        assert!(state.show_working_if_current(second));
+        assert!(state.working_visible);
+    }
+
+    #[test]
+    fn fast_finish_hides_indicator_before_delay() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let seq = state.mark_busy();
+        state.clear_busy();
+        assert!(!state.busy);
+        assert!(!state.show_working_if_current(seq));
+        assert!(!state.working_visible);
+    }
+
+    #[test]
+    fn spinner_frame_wraps_without_overflow() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.spinner_frame = usize::MAX;
+        state.advance_spinner();
+        assert_eq!(state.spinner_frame, 0);
     }
 }

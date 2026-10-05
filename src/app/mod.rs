@@ -115,6 +115,8 @@ pub enum Message {
     SaveFinished(PathBuf, String, Result<(), String>),
     // Misc
     Tick,
+    SpinnerTick,
+    BusyDelayExpired(u64),
     ToastExpired(u64),
     DismissToast,
 }
@@ -648,6 +650,39 @@ fn show_persistent_info(state: &mut AppState, text: String) {
     state.set_toast(text, ToastKind::Info);
 }
 
+/// Delay before the working indicator appears. Fast operations finish
+/// silently; only longer ones show the bottom popup.
+const WORKING_DELAY: Duration = Duration::from_millis(500);
+/// Animation interval of the working indicator spinner.
+const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
+/// Braille spinner frames for the working indicator popup.
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Current spinner glyph for the working indicator.
+fn spinner_glyph(frame: usize) -> char {
+    SPINNER_FRAMES
+        .get(frame % SPINNER_FRAMES.len())
+        .copied()
+        .unwrap_or('⠋')
+}
+
+/// Schedule the delayed working indicator for the busy operation `seq`.
+fn busy_delay_task(seq: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(WORKING_DELAY).await;
+            Message::BusyDelayExpired(seq)
+        },
+        |msg| msg,
+    )
+}
+
+/// Mark a background operation as busy and schedule its delayed indicator.
+fn begin_busy(state: &mut AppState) -> Task<Message> {
+    let seq = state.mark_busy();
+    busy_delay_task(seq)
+}
+
 /// Delay after the cursor leaves the context menu before it closes.
 /// Re-entering the menu cancels the pending close.
 const MENU_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(1000);
@@ -736,28 +771,33 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     "Add a commit title and stage at least one file.".to_string(),
                 );
             }
-            state.busy = true;
             state.clear_toast();
+            let busy_delay = begin_busy(state);
             let repo = state.repo_path.clone();
             let title = state.commit_title.clone();
             let body = state.commit_body.text();
-            Task::perform(
-                async move {
-                    match tokio::task::spawn_blocking(move || {
-                        git::create_commit(&repo, &title, &body)
-                    })
-                    .await
-                    {
-                        Ok(Ok(id)) => Message::CommitFinished(Ok(id)),
-                        Ok(Err(err)) => Message::CommitFinished(Err(format!("{err:#}"))),
-                        Err(err) => Message::CommitFinished(Err(format!("commit failed: {err}"))),
-                    }
-                },
-                |msg| msg,
-            )
+            Task::batch(vec![
+                busy_delay,
+                Task::perform(
+                    async move {
+                        match tokio::task::spawn_blocking(move || {
+                            git::create_commit(&repo, &title, &body)
+                        })
+                        .await
+                        {
+                            Ok(Ok(id)) => Message::CommitFinished(Ok(id)),
+                            Ok(Err(err)) => Message::CommitFinished(Err(format!("{err:#}"))),
+                            Err(err) => {
+                                Message::CommitFinished(Err(format!("commit failed: {err}")))
+                            }
+                        }
+                    },
+                    |msg| msg,
+                ),
+            ])
         }
         Message::CommitFinished(result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(id) => {
                     let short: String = id.chars().take(8).collect();
@@ -789,20 +829,26 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.confirm_discard = false;
-            state.busy = true;
             state.clear_toast();
+            let busy_delay = begin_busy(state);
             let repo = state.repo_path.clone();
-            Task::perform(
-                async move {
-                    match tokio::task::spawn_blocking(move || git::discard_all_changes(&repo)).await
-                    {
-                        Ok(Ok(())) => Message::DiscardFinished(Ok(())),
-                        Ok(Err(err)) => Message::DiscardFinished(Err(format!("{err:#}"))),
-                        Err(err) => Message::DiscardFinished(Err(format!("discard failed: {err}"))),
-                    }
-                },
-                |msg| msg,
-            )
+            Task::batch(vec![
+                busy_delay,
+                Task::perform(
+                    async move {
+                        match tokio::task::spawn_blocking(move || git::discard_all_changes(&repo))
+                            .await
+                        {
+                            Ok(Ok(())) => Message::DiscardFinished(Ok(())),
+                            Ok(Err(err)) => Message::DiscardFinished(Err(format!("{err:#}"))),
+                            Err(err) => {
+                                Message::DiscardFinished(Err(format!("discard failed: {err}")))
+                            }
+                        }
+                    },
+                    |msg| msg,
+                ),
+            ])
         }
         Message::CancelDiscard => {
             state.confirm_discard = false;
@@ -813,7 +859,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::DiscardFinished(result) => {
-            state.busy = false;
+            state.clear_busy();
             state.pending_discard = None;
             match result {
                 Ok(()) => {
@@ -834,9 +880,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.pending_discard = None;
             state.commit_options_open = false;
             state.stash_editor_open = false;
-            state.busy = true;
             state.clear_toast();
-            stash_push_task(state.repo_path.clone(), None, state.stash_include_untracked)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                stash_push_task(state.repo_path.clone(), None, state.stash_include_untracked),
+            ])
         }
         Message::StashEditorOpened => {
             state.commit_options_open = false;
@@ -863,21 +912,24 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.show_working_copy();
             state.pending_discard = None;
             state.commit_options_open = false;
-            state.busy = true;
             state.clear_toast();
             let message = if state.stash_message.trim().is_empty() {
                 None
             } else {
                 Some(state.stash_message.clone())
             };
-            stash_push_task(
-                state.repo_path.clone(),
-                message,
-                state.stash_include_untracked,
-            )
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                stash_push_task(
+                    state.repo_path.clone(),
+                    message,
+                    state.stash_include_untracked,
+                ),
+            ])
         }
         Message::StashFinished(result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(info) => {
                     log::info!("stash: {info}");
@@ -904,9 +956,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.pending_discard = None;
             state.commit_options_open = false;
             state.stash_list_open = false;
-            state.busy = true;
             state.clear_toast();
-            stash_entry_task(state.repo_path.clone(), 0, false)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                stash_entry_task(state.repo_path.clone(), 0, false),
+            ])
         }
         Message::StashListOpened => {
             state.commit_options_open = false;
@@ -940,9 +995,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.show_working_copy();
             state.pending_discard = None;
             state.pending_stash_drop = None;
-            state.busy = true;
             state.clear_toast();
-            stash_entry_task(state.repo_path.clone(), index, false)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                stash_entry_task(state.repo_path.clone(), index, false),
+            ])
         }
         Message::DropStashRequested(index) => {
             if state.busy {
@@ -958,12 +1016,15 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.pending_stash_drop = None;
-            state.busy = true;
             state.clear_toast();
-            stash_entry_task(state.repo_path.clone(), index, true)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                stash_entry_task(state.repo_path.clone(), index, true),
+            ])
         }
         Message::StashActionFinished(result) => {
-            state.busy = false;
+            state.clear_busy();
             state.pending_stash_drop = None;
             match result {
                 Ok(info) => {
@@ -1023,9 +1084,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
             };
-            state.busy = true;
             state.clear_toast();
-            stage_task(state.repo_path.clone(), path)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![busy_delay, stage_task(state.repo_path.clone(), path)])
         }
         Message::UnstageFile(index) => {
             state.show_working_copy();
@@ -1034,9 +1095,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Some(f) => f.path.clone(),
                 None => return Task::none(),
             };
-            state.busy = true;
             state.clear_toast();
-            unstage_task(state.repo_path.clone(), path)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                unstage_task(state.repo_path.clone(), path),
+            ])
         }
         Message::DiscardFile(index) => {
             state.show_working_copy();
@@ -1060,12 +1124,15 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.pending_discard = None;
-            state.busy = true;
             state.clear_toast();
-            discard_file_task(state.repo_path.clone(), path)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                discard_file_task(state.repo_path.clone(), path),
+            ])
         }
         Message::DiscardFileFinished(path, result) => {
-            state.busy = false;
+            state.clear_busy();
             state.pending_discard = None;
             match result {
                 Ok(()) => {
@@ -1094,53 +1161,63 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::StageAll => {
             state.show_working_copy();
             state.pending_discard = None;
-            state.busy = true;
             state.clear_toast();
+            let busy_delay = begin_busy(state);
             let repo = state.repo_path.clone();
             let files = state.files.clone();
-            Task::perform(
-                async move {
-                    let outcome =
-                        tokio::task::spawn_blocking(move || git::stage::stage_all(&repo, &files))
-                            .await;
-                    match outcome {
-                        Ok(Ok(n)) => Message::BulkStageFinished(Ok(format!("Staged {n} file(s)."))),
-                        Ok(Err(err)) => Message::BulkStageFinished(Err(format!("{err:#}"))),
-                        Err(err) => {
-                            Message::BulkStageFinished(Err(format!("stage all failed: {err}")))
+            Task::batch(vec![
+                busy_delay,
+                Task::perform(
+                    async move {
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            git::stage::stage_all(&repo, &files)
+                        })
+                        .await;
+                        match outcome {
+                            Ok(Ok(n)) => {
+                                Message::BulkStageFinished(Ok(format!("Staged {n} file(s).")))
+                            }
+                            Ok(Err(err)) => Message::BulkStageFinished(Err(format!("{err:#}"))),
+                            Err(err) => {
+                                Message::BulkStageFinished(Err(format!("stage all failed: {err}")))
+                            }
                         }
-                    }
-                },
-                |msg| msg,
-            )
+                    },
+                    |msg| msg,
+                ),
+            ])
         }
         Message::UnstageAll => {
             state.show_working_copy();
             state.pending_discard = None;
-            state.busy = true;
             state.clear_toast();
+            let busy_delay = begin_busy(state);
             let repo = state.repo_path.clone();
             let files = state.files.clone();
-            Task::perform(
-                async move {
-                    let outcome =
-                        tokio::task::spawn_blocking(move || git::stage::unstage_all(&repo, &files))
-                            .await;
-                    match outcome {
-                        Ok(Ok(n)) => {
-                            Message::BulkStageFinished(Ok(format!("Unstaged {n} file(s).")))
+            Task::batch(vec![
+                busy_delay,
+                Task::perform(
+                    async move {
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            git::stage::unstage_all(&repo, &files)
+                        })
+                        .await;
+                        match outcome {
+                            Ok(Ok(n)) => {
+                                Message::BulkStageFinished(Ok(format!("Unstaged {n} file(s).")))
+                            }
+                            Ok(Err(err)) => Message::BulkStageFinished(Err(format!("{err:#}"))),
+                            Err(err) => Message::BulkStageFinished(Err(format!(
+                                "unstage all failed: {err}"
+                            ))),
                         }
-                        Ok(Err(err)) => Message::BulkStageFinished(Err(format!("{err:#}"))),
-                        Err(err) => {
-                            Message::BulkStageFinished(Err(format!("unstage all failed: {err}")))
-                        }
-                    }
-                },
-                |msg| msg,
-            )
+                    },
+                    |msg| msg,
+                ),
+            ])
         }
         Message::StageFinished(path, result) | Message::UnstageFinished(path, result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(()) => {
                     state.diff_cache.remove(&path);
@@ -1155,7 +1232,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::BulkStageFinished(result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(info) => {
                     state.diff_cache.clear();
@@ -1170,12 +1247,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::RefreshStatus => {
-            state.busy = true;
             state.clear_toast();
             // Force open tabs to reload even when their on-disk fingerprint
             // looks unchanged; consumed by the next `StatusLoaded`.
             state.force_tab_refresh = true;
-            status_task(state.repo_path.clone())
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![busy_delay, status_task(state.repo_path.clone())])
         }
         Message::ChangesStatsHovered => {
             // Stale-while-revalidate: keep showing the cached summary while
@@ -1200,20 +1277,26 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::RefreshHistory => {
-            state.busy = true;
             state.clear_toast();
-            history_task(state.repo_path.clone(), state.history_limit)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                history_task(state.repo_path.clone(), state.history_limit),
+            ])
         }
         Message::LoadMoreHistory => {
             state.history_limit = state
                 .history_limit
                 .saturating_add(crate::git::history::HISTORY_PAGE_SIZE);
-            state.busy = true;
             state.clear_toast();
-            history_task(state.repo_path.clone(), state.history_limit)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                history_task(state.repo_path.clone(), state.history_limit),
+            ])
         }
         Message::HistoryLoaded(result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(commits) => {
                     state.history = commits;
@@ -1240,12 +1323,15 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 state.active_history_tab = Some(state.history_tabs.len().saturating_sub(1));
                 return Task::none();
             }
-            state.busy = true;
             state.clear_toast();
-            commit_details_task(state.repo_path.clone(), oid)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                commit_details_task(state.repo_path.clone(), oid),
+            ])
         }
         Message::CommitDetailsLoaded(oid, result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(details) => {
                     if state.history_cache.len() >= crate::git::MAX_HISTORY_CACHE {
@@ -1392,9 +1478,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::HistoryCheckoutRequested(oid) => {
             state.history_context_menu = None;
             state.pending_history_reset = None;
-            state.busy = true;
             state.clear_toast();
-            checkout_task(state.repo_path.clone(), oid)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                checkout_task(state.repo_path.clone(), oid),
+            ])
         }
         Message::HistoryResetRequested(oid) => {
             state.pending_history_reset = Some(oid.clone());
@@ -1414,16 +1503,16 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             };
             state.pending_history_reset = None;
             state.history_context_menu = None;
-            state.busy = true;
             state.clear_toast();
-            reset_task(state.repo_path.clone(), oid)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![busy_delay, reset_task(state.repo_path.clone(), oid)])
         }
         Message::HistoryRevertRequested(oid) => {
             state.history_context_menu = None;
             state.pending_history_reset = None;
-            state.busy = true;
             state.clear_toast();
-            revert_task(state.repo_path.clone(), oid)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![busy_delay, revert_task(state.repo_path.clone(), oid)])
         }
         Message::HistoryBranchRequested(oid) => {
             let name = state.new_branch_name.trim().to_string();
@@ -1433,12 +1522,15 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.new_branch_name.clear();
             state.history_context_menu = None;
             state.pending_history_reset = None;
-            state.busy = true;
             state.clear_toast();
-            branch_task(state.repo_path.clone(), name, oid)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                branch_task(state.repo_path.clone(), name, oid),
+            ])
         }
         Message::HistoryActionFinished(result) => {
-            state.busy = false;
+            state.clear_busy();
             state.pending_history_reset = None;
             match result {
                 Ok(info) => {
@@ -1457,7 +1549,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
         }
         Message::StatusLoaded(result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(files) => {
                     if files != state.files {
@@ -1712,9 +1804,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             }
             state.show_working_copy();
             state.pending_discard = None;
-            state.busy = true;
             state.clear_toast();
-            stage_task(state.repo_path.clone(), path)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![busy_delay, stage_task(state.repo_path.clone(), path)])
         }
         Message::UnstageTab(tab_index) => {
             let path = match state.tabs.get(tab_index) {
@@ -1723,9 +1815,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             };
             state.show_working_copy();
             state.pending_discard = None;
-            state.busy = true;
             state.clear_toast();
-            unstage_task(state.repo_path.clone(), path)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                unstage_task(state.repo_path.clone(), path),
+            ])
         }
         Message::DiscardTab(tab_index) => {
             state.show_working_copy();
@@ -1746,9 +1841,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.pending_discard = None;
-            state.busy = true;
             state.clear_toast();
-            discard_file_task(state.repo_path.clone(), path)
+            let busy_delay = begin_busy(state);
+            Task::batch(vec![
+                busy_delay,
+                discard_file_task(state.repo_path.clone(), path),
+            ])
         }
         Message::SaveTab(tab_index) => {
             let content = match state.tabs.get(tab_index) {
@@ -1774,34 +1872,39 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Some(tab) => tab.path.clone(),
                 None => return Task::none(),
             };
-            state.busy = true;
             state.clear_toast();
+            let busy_delay = begin_busy(state);
             let repo = state.repo_path.clone();
             let msg_path = path.clone();
             let saved = content.clone();
-            Task::perform(
-                async move {
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        git::save_file_content(&repo, &path, &content)
-                    })
-                    .await;
-                    match outcome {
-                        Ok(Ok(())) => Message::SaveFinished(msg_path, saved, Ok(())),
-                        Ok(Err(err)) => {
-                            Message::SaveFinished(msg_path, String::new(), Err(format!("{err:#}")))
+            Task::batch(vec![
+                busy_delay,
+                Task::perform(
+                    async move {
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            git::save_file_content(&repo, &path, &content)
+                        })
+                        .await;
+                        match outcome {
+                            Ok(Ok(())) => Message::SaveFinished(msg_path, saved, Ok(())),
+                            Ok(Err(err)) => Message::SaveFinished(
+                                msg_path,
+                                String::new(),
+                                Err(format!("{err:#}")),
+                            ),
+                            Err(err) => Message::SaveFinished(
+                                msg_path,
+                                String::new(),
+                                Err(format!("save failed: {err}")),
+                            ),
                         }
-                        Err(err) => Message::SaveFinished(
-                            msg_path,
-                            String::new(),
-                            Err(format!("save failed: {err}")),
-                        ),
-                    }
-                },
-                |msg| msg,
-            )
+                    },
+                    |msg| msg,
+                ),
+            ])
         }
         Message::SaveFinished(path, saved, result) => {
-            state.busy = false;
+            state.clear_busy();
             match result {
                 Ok(()) => {
                     let tab_open = state.find_tab(&path).is_some();
@@ -1877,8 +1980,9 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     state.force_tab_refresh = false;
                     state.invalidate_changes_stats();
                     state.changes_stats_loading = false;
-                    state.busy = true;
+                    let busy_delay = begin_busy(state);
                     Task::batch(vec![
+                        busy_delay,
                         status_task(state.repo_path.clone()),
                         history_task(state.repo_path.clone(), state.history_limit),
                     ])
@@ -1918,6 +2022,16 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 status_task(state.repo_path.clone())
             }
         }
+        Message::SpinnerTick => {
+            if state.working_visible {
+                state.advance_spinner();
+            }
+            Task::none()
+        }
+        Message::BusyDelayExpired(seq) => {
+            state.show_working_if_current(seq);
+            Task::none()
+        }
         Message::ToastExpired(seq) => {
             state.dismiss_expired(seq);
             Task::none()
@@ -1933,13 +2047,18 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     }
 }
 
-/// Poll the repository every 2 seconds (cheap `git status`, no `notify`)
-/// and listen for `Esc` to dismiss the history context menu.
-pub fn subscription(_state: &AppState) -> Subscription<Message> {
-    Subscription::batch([
+/// Poll the repository every 2 seconds (cheap `git status`, no `notify`),
+/// animate the working indicator while visible, and listen for `Esc` to
+/// dismiss the history context menu.
+pub fn subscription(state: &AppState) -> Subscription<Message> {
+    let mut subscriptions = vec![
         iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
         iced::event::listen_with(history_event_mapper),
-    ])
+    ];
+    if state.working_visible {
+        subscriptions.push(iced::time::every(SPINNER_INTERVAL).map(|_| Message::SpinnerTick));
+    }
+    Subscription::batch(subscriptions)
 }
 
 /// Map global events to messages: `Esc` dismisses the context menu.
@@ -1973,7 +2092,7 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
         .style(styles::soft_button)
         .on_press(Message::OpenRepo)
         .padding([6, 12]);
-    let mut bar = row![
+    let bar = row![
         text("Repo:").size(13).color(styles::text_muted()),
         path,
         Space::new().width(Fill),
@@ -1981,9 +2100,6 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
     ]
     .spacing(5)
     .align_y(iced::Alignment::Center);
-    if state.busy {
-        bar = bar.push(text("Working...").size(12).color(styles::text_muted()));
-    }
     container(bar)
         .padding([10, 14])
         .width(Fill)
@@ -2034,6 +2150,42 @@ fn toast_overlay(state: &AppState) -> Option<Element<'_, Message>> {
             .align_y(iced::alignment::Vertical::Bottom)
             .padding(iced::Padding {
                 bottom: 28.0,
+                ..iced::Padding::new(0.0)
+            })
+            .into(),
+    )
+}
+
+/// Delayed working indicator near the bottom edge, styled like a toast.
+///
+/// Only shown when a background operation outlasts `WORKING_DELAY`, so fast
+/// operations never flash it. The braille spinner animates via `SpinnerTick`.
+fn working_overlay(state: &AppState) -> Option<Element<'_, Message>> {
+    if !state.working_visible {
+        return None;
+    }
+    let glyph = spinner_glyph(state.spinner_frame);
+    let pill = container(
+        row![
+            text(glyph.to_string()).size(14).color(styles::accent()),
+            text("Working...").size(13).color(styles::text_primary()),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([10, 18])
+    .width(Shrink)
+    .style(|theme| styles::toast_container(theme, ToastKind::Info));
+    // Sit above the toast when both are visible so they never overlap.
+    let bottom = if state.toast.is_some() { 76.0 } else { 28.0 };
+    Some(
+        container(pill)
+            .width(Fill)
+            .height(Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Bottom)
+            .padding(iced::Padding {
+                bottom,
                 ..iced::Padding::new(0.0)
             })
             .into(),
@@ -2478,6 +2630,10 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         Some(overlay) => overlay,
         None => container(column![]).into(),
     };
+    let working_layer: Element<'_, Message> = match working_overlay(state) {
+        Some(overlay) => overlay,
+        None => container(column![]).into(),
+    };
     let menu_layer: Element<'_, Message> = match history_context_overlay(state) {
         Some(overlay) => overlay,
         None => container(column![]).into(),
@@ -2492,6 +2648,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     };
     stack![
         base,
+        working_layer,
         toast_layer,
         menu_layer,
         stash_editor_layer,
@@ -2527,7 +2684,10 @@ pub fn run() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{Message, menu_offset, open_tab_refresh_paths, should_close_menu, update};
+    use super::{
+        Message, SPINNER_FRAMES, menu_offset, open_tab_refresh_paths, should_close_menu,
+        spinner_glyph, update, working_overlay,
+    };
     use crate::app::state::{AppState, DiffTab};
     use std::path::PathBuf;
 
@@ -2678,5 +2838,52 @@ mod tests {
         assert!(!state.stash_list_open);
         assert!(!state.stash_editor_open);
         assert_eq!(state.pending_stash_drop, None);
+    }
+
+    #[test]
+    fn spinner_glyph_cycles_through_frames() {
+        assert_eq!(SPINNER_FRAMES.len(), 10);
+        assert_eq!(spinner_glyph(0), SPINNER_FRAMES[0]);
+        assert_eq!(spinner_glyph(SPINNER_FRAMES.len()), SPINNER_FRAMES[0]);
+    }
+
+    #[test]
+    fn busy_delay_shows_working_only_for_current_operation() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let seq = state.mark_busy();
+        let _ = update(&mut state, Message::BusyDelayExpired(seq));
+        assert!(state.working_visible);
+        let _ = update(&mut state, Message::SpinnerTick);
+        assert_eq!(state.spinner_frame, 1);
+    }
+
+    #[test]
+    fn stale_busy_delay_keeps_indicator_hidden() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let first = state.mark_busy();
+        state.clear_busy();
+        let _ = update(&mut state, Message::BusyDelayExpired(first));
+        assert!(!state.working_visible);
+        assert!(working_overlay(&state).is_none());
+    }
+
+    #[test]
+    fn spinner_tick_advances_only_when_visible() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let _ = update(&mut state, Message::SpinnerTick);
+        assert_eq!(state.spinner_frame, 0);
+        let seq = state.mark_busy();
+        let _ = update(&mut state, Message::BusyDelayExpired(seq));
+        let _ = update(&mut state, Message::SpinnerTick);
+        assert_eq!(state.spinner_frame, 1);
+    }
+
+    #[test]
+    fn working_overlay_renders_when_visible() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert!(working_overlay(&state).is_none());
+        let seq = state.mark_busy();
+        let _ = update(&mut state, Message::BusyDelayExpired(seq));
+        assert!(working_overlay(&state).is_some());
     }
 }
