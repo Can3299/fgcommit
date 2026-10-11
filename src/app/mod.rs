@@ -9,6 +9,7 @@ use crate::git::{
     self, ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, StashEntry,
 };
 use crate::ui::{commit_detail, commit_panel, diff_viewer, file_list, history_panel};
+use iced::widget::image::{Handle as ImageHandle, Image};
 use iced::widget::text_editor::{
     Action as EditorAction, Cursor as EditorCursor, Edit as EditorEdit, Position as EditorPosition,
 };
@@ -17,6 +18,7 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Shrink, Subscription, Task, Theme};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// All UI events. Every variant is `Clone + Debug` for the iced runtime.
@@ -2083,8 +2085,28 @@ pub fn theme(_state: &AppState) -> Theme {
     Theme::Dark
 }
 
+/// Display size of the header logo. Large enough to read at a glance,
+/// small enough to keep the top bar compact.
+const LOGO_SIZE: f32 = 28.0;
+
+/// Cached header logo handle.
+///
+/// The image handle carries a unique id, so building it once and cloning
+/// keeps the decoded image cached instead of re-decoding on every view.
+/// It reuses the embedded window icon bytes, so no extra asset is bundled.
+fn logo_handle() -> ImageHandle {
+    static LOGO_HANDLE: OnceLock<ImageHandle> = OnceLock::new();
+    LOGO_HANDLE
+        .get_or_init(|| ImageHandle::from_bytes(WINDOW_ICON_PNG))
+        .clone()
+}
+
 /// Top repository bar: current path, open-folder and refresh actions.
+///
+/// The application logo sits at the far left so the header carries the
+/// product identity without any extra text next to it.
 fn repo_bar(state: &AppState) -> Element<'_, Message> {
+    let logo = Image::new(logo_handle()).width(LOGO_SIZE).height(LOGO_SIZE);
     let path = text(state.repo_path.to_string_lossy().into_owned())
         .size(13)
         .color(styles::text_primary());
@@ -2093,12 +2115,13 @@ fn repo_bar(state: &AppState) -> Element<'_, Message> {
         .on_press(Message::OpenRepo)
         .padding([6, 12]);
     let bar = row![
+        logo,
         text("Repo:").size(13).color(styles::text_muted()),
         path,
         Space::new().width(Fill),
         open,
     ]
-    .spacing(5)
+    .spacing(8)
     .align_y(iced::Alignment::Center);
     container(bar)
         .padding([10, 14])
@@ -2659,6 +2682,26 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
+/// Embedded taskbar icon, rasterized from `packaging/arch/fgcommit.svg`.
+///
+/// Stored as PNG bytes so `iced::window::icon::from_file_data` can decode
+/// it into the RGBA icon shown in the taskbar and window decorations.
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../assets/fgcommit.png");
+
+/// Decode the embedded PNG into a window icon.
+///
+/// Returns `None` (with a warning log) when decoding fails, so the app
+/// still starts without an icon instead of failing at startup.
+fn window_icon() -> Option<iced::window::Icon> {
+    match iced::window::icon::from_file_data(WINDOW_ICON_PNG, None) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            log::warn!("window icon unavailable: {err}");
+            None
+        }
+    }
+}
+
 /// Build and run the iced application.
 ///
 /// The default window is a landscape rectangle sized for the two-pane
@@ -2677,6 +2720,7 @@ pub fn run() -> iced::Result {
             size: iced::Size::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             min_size: Some(iced::Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
             position: iced::window::Position::Centered,
+            icon: window_icon(),
             ..iced::window::Settings::default()
         })
         .run()
@@ -2685,8 +2729,8 @@ pub fn run() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::{
-        Message, SPINNER_FRAMES, menu_offset, open_tab_refresh_paths, should_close_menu,
-        spinner_glyph, update, working_overlay,
+        Message, SPINNER_FRAMES, WINDOW_ICON_PNG, menu_offset, open_tab_refresh_paths,
+        should_close_menu, spinner_glyph, update, window_icon, working_overlay,
     };
     use crate::app::state::{AppState, DiffTab};
     use std::path::PathBuf;
@@ -2885,5 +2929,16 @@ mod tests {
         let seq = state.mark_busy();
         let _ = update(&mut state, Message::BusyDelayExpired(seq));
         assert!(working_overlay(&state).is_some());
+    }
+
+    #[test]
+    fn embedded_icon_is_a_png_asset() {
+        assert!(WINDOW_ICON_PNG.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(!WINDOW_ICON_PNG.is_empty());
+    }
+
+    #[test]
+    fn window_icon_decodes_for_taskbar() {
+        assert!(window_icon().is_some());
     }
 }
