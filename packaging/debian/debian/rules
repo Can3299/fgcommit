@@ -1,0 +1,25 @@
+#!/usr/bin/make -f
+
+# Build the Rust application directly with cargo instead of relying on
+# debhelper's buildsystem detection. Desktop entry and icons are installed
+# from the same shared files the Arch package uses.
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+	desktop-file-validate packaging/common/fgcommit.desktop
+	cargo test --locked
+
+override_dh_auto_install:
+	install -Dm755 target/release/fgcommit debian/fgcommit/usr/bin/fgcommit
+	install -Dm644 packaging/common/fgcommit.desktop debian/fgcommit/usr/share/applications/fgcommit.desktop
+	install -Dm644 packaging/common/fgcommit.svg debian/fgcommit/usr/share/icons/hicolor/scalable/apps/fgcommit.svg
+	install -Dm644 assets/fgcommit.png debian/fgcommit/usr/share/icons/hicolor/256x256/apps/fgcommit.png

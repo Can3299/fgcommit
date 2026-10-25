@@ -2682,7 +2682,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
-/// Embedded taskbar icon, rasterized from `packaging/arch/fgcommit.svg`.
+/// Embedded taskbar icon, rasterized from `packaging/common/fgcommit.svg`.
 ///
 /// Stored as PNG bytes so `iced::window::icon::from_file_data` can decode
 /// it into the RGBA icon shown in the taskbar and window decorations.

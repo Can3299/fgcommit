@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: fgcommit
+Source: https://github.com/YOUR-USER/fgcommit
+
+Files: *
+Copyright: 2024-2026 FGCommit contributors
+License: Apache-2.0
+ On Debian systems, the complete text of the Apache License 2.0 can be
+ found in /usr/share/common-licenses/Apache-2.0.

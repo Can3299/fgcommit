@@ -1,4 +1,4 @@
-# Maintainer: FGCommit contributors
+# Maintainer: FGCommit contributors <maintainer@example.invalid>
 # Prebuilt binary package for FGCommit, for users who do not want to build
 # from source. The release asset is the pacman package produced by the
 # release CI from packaging/arch/PKGBUILD, re-extracted here.
@@ -7,6 +7,12 @@
 # name below and fill sha256sums with the SHA256 hash published on the
 # release page. Replace YOUR-USER with the upstream GitHub account on
 # first publish (in url, _upstream and source).
+#
+# Desktop entry and icons come from the Arch package payload, which installs
+# the shared files from packaging/common/ and assets/. Every package format
+# therefore ships the same /usr/share/applications/fgcommit.desktop.
+#
+# Maintainer address is a placeholder until an upstream contact is published.
 
 pkgname=fgcommit-bin
 pkgver=0.1.0

@@ -1,9 +1,10 @@
 name: Release packages
 
-# Tagged pushes (v0.1.0, ...) build the Arch package in a clean Arch
-# container and attach it to the GitHub release, so users can install
-# without building. The tag must be `v<version>` matching both
-# Cargo.toml and packaging/arch/PKGBUILD, otherwise the job fails.
+# Tagged pushes (v0.1.0, ...) build the Arch and Debian packages in clean
+# containers, verify their shared desktop metadata and attach both to the
+# GitHub release. The tag must be `v<version>` matching Cargo.toml,
+# packaging/arch/PKGBUILD, packaging/arch-bin/PKGBUILD and the top entry of
+# packaging/debian/debian/changelog, otherwise the jobs fail.
 
 on:
   push:
@@ -20,7 +21,7 @@ jobs:
       image: archlinux:archlinux
     steps:
       - name: Install build tools
-        run: pacman -Syu --noconfirm --needed base-devel rust git github-cli
+        run: pacman -Syu --noconfirm --needed base-devel rust git desktop-file-utils
 
       - uses: actions/checkout@v4
 
@@ -30,10 +31,15 @@ jobs:
           cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           pkg_ver="$(grep -m1 '^pkgver=' packaging/arch/PKGBUILD | cut -d'=' -f2)"
           bin_ver="$(grep -m1 '^pkgver=' packaging/arch-bin/PKGBUILD | cut -d'=' -f2)"
-          echo "tag=$tag cargo=$cargo_ver pkgbuild=$pkg_ver bin=$bin_ver"
+          deb_ver="$(sed -n '1s/^fgcommit (\([^)]*\)).*/\1/p' packaging/debian/debian/changelog)"
+          echo "tag=$tag cargo=$cargo_ver pkgbuild=$pkg_ver bin=$bin_ver debian=$deb_ver"
           test "$tag" = "$cargo_ver" || { echo "tag does not match Cargo.toml"; exit 1; }
           test "$tag" = "$pkg_ver" || { echo "tag does not match packaging/arch/PKGBUILD"; exit 1; }
           test "$tag" = "$bin_ver" || { echo "tag does not match packaging/arch-bin/PKGBUILD"; exit 1; }
+          test "$tag" = "$deb_ver" || { echo "tag does not match packaging/debian/debian/changelog"; exit 1; }
+
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/common/fgcommit.desktop
 
       - name: Build package
         run: |
@@ -42,11 +48,104 @@ jobs:
           chown -R builder:builder .
           su builder -c 'cd packaging/arch && makepkg -s --noconfirm'
 
+      - name: Verify desktop entry and icons
+        run: |
+          pkg="$(ls packaging/arch/*.pkg.tar.zst)"
+          bsdtar -tf "$pkg" > /tmp/pkg-files
+          for file in \
+            usr/share/applications/fgcommit.desktop \
+            usr/share/icons/hicolor/scalable/apps/fgcommit.svg \
+            usr/share/icons/hicolor/256x256/apps/fgcommit.png; do
+            grep -qx "$file" /tmp/pkg-files || { echo "missing $file in $pkg"; exit 1; }
+          done
+          bsdtar -xOf "$pkg" usr/share/applications/fgcommit.desktop \
+            | cmp - packaging/common/fgcommit.desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: packaging/arch/*.pkg.tar.zst
+          if-no-files-found: error
+
+  debian:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git \
+            debhelper devscripts dpkg-dev fakeroot desktop-file-utils \
+            pkg-config cargo rustc \
+            libx11-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            zlib1g-dev
+
+      # Cargo.toml uses edition 2024 and iced 0.14 requires Rust 1.88+, which
+      # is newer than the toolchain shipped in trixie, so use stable rustup.
+      # The distro cargo/rustc packages above only satisfy dpkg-checkbuilddeps;
+      # the rustup toolchain in ~/.cargo/bin takes precedence for the build.
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Check version consistency
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          pkg_ver="$(grep -m1 '^pkgver=' packaging/arch/PKGBUILD | cut -d'=' -f2)"
+          bin_ver="$(grep -m1 '^pkgver=' packaging/arch-bin/PKGBUILD | cut -d'=' -f2)"
+          deb_ver="$(sed -n '1s/^fgcommit (\([^)]*\)).*/\1/p' packaging/debian/debian/changelog)"
+          echo "tag=$tag cargo=$cargo_ver pkgbuild=$pkg_ver bin=$bin_ver debian=$deb_ver"
+          test "$tag" = "$cargo_ver" || { echo "tag does not match Cargo.toml"; exit 1; }
+          test "$tag" = "$pkg_ver" || { echo "tag does not match packaging/arch/PKGBUILD"; exit 1; }
+          test "$tag" = "$bin_ver" || { echo "tag does not match packaging/arch-bin/PKGBUILD"; exit 1; }
+          test "$tag" = "$deb_ver" || { echo "tag does not match packaging/debian/debian/changelog"; exit 1; }
+
+      - name: Build package
+        run: ./packaging/debian/build.sh
+
+      - name: Verify desktop entry and icons
+        run: |
+          deb="$(ls target/debian-package/*.deb)"
+          dpkg-deb -c "$deb" > /tmp/deb-files
+          for file in \
+            ./usr/share/applications/fgcommit.desktop \
+            ./usr/share/icons/hicolor/scalable/apps/fgcommit.svg \
+            ./usr/share/icons/hicolor/256x256/apps/fgcommit.png; do
+            grep -q " $file\$" /tmp/deb-files || { echo "missing $file in $deb"; exit 1; }
+          done
+          dpkg-deb --fsys-tarfile "$deb" \
+            | tar -xO ./usr/share/applications/fgcommit.desktop \
+            | cmp - packaging/common/fgcommit.desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-package
+          path: target/debian-package/*.deb
+          if-no-files-found: error
+
+  publish:
+    needs: [arch, debian]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --json name >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" packaging/arch/*.pkg.tar.zst --clobber
-          sha256sum packaging/arch/*.pkg.tar.zst
+          if ! gh release view "$GITHUB_REF_NAME" --json name >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          sha256sum dist/*

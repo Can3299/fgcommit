@@ -1,13 +1,1 @@
-[Desktop Entry]
-Type=Application
-Version=1.5
-Name=FGCommit
-GenericName=Git Commit GUI
-Comment=VS Code style Git commit GUI
-Exec=fgcommit
-Icon=fgcommit
-Terminal=false
-Categories=Development;RevisionControl;
-Keywords=git;commit;version control;
-StartupNotify=true
-StartupWMClass=fgcommit
+../common/fgcommit.desktop

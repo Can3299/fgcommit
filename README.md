@@ -13,7 +13,9 @@ cargo run
 The app opens the repository containing the current working directory.
 Use **Open repo...** to switch to another repository.
 
-## Install on Arch Linux
+## Install
+
+### Arch Linux
 
 Build and install from the checked-out repository:
 
@@ -32,10 +34,28 @@ sudo pacman -U fgcommit-0.1.0-1-x86_64.pkg.tar.zst
 (AUR users can also use the prebuilt `fgcommit-bin` package from
 `packaging/arch-bin`, which tracks the same release assets.)
 
-This installs the `fgcommit` binary, a desktop entry and an icon, so the
-app also shows up in the application launcher. Launching it from the
-menu opens the repository containing your home directory, or shows a
-friendly error with an **Open repo...** button when there is none.
+### Debian
+
+Build the package on Debian or inside a Debian container:
+
+```sh
+./packaging/debian/build.sh
+```
+
+Then install the resulting `fgcommit_*.deb`:
+
+```sh
+sudo apt install ./target/debian-package/fgcommit_0.1.0_amd64.deb
+```
+
+Release builds are published as `.deb` assets, so downloading and installing
+that file works as well. See `packaging/README.md` for the shared desktop
+entry and icon policy.
+
+Both packages install the `fgcommit` binary, a desktop entry and icons, so the
+app also shows up in the application launcher. Launching it from the menu
+opens the repository containing your home directory, or shows a friendly
+error with an **Open repo...** button when there is none.
 
 Optional: `xdg-desktop-portal` enables native file picker dialogs.
 
