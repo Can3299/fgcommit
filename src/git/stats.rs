@@ -2,23 +2,21 @@
 //!
 //! Line counts come from a zero-context workdir diff streamed through
 //! `Diff::foreach`, so only changed lines are visited and no per-line Vec is
-//! built. Untracked files are excluded from that diff and counted separately
-//! with a per-file cap, so huge repositories stay responsive.
+//! built. Untracked files are included in the diff and rename detection keeps
+//! a pure rename from being counted as a full file deletion plus addition.
 
 use anyhow::{Context, Result};
-use git2::{DiffOptions, Repository};
+use git2::{DiffFindOptions, DiffOptions, Repository};
 use std::cell::Cell;
-use std::io::BufRead;
 use std::path::Path;
 
-use crate::git::status::{FileChangeKind, load_status};
+use crate::git::status::load_status;
 
 /// Changed lines visited before counting stops early.
 const MAX_STATS_LINES: usize = 500_000;
-/// Lines counted per untracked file before stopping early.
-const MAX_UNTRACKED_LINES_PER_FILE: usize = 50_000;
-/// Untracked files larger than this are skipped (counts stay capped).
-const MAX_UNTRACKED_BYTES: u64 = 10 * 1024 * 1024;
+/// Files larger than this are treated as binary by the diff engine (counts
+/// stay capped).
+const MAX_DIFF_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Aggregate statistics over the current working-copy changes.
 ///
@@ -43,7 +41,8 @@ pub struct ChangesStats {
 ///
 /// Combines `load_status` (file counts) with a zero-context
 /// `diff_tree_to_workdir_with_index` streamed through `Diff::foreach` (line
-/// counts). Untracked files are counted as added lines with a per-file cap.
+/// counts). Untracked files and renames are handled by the diff itself, so a
+/// renamed file does not look like a whole-file deletion.
 pub fn compute_changes_stats(repo_path: &Path) -> Result<ChangesStats> {
     let files = load_status(repo_path)?;
     let files_changed = files.len();
@@ -53,11 +52,22 @@ pub fn compute_changes_stats(repo_path: &Path) -> Result<ChangesStats> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
 
+    // The diff engine treats files above `MAX_DIFF_FILE_BYTES` as binary, so
+    // their line counts are a lower bound. Report that as truncation instead
+    // of silently showing zero lines for a huge untracked file.
+    let mut truncated = files.iter().any(|file| {
+        std::fs::metadata(repo_path.join(&file.path))
+            .is_ok_and(|meta| meta.len() > MAX_DIFF_FILE_BYTES)
+    });
+
     let mut opts = DiffOptions::new();
     opts.context_lines(0)
         .interhunk_lines(0)
         .minimal(true)
-        .include_untracked(false);
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .max_size(MAX_DIFF_FILE_BYTES as i64);
 
     let head_tree = repo
         .head()
@@ -66,9 +76,13 @@ pub fn compute_changes_stats(repo_path: &Path) -> Result<ChangesStats> {
         .and_then(|oid| repo.find_commit(oid).ok())
         .and_then(|c| c.tree().ok());
 
-    let diff = repo
+    let mut diff = repo
         .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
         .context("failed to compute diff")?;
+    let mut find_opts = DiffFindOptions::new();
+    find_opts.renames(true).for_untracked(true);
+    diff.find_similar(Some(&mut find_opts))
+        .context("failed to detect renames in diff")?;
 
     let added = Cell::new(0usize);
     let removed = Cell::new(0usize);
@@ -89,7 +103,6 @@ pub fn compute_changes_stats(repo_path: &Path) -> Result<ChangesStats> {
         }),
     );
 
-    let mut truncated = false;
     if let Err(err) = foreach_result {
         // Returning `false` from a `foreach` callback aborts iteration with
         // `GIT_EUSER`. The only abort path above is hitting `MAX_STATS_LINES`,
@@ -102,73 +115,19 @@ pub fn compute_changes_stats(repo_path: &Path) -> Result<ChangesStats> {
         truncated = true;
     }
 
-    let mut added_lines = added.get();
-    let removed_lines = removed.get();
-
-    // Untracked files are excluded from the diff above; count their lines as
-    // added. Files that vanish mid-count are skipped silently (best effort).
-    for file in &files {
-        if file.kind != FileChangeKind::Untracked {
-            continue;
-        }
-        if let Ok((lines, hit_cap)) = count_untracked_lines(repo_path, &file.path) {
-            added_lines = added_lines.saturating_add(lines);
-            truncated = truncated || hit_cap;
-        }
-    }
-
     Ok(ChangesStats {
         files_changed,
-        added_lines,
-        removed_lines,
+        added_lines: added.get(),
+        removed_lines: removed.get(),
         staged_files,
         unstaged_files,
         truncated,
     })
 }
 
-/// Count lines of an untracked file as added lines.
-///
-/// Returns the line count plus whether a cap was hit. Binary content (a NUL
-/// byte in the scanned prefix) contributes no lines. Missing or unreadable
-/// files are reported as an error so the caller can skip them silently.
-fn count_untracked_lines(repo_path: &Path, rel_path: &Path) -> Result<(usize, bool)> {
-    let absolute = repo_path.join(rel_path);
-    let metadata = std::fs::metadata(&absolute)
-        .with_context(|| format!("cannot read {}", rel_path.display()))?;
-    if !metadata.is_file() {
-        return Ok((0, false));
-    }
-    if metadata.len() > MAX_UNTRACKED_BYTES {
-        return Ok((0, true));
-    }
-    let file = std::fs::File::open(&absolute)
-        .with_context(|| format!("cannot read {}", rel_path.display()))?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut buf = Vec::new();
-    let mut count = 0usize;
-    loop {
-        buf.clear();
-        let read = reader
-            .read_until(b'\n', &mut buf)
-            .with_context(|| format!("cannot read {}", rel_path.display()))?;
-        if read == 0 {
-            break;
-        }
-        if buf.contains(&0) {
-            return Ok((0, false));
-        }
-        count = count.saturating_add(1);
-        if count >= MAX_UNTRACKED_LINES_PER_FILE {
-            return Ok((count, true));
-        }
-    }
-    Ok((count, false))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{compute_changes_stats, count_untracked_lines};
+    use super::compute_changes_stats;
     use std::path::{Path, PathBuf};
 
     fn init_repo() -> (tempfile::TempDir, PathBuf) {
@@ -198,7 +157,7 @@ mod tests {
     fn modified_file_counts_added_and_removed_lines() {
         let (_tmp, repo) = init_repo();
         write_file(&repo, "notes.txt", "one\ntwo\nthree\n");
-        crate::git::stage_file(&repo, Path::new("notes.txt")).expect("stage must work");
+        crate::git::stage::stage_file(&repo, Path::new("notes.txt")).expect("stage must work");
         crate::git::create_commit(&repo, "add notes", "").expect("commit must work");
 
         write_file(&repo, "notes.txt", "one\nTWO\nthree\nfour\n");
@@ -226,7 +185,7 @@ mod tests {
     fn staged_new_file_reports_staged_count() {
         let (_tmp, repo) = init_repo();
         write_file(&repo, "staged.txt", "x\ny\n");
-        crate::git::stage_file(&repo, Path::new("staged.txt")).expect("stage must work");
+        crate::git::stage::stage_file(&repo, Path::new("staged.txt")).expect("stage must work");
         let stats = compute_changes_stats(&repo).expect("stats must compute");
         assert_eq!(stats.files_changed, 1);
         assert_eq!(stats.staged_files, 1);
@@ -235,12 +194,27 @@ mod tests {
     }
 
     #[test]
-    fn untracked_counter_skips_binary_content() {
+    fn binary_untracked_file_contributes_no_lines() {
         let (_tmp, repo) = init_repo();
         std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3, b'\n']).expect("write must work");
-        let (lines, capped) =
-            count_untracked_lines(&repo, Path::new("blob.bin")).expect("count must work");
-        assert_eq!(lines, 0);
-        assert!(!capped);
+        let stats = compute_changes_stats(&repo).expect("stats must compute");
+        assert_eq!(stats.files_changed, 1);
+        assert_eq!(stats.added_lines, 0);
+        assert_eq!(stats.removed_lines, 0);
+    }
+
+    #[test]
+    fn pure_rename_counts_no_added_or_removed_lines() {
+        let (_tmp, repo) = init_repo();
+        write_file(&repo, "old.txt", "one\ntwo\nthree\n");
+        crate::git::stage::stage_file(&repo, Path::new("old.txt")).expect("stage must work");
+        crate::git::create_commit(&repo, "add old", "").expect("commit must work");
+
+        std::fs::rename(repo.join("old.txt"), repo.join("new.txt")).expect("rename must work");
+        let stats = compute_changes_stats(&repo).expect("stats must compute");
+        assert_eq!(stats.files_changed, 1);
+        assert_eq!(stats.added_lines, 0, "rename must not count as additions");
+        assert_eq!(stats.removed_lines, 0, "rename must not count as deletions");
+        assert_eq!(stats.unstaged_files, 1);
     }
 }

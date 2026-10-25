@@ -29,8 +29,8 @@ pub use history::{
 pub use history_ops::{
     checkout_commit, create_branch_at_commit, reset_hard_to_commit, revert_commit,
 };
-pub use repository::{default_repo_path, discard_all_changes, discard_file, discover_repo};
-pub use stage::{stage_file, unstage_file};
+pub use repository::{default_repo_path, discard_all_changes, discard_status, discover_repo};
+pub use stage::{stage_status, unstage_status};
 pub use stash::{StashEntry, drop_stash, list_stashes, pop_stash, stash_push};
 pub use stats::{ChangesStats, compute_changes_stats};
 pub use status::{FileChangeKind, FileStatus, load_status};

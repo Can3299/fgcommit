@@ -181,10 +181,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         git2::Repository::init(dir.path()).expect("test repo must init");
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write must work");
-        crate::git::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
+        crate::git::stage::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(dir.path(), "first", "").expect("commit must work");
         std::fs::write(dir.path().join("a.txt"), "two\n").expect("write must work");
-        crate::git::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
+        crate::git::stage::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(dir.path(), "second", "").expect("commit must work");
         dir
     }
@@ -275,7 +275,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         git2::Repository::init(dir.path()).expect("test repo must init");
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write must work");
-        crate::git::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
+        crate::git::stage::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(dir.path(), "only", "").expect("commit must work");
         let history = crate::git::load_history(dir.path(), 10).expect("history must load");
         assert!(revert_commit(dir.path(), &history[0].id).is_err());

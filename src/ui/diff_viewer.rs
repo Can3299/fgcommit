@@ -564,7 +564,7 @@ fn hunk_anchor_row(line: &DiffLine) -> Element<'_, Message> {
 pub fn working_body<'a>(
     tabs: &'a [DiffTab],
     active: Option<usize>,
-    files: &[FileStatus],
+    files: &'a [FileStatus],
     busy: bool,
     pending_discard: Option<&Path>,
 ) -> Element<'a, Message> {
@@ -574,8 +574,9 @@ pub fn working_body<'a>(
             let entry = files.iter().find(|f| f.path == tab.path);
             let staged = entry.is_some_and(|f| f.staged);
             let unstaged = entry.is_some_and(|f| f.unstaged);
+            let old_path = entry.and_then(|f| f.old_path());
             let discard_armed = pending_discard.is_some_and(|p| p == tab.path);
-            active_tab_view(tab, index, staged, unstaged, discard_armed, busy)
+            active_tab_view(tab, index, staged, unstaged, discard_armed, busy, old_path)
         }
         None => container(
             text("Select a file to preview its diff.")
@@ -591,8 +592,8 @@ pub fn working_body<'a>(
 
 /// Icon-only toolbar: path, expand-all toggle, stage/unstage, discard, save.
 #[allow(clippy::too_many_arguments)]
-fn toolbar(
-    tab: &DiffTab,
+fn toolbar<'a>(
+    tab: &'a DiffTab,
     tab_index: usize,
     staged: bool,
     unstaged: bool,
@@ -601,7 +602,8 @@ fn toolbar(
     busy: bool,
     gap_count: usize,
     all_expanded: bool,
-) -> Element<'_, Message> {
+    old_path: Option<&'a Path>,
+) -> Element<'a, Message> {
     let dirty = tab.is_dirty();
     let marker = text(if dirty { "●" } else { "○" })
         .size(12)
@@ -610,9 +612,12 @@ fn toolbar(
         } else {
             styles::text_muted()
         });
-    let path_label = text(tab.path.to_string_lossy().into_owned())
-        .size(13)
-        .color(styles::text_primary());
+    let path_label = text(match old_path {
+        Some(old) => format!("{} → {}", old.display(), tab.path.display()),
+        None => tab.path.to_string_lossy().into_owned(),
+    })
+    .size(13)
+    .color(styles::text_primary());
     let mut actions = row![].spacing(2).align_y(iced::Alignment::Center);
 
     let expand_tip = if all_expanded {
@@ -734,14 +739,15 @@ fn status_line(
 }
 
 /// Render the active tab as a full inline editor.
-fn active_tab_view(
-    tab: &DiffTab,
+fn active_tab_view<'a>(
+    tab: &'a DiffTab,
     tab_index: usize,
     staged: bool,
     unstaged: bool,
     discard_armed: bool,
     busy: bool,
-) -> Element<'_, Message> {
+    old_path: Option<&'a Path>,
+) -> Element<'a, Message> {
     let editable = tab.can_edit_inline();
     let items = if tab.diff_loaded && tab.content_loaded && tab.content_error.is_none() {
         build_inline_items(tab)
@@ -766,6 +772,7 @@ fn active_tab_view(
         busy,
         gap_count,
         all_expanded,
+        old_path,
     );
     let mut content = column![bar, status_line(tab, tab_index, editable, busy)].spacing(3);
 

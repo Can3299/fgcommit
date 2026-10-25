@@ -123,6 +123,14 @@ fn info_button(state: &AppState) -> Element<'_, Message> {
     tooltip(hovered, stats_card(state), tooltip::Position::Bottom).into()
 }
 
+/// Display label for a file, showing both sides of a rename.
+fn path_label(file: &FileStatus) -> String {
+    match file.old_path() {
+        Some(old) => format!("{} → {}", old.display(), file.path.display()),
+        None => file.path.to_string_lossy().into_owned(),
+    }
+}
+
 /// Render one file row: status badge, clickable name, icon actions.
 fn file_row(
     index: usize,
@@ -135,7 +143,7 @@ fn file_row(
         .padding([3, 2])
         .style(move |theme| styles::badge(theme, kind));
 
-    let name = file.path.to_string_lossy().into_owned();
+    let name = path_label(file);
     // The name cell takes all remaining width and clips long paths on a
     // single line, so the icon actions stay pinned to the right edge and
     // are never squeezed or overlapped.

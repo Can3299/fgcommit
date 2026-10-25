@@ -5,7 +5,7 @@
 //! bounded [`crate::git::diff::diff_lines_from`] helper as workdir diffs.
 
 use anyhow::{Context, Result};
-use git2::{Delta, DiffOptions, Repository, Sort};
+use git2::{Delta, DiffFindOptions, DiffOptions, Repository, Sort};
 use std::path::{Path, PathBuf};
 
 use crate::git::diff::{FULL_DIFF_CONTEXT, MAX_DIFF_LINES, diff_lines_from};
@@ -38,8 +38,10 @@ pub struct CommitSummary {
 /// One file changed by a historic commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoricFile {
-    /// Commit-relative path.
+    /// New path (the old path for deletions), commit-relative.
     pub path: PathBuf,
+    /// Rename origin, present only when the commit renamed the file.
+    pub old_path: Option<PathBuf>,
     pub kind: FileChangeKind,
 }
 
@@ -161,22 +163,33 @@ pub fn load_commit_details(repo_path: &Path, oid_hex: &str) -> Result<CommitDeta
     let mut opts = DiffOptions::new();
     opts.context_lines(0).minimal(true).include_untracked(false);
 
-    let diff = repo
+    let mut diff = repo
         .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))
         .context("failed to compute commit diff")?;
+    let mut find_opts = DiffFindOptions::new();
+    find_opts.renames(true);
+    diff.find_similar(Some(&mut find_opts))
+        .context("failed to detect renames in commit diff")?;
 
     let files_cell = std::cell::RefCell::new(Vec::<HistoricFile>::new());
     diff.foreach(
         &mut |delta, _progress| {
-            let raw = if delta.status() == Delta::Deleted {
+            let status = delta.status();
+            let raw = if status == Delta::Deleted {
                 delta.old_file().path()
             } else {
                 delta.new_file().path()
             };
             if let Some(path) = raw {
+                let old_path = if status == Delta::Renamed {
+                    delta.old_file().path().map(Path::to_path_buf)
+                } else {
+                    None
+                };
                 files_cell.borrow_mut().push(HistoricFile {
                     path: path.to_path_buf(),
-                    kind: delta_to_kind(delta.status()),
+                    old_path,
+                    kind: delta_to_kind(status),
                 });
             }
             true
@@ -197,21 +210,27 @@ pub fn load_commit_details(repo_path: &Path, oid_hex: &str) -> Result<CommitDeta
 
 /// Load the per-file diff of one file inside a historic commit.
 ///
+/// `old_path` is the rename origin when the commit renamed the file. Loading
+/// both endpoints lets libgit2 keep the rename delta instead of reporting a
+/// deletion plus an addition.
+///
 /// Loads with full context so the UI can collapse long unchanged runs into
 /// per-hunk expandable gaps. Both sides come from commit trees (never the
 /// workdir), so the result is stable regardless of later working-copy edits.
 pub fn load_commit_file_diff(
     repo_path: &Path,
     oid_hex: &str,
+    old_path: Option<&Path>,
     rel_path: &Path,
 ) -> Result<Vec<DiffLine>> {
-    load_commit_file_diff_with_context(repo_path, oid_hex, rel_path, FULL_DIFF_CONTEXT)
+    load_commit_file_diff_with_context(repo_path, oid_hex, old_path, rel_path, FULL_DIFF_CONTEXT)
 }
 
 /// Same as [`load_commit_file_diff`] with an explicit context size.
 pub fn load_commit_file_diff_with_context(
     repo_path: &Path,
     oid_hex: &str,
+    old_path: Option<&Path>,
     rel_path: &Path,
     context_lines: u32,
 ) -> Result<Vec<DiffLine>> {
@@ -223,29 +242,33 @@ pub fn load_commit_file_diff_with_context(
         .find_commit(oid)
         .with_context(|| format!("failed to resolve commit {oid_hex}"))?;
 
-    let path_str = match rel_path.to_str() {
-        Some(s) => s.to_string(),
-        None => {
-            return Err(anyhow::anyhow!(
-                "cannot diff non-UTF8 path: {}",
-                rel_path.display()
-            ));
-        }
-    };
-
     let old_tree = old_tree_for(&repo, &commit)?;
     let new_tree = commit.tree().context("failed to resolve commit tree")?;
+
+    let is_rename = old_path.is_some_and(|old| old != rel_path);
 
     let mut opts = DiffOptions::new();
     opts.context_lines(context_lines)
         .interhunk_lines(context_lines)
         .minimal(true)
-        .pathspec(path_str.as_str())
+        .pathspec(rel_path)
         .include_untracked(false);
+    if let Some(old_path) = old_path
+        && old_path != rel_path
+    {
+        opts.pathspec(old_path);
+    }
 
-    let diff = repo
+    let mut diff = repo
         .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))
         .context("failed to compute commit file diff")?;
+
+    if is_rename {
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true);
+        diff.find_similar(Some(&mut find_opts))
+            .context("failed to detect renames in commit file diff")?;
+    }
 
     let (lines, _matched) = diff_lines_from(&diff)?;
     Ok(lines)
@@ -271,12 +294,12 @@ mod tests {
         git2::Repository::init(repo_path).expect("test repo must init");
 
         std::fs::write(repo_path.join("a.txt"), "one\n").expect("write must work");
-        crate::git::stage_file(repo_path, Path::new("a.txt")).expect("stage must work");
+        crate::git::stage::stage_file(repo_path, Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(repo_path, "first commit", "first body")
             .expect("commit must work");
 
         std::fs::write(repo_path.join("b.txt"), "two\n").expect("write must work");
-        crate::git::stage_file(repo_path, Path::new("b.txt")).expect("stage must work");
+        crate::git::stage::stage_file(repo_path, Path::new("b.txt")).expect("stage must work");
         crate::git::create_commit(repo_path, "second commit", "").expect("commit must work");
 
         let history = load_history(repo_path, 50).expect("history must load");
@@ -290,7 +313,7 @@ mod tests {
         assert_eq!(details.files.len(), 1);
         assert_eq!(details.files[0].path, std::path::PathBuf::from("a.txt"));
 
-        let diff = load_commit_file_diff(repo_path, &history[0].id, Path::new("b.txt"))
+        let diff = load_commit_file_diff(repo_path, &history[0].id, None, Path::new("b.txt"))
             .expect("file diff must load");
         assert!(
             diff.iter()
@@ -305,7 +328,7 @@ mod tests {
         let repo = git2::Repository::init(repo_path).expect("test repo must init");
 
         std::fs::write(repo_path.join("base.txt"), "base\n").expect("write must work");
-        crate::git::stage_file(repo_path, Path::new("base.txt")).expect("stage must work");
+        crate::git::stage::stage_file(repo_path, Path::new("base.txt")).expect("stage must work");
         crate::git::create_commit(repo_path, "base", "").expect("commit must work");
 
         // Feature branch with its own file.
@@ -322,7 +345,8 @@ mod tests {
         repo.checkout_head(Some(&mut checkout))
             .expect("checkout must work");
         std::fs::write(repo_path.join("feature.txt"), "feat\n").expect("write must work");
-        crate::git::stage_file(repo_path, Path::new("feature.txt")).expect("stage must work");
+        crate::git::stage::stage_file(repo_path, Path::new("feature.txt"))
+            .expect("stage must work");
         crate::git::create_commit(repo_path, "feature work", "").expect("commit must work");
         let feature_oid = repo
             .head()
@@ -336,7 +360,7 @@ mod tests {
         repo.checkout_head(Some(&mut checkout))
             .expect("checkout must work");
         std::fs::write(repo_path.join("master.txt"), "m\n").expect("write must work");
-        crate::git::stage_file(repo_path, Path::new("master.txt")).expect("stage must work");
+        crate::git::stage::stage_file(repo_path, Path::new("master.txt")).expect("stage must work");
         crate::git::create_commit(repo_path, "master work", "").expect("commit must work");
         let master_oid = repo
             .head()
@@ -377,6 +401,55 @@ mod tests {
         assert!(
             !details.files.is_empty(),
             "merge commit must list changed files"
+        );
+    }
+
+    #[test]
+    fn rename_file_diff_keeps_modification_against_old_path() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let repo_path = dir.path();
+        git2::Repository::init(repo_path).expect("test repo must init");
+
+        std::fs::write(repo_path.join("old.txt"), "one\ntwo\n").expect("write must work");
+        crate::git::stage::stage_file(repo_path, Path::new("old.txt")).expect("stage must work");
+        crate::git::create_commit(repo_path, "add", "").expect("commit must work");
+
+        std::fs::rename(repo_path.join("old.txt"), repo_path.join("new.txt"))
+            .expect("rename must work");
+        std::fs::write(repo_path.join("new.txt"), "one\ntwo\nthree\n").expect("write must work");
+        let file = crate::git::load_status(repo_path)
+            .expect("status must load")
+            .into_iter()
+            .next()
+            .expect("rename must be listed");
+        crate::git::stage_status(repo_path, &file).expect("stage rename must work");
+        crate::git::create_commit(repo_path, "rename and edit", "").expect("commit must work");
+
+        let history = load_history(repo_path, 10).expect("history must load");
+        let details = load_commit_details(repo_path, &history[0].id).expect("details must load");
+        assert_eq!(details.files.len(), 1);
+        let renamed = &details.files[0];
+        assert_eq!(renamed.path, std::path::PathBuf::from("new.txt"));
+        assert_eq!(renamed.old_path, Some(std::path::PathBuf::from("old.txt")));
+
+        let diff = load_commit_file_diff(
+            repo_path,
+            &history[0].id,
+            renamed.old_path.as_deref(),
+            &renamed.path,
+        )
+        .expect("renamed file diff must load");
+        assert!(
+            diff.iter().any(|line| {
+                matches!(line.kind, crate::git::DiffLineKind::Added) && line.content == "three"
+            }),
+            "the appended line must be shown as added"
+        );
+        assert!(
+            !diff
+                .iter()
+                .any(|line| matches!(line.kind, crate::git::DiffLineKind::Removed)),
+            "shared rename content must not be shown as removed"
         );
     }
 }

@@ -11,6 +11,14 @@ use crate::ui::diff_viewer::{DiffViewItem, collapse_diff_lines, diff_row, gap_ro
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill};
 
+/// Display label for a file, showing both sides of a rename.
+fn path_label(path: &std::path::Path, old_path: Option<&std::path::Path>) -> String {
+    match old_path {
+        Some(old) => format!("{} → {}", old.display(), path.display()),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
 /// One changed-file row in the same style as the Changes list.
 fn historic_file_row(file: &crate::git::HistoricFile, open: bool) -> Element<'_, Message> {
     let kind = file.kind;
@@ -19,14 +27,15 @@ fn historic_file_row(file: &crate::git::HistoricFile, open: bool) -> Element<'_,
         .style(move |theme| styles::badge(theme, kind));
 
     let path = file.path.clone();
-    let name = file.path.to_string_lossy().into_owned();
+    let old_path = file.old_path.clone();
+    let name = path_label(&file.path, file.old_path.as_deref());
     let name_button = button(text(name).size(13))
         .style(if open {
             styles::tab_active
         } else {
             button::text
         })
-        .on_press(Message::HistoryFileClicked(path))
+        .on_press(Message::HistoryFileClicked(path, old_path))
         .padding(4);
 
     container(
@@ -91,7 +100,13 @@ pub fn view(selected: &HistoricCommitView, _busy: bool) -> Element<'_, Message> 
 
     // Open file diff, rendered with the shared diff row renderer.
     if let Some(open_path) = &selected.open_file {
-        let diff_header = text(format!("Diff — {}", open_path.to_string_lossy()))
+        let old_path = selected
+            .details
+            .files
+            .iter()
+            .find(|file| &file.path == open_path)
+            .and_then(|file| file.old_path.as_deref());
+        let diff_header = text(format!("Diff — {}", path_label(open_path, old_path)))
             .size(14)
             .color(styles::text_primary());
         content = content.push(diff_header);

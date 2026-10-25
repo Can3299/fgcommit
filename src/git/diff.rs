@@ -5,7 +5,7 @@
 //! per file. Context is limited to 3 lines to keep rendering cheap.
 
 use anyhow::{Context, Result};
-use git2::{DiffOptions, Repository};
+use git2::{Delta, DiffFindOptions, DiffOptions, Repository};
 use std::path::Path;
 
 /// Hard cap of diff lines kept per file for UI rendering.
@@ -42,40 +42,48 @@ pub struct DiffLine {
 
 /// Load the diff for one repository-relative path.
 ///
+/// `old_path` is the rename origin from [`crate::git::FileStatus::old_path`]
+/// (`None` for non-renames). Both endpoints are loaded so libgit2 can pair a
+/// rename instead of showing only the old file as deleted.
+///
 /// Loads with full context so the UI can collapse long unchanged runs into
 /// per-hunk expandable gaps. The result stays bounded by [`MAX_DIFF_LINES`].
 /// Shows staged + unstaged changes against HEAD (when HEAD exists), so the
 /// tab always reflects what committing would record. Untracked files are
 /// rendered as all-added lines streamed from disk.
-pub fn load_diff(repo_path: &Path, rel_path: &Path) -> Result<Vec<DiffLine>> {
-    load_diff_with_context(repo_path, rel_path, FULL_DIFF_CONTEXT)
+pub fn load_diff(
+    repo_path: &Path,
+    old_path: Option<&Path>,
+    rel_path: &Path,
+) -> Result<Vec<DiffLine>> {
+    load_diff_with_context(repo_path, old_path, rel_path, FULL_DIFF_CONTEXT)
 }
 
 /// Same as [`load_diff`] with an explicit context size (used by tests).
 pub fn load_diff_with_context(
     repo_path: &Path,
+    old_path: Option<&Path>,
     rel_path: &Path,
     context_lines: u32,
 ) -> Result<Vec<DiffLine>> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
 
-    let path_str = match rel_path.to_str() {
-        Some(s) => s.to_string(),
-        None => {
-            return Err(anyhow::anyhow!(
-                "cannot diff non-UTF8 path: {}",
-                rel_path.display()
-            ));
-        }
-    };
+    let is_rename = old_path.is_some_and(|old| old != rel_path);
 
     let mut opts = DiffOptions::new();
     opts.context_lines(context_lines)
         .interhunk_lines(context_lines)
         .minimal(true)
-        .pathspec(path_str.as_str())
-        .include_untracked(false);
+        .pathspec(rel_path)
+        .include_untracked(is_rename)
+        .recurse_untracked_dirs(is_rename)
+        .show_untracked_content(is_rename);
+    if let Some(old_path) = old_path
+        && old_path != rel_path
+    {
+        opts.pathspec(old_path);
+    }
 
     let head_tree = repo
         .head()
@@ -84,13 +92,48 @@ pub fn load_diff_with_context(
         .and_then(|oid| repo.find_commit(oid).ok())
         .and_then(|c| c.tree().ok());
 
-    let diff = repo
+    let mut diff = repo
         .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
         .context("failed to compute diff")?;
 
+    if is_rename {
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true).for_untracked(true);
+        diff.find_similar(Some(&mut find_opts))
+            .context("failed to detect renames in diff")?;
+    }
+
+    // A rename with identical content produces no hunks. Render the content as
+    // context (not added lines) so the tab shows the truth and the inline model
+    // still covers the whole file.
+    let renamed_target = is_rename
+        && diff.deltas().any(|delta| {
+            delta.status() == Delta::Renamed && delta.new_file().path() == Some(rel_path)
+        });
+
     let (mut lines, matched_file) = diff_lines_from(&diff)?;
 
-    if !matched_file || lines.is_empty() {
+    if renamed_target && lines.is_empty() {
+        if let Ok(content) = load_file_content(repo_path, rel_path)
+            && !content.is_empty()
+            && !content.contains('\0')
+        {
+            lines = content
+                .lines()
+                .take(MAX_DIFF_LINES)
+                .enumerate()
+                .map(|(i, l)| {
+                    let lineno = (i as u32).saturating_add(1);
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_lineno: Some(lineno),
+                        new_lineno: Some(lineno),
+                        content: truncate(l, MAX_LINE_CHARS),
+                    }
+                })
+                .collect();
+        }
+    } else if !matched_file || lines.is_empty() {
         // Likely an untracked file: stream its content as added lines.
         if let Ok(content) = load_file_content(repo_path, rel_path)
             && !content.is_empty()
@@ -697,7 +740,7 @@ mod tests {
         git2::Repository::init(repo_path).expect("test repo must init");
         let body: String = (1..=40).map(|n| format!("line {n}\n")).collect();
         std::fs::write(repo_path.join("big.txt"), &body).expect("write must work");
-        crate::git::stage_file(repo_path, std::path::Path::new("big.txt"))
+        crate::git::stage::stage_file(repo_path, std::path::Path::new("big.txt"))
             .expect("stage must work");
         crate::git::create_commit(repo_path, "add big", "").expect("commit must work");
 
@@ -712,10 +755,11 @@ mod tests {
             .collect();
         std::fs::write(repo_path.join("big.txt"), &edited).expect("write must work");
 
-        let minimal = load_diff_with_context(repo_path, std::path::Path::new("big.txt"), 1)
+        let minimal = load_diff_with_context(repo_path, None, std::path::Path::new("big.txt"), 1)
             .expect("diff must load");
-        let full = load_diff_with_context(repo_path, std::path::Path::new("big.txt"), 100_000)
-            .expect("diff must load");
+        let full =
+            load_diff_with_context(repo_path, None, std::path::Path::new("big.txt"), 100_000)
+                .expect("diff must load");
         let minimal_context = minimal
             .iter()
             .filter(|l| matches!(l.kind, crate::git::DiffLineKind::Context))
@@ -736,7 +780,7 @@ mod tests {
         let line_count = MAX_DIFF_LINES + 600;
         let body: String = (1..=line_count).map(|n| format!("line {n}\n")).collect();
         std::fs::write(repo_path.join("huge.txt"), &body).expect("write must work");
-        crate::git::stage_file(repo_path, std::path::Path::new("huge.txt"))
+        crate::git::stage::stage_file(repo_path, std::path::Path::new("huge.txt"))
             .expect("stage must work");
         crate::git::create_commit(repo_path, "add huge", "").expect("commit must work");
 
@@ -754,7 +798,7 @@ mod tests {
         // Full-context workdir diffs exceed the cap here. The user-abort from
         // `Diff::foreach` must surface as a truncated diff, not as
         // "failed to stream diff: no error".
-        let lines = load_diff(repo_path, std::path::Path::new("huge.txt"))
+        let lines = load_diff(repo_path, None, std::path::Path::new("huge.txt"))
             .expect("large diff must load without error");
         assert_eq!(lines.len(), MAX_DIFF_LINES + 1);
         let footer = lines.last().expect("truncated diff must have a footer");

@@ -63,7 +63,7 @@ pub enum Message {
     RefreshHistory,
     LoadMoreHistory,
     HistoryCommitClicked(String),
-    HistoryFileClicked(PathBuf),
+    HistoryFileClicked(PathBuf, Option<PathBuf>),
     HistoryTabSelected(usize),
     HistoryTabClosed(usize),
     BackToWorkingCopy,
@@ -107,12 +107,12 @@ pub enum Message {
     HistoryFileDiffLoaded(String, PathBuf, Result<Vec<DiffLine>, String>),
     DiffLoaded(PathBuf, Result<Vec<DiffLine>, String>),
     FileContentLoaded(PathBuf, Result<String, String>),
-    StageFinished(PathBuf, Result<(), String>),
-    UnstageFinished(PathBuf, Result<(), String>),
+    StageFinished(FileStatus, Result<(), String>),
+    UnstageFinished(FileStatus, Result<(), String>),
     BulkStageFinished(Result<String, String>),
     CommitFinished(Result<String, String>),
     DiscardFinished(Result<(), String>),
-    DiscardFileFinished(PathBuf, Result<(), String>),
+    DiscardFileFinished(FileStatus, Result<(), String>),
     HistoryActionFinished(Result<String, String>),
     SaveFinished(PathBuf, String, Result<(), String>),
     // Misc
@@ -140,11 +140,19 @@ fn status_task(repo_path: PathBuf) -> Task<Message> {
     )
 }
 
-fn diff_task_for(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
+fn diff_task_for(
+    repo_path: PathBuf,
+    rel_path: PathBuf,
+    old_path: Option<PathBuf>,
+) -> Task<Message> {
     let msg_path = rel_path.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || git::load_diff(&repo_path, &rel_path)).await {
+            match tokio::task::spawn_blocking(move || {
+                git::load_diff(&repo_path, old_path.as_deref(), &rel_path)
+            })
+            .await
+            {
                 Ok(Ok(lines)) => Message::DiffLoaded(msg_path, Ok(lines)),
                 Ok(Err(err)) => Message::DiffLoaded(msg_path, Err(format!("{err:#}"))),
                 Err(err) => Message::DiffLoaded(msg_path, Err(format!("diff task failed: {err}"))),
@@ -172,10 +180,16 @@ fn file_content_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
     )
 }
 
-/// One open tab selected for background refresh: the path plus whether its
-/// workdir content may be reloaded (`false` for dirty tabs, where only the
-/// diff refreshes so unsaved edits never shift).
-type TabRefresh = (PathBuf, bool);
+/// One open tab selected for background refresh: the path, its rename origin
+/// (when the change list knows one), and whether its workdir content may be
+/// reloaded (`false` for dirty tabs, where only the diff refreshes so unsaved
+/// edits never shift).
+#[derive(Debug, Clone)]
+struct TabRefresh {
+    path: PathBuf,
+    old_path: Option<PathBuf>,
+    needs_content: bool,
+}
 
 /// Which open tabs need a background refresh after a status load.
 ///
@@ -190,8 +204,17 @@ fn open_tab_refresh_paths(state: &AppState) -> Vec<TabRefresh> {
         .filter(|tab| tab.diff_loaded && tab.content_loaded)
         .filter(|tab| state.force_tab_refresh || tab.disk_changed(&state.repo_path))
         .map(|tab| {
-            let needs_content = !tab.is_dirty();
-            (tab.path.clone(), needs_content)
+            let old_path = state
+                .files
+                .iter()
+                .find(|file| file.path == tab.path)
+                .and_then(|file| file.old_path())
+                .map(|path| path.to_path_buf());
+            TabRefresh {
+                path: tab.path.clone(),
+                old_path,
+                needs_content: !tab.is_dirty(),
+            }
         })
         .collect()
 }
@@ -201,10 +224,14 @@ fn open_tab_refresh_paths(state: &AppState) -> Vec<TabRefresh> {
 /// these paths first so a concurrent open cannot serve the stale cache.
 fn open_tab_refresh_tasks(state: &AppState, refresh: &[TabRefresh]) -> Vec<Task<Message>> {
     let mut tasks = Vec::new();
-    for (path, needs_content) in refresh {
-        tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
-        if *needs_content {
-            tasks.push(file_content_task(state.repo_path.clone(), path.clone()));
+    for tab in refresh {
+        tasks.push(diff_task_for(
+            state.repo_path.clone(),
+            tab.path.clone(),
+            tab.old_path.clone(),
+        ));
+        if tab.needs_content {
+            tasks.push(file_content_task(state.repo_path.clone(), tab.path.clone()));
         }
     }
     tasks
@@ -228,32 +255,30 @@ fn changes_stats_task(repo_path: PathBuf) -> Task<Message> {
     )
 }
 
-fn stage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
-    let msg_path = rel_path.clone();
+fn stage_task(repo_path: PathBuf, file: FileStatus) -> Task<Message> {
+    let msg_file = file.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || git::stage_file(&repo_path, &rel_path)).await
-            {
-                Ok(Ok(())) => Message::StageFinished(msg_path, Ok(())),
-                Ok(Err(err)) => Message::StageFinished(msg_path, Err(format!("{err:#}"))),
-                Err(err) => Message::StageFinished(msg_path, Err(format!("stage failed: {err}"))),
+            match tokio::task::spawn_blocking(move || git::stage_status(&repo_path, &file)).await {
+                Ok(Ok(())) => Message::StageFinished(msg_file, Ok(())),
+                Ok(Err(err)) => Message::StageFinished(msg_file, Err(format!("{err:#}"))),
+                Err(err) => Message::StageFinished(msg_file, Err(format!("stage failed: {err}"))),
             }
         },
         |msg| msg,
     )
 }
 
-fn unstage_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
-    let msg_path = rel_path.clone();
+fn unstage_task(repo_path: PathBuf, file: FileStatus) -> Task<Message> {
+    let msg_file = file.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || git::unstage_file(&repo_path, &rel_path))
-                .await
+            match tokio::task::spawn_blocking(move || git::unstage_status(&repo_path, &file)).await
             {
-                Ok(Ok(())) => Message::UnstageFinished(msg_path, Ok(())),
-                Ok(Err(err)) => Message::UnstageFinished(msg_path, Err(format!("{err:#}"))),
+                Ok(Ok(())) => Message::UnstageFinished(msg_file, Ok(())),
+                Ok(Err(err)) => Message::UnstageFinished(msg_file, Err(format!("{err:#}"))),
                 Err(err) => {
-                    Message::UnstageFinished(msg_path, Err(format!("unstage failed: {err}")))
+                    Message::UnstageFinished(msg_file, Err(format!("unstage failed: {err}")))
                 }
             }
         },
@@ -439,17 +464,16 @@ fn merge_down(state: &mut AppState, tab_index: usize, key: RowKey) -> Task<Messa
     Task::none()
 }
 
-fn discard_file_task(repo_path: PathBuf, rel_path: PathBuf) -> Task<Message> {
-    let msg_path = rel_path.clone();
+fn discard_file_task(repo_path: PathBuf, file: FileStatus) -> Task<Message> {
+    let msg_file = file.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || git::discard_file(&repo_path, &rel_path))
-                .await
+            match tokio::task::spawn_blocking(move || git::discard_status(&repo_path, &file)).await
             {
-                Ok(Ok(())) => Message::DiscardFileFinished(msg_path, Ok(())),
-                Ok(Err(err)) => Message::DiscardFileFinished(msg_path, Err(format!("{err:#}"))),
+                Ok(Ok(())) => Message::DiscardFileFinished(msg_file, Ok(())),
+                Ok(Err(err)) => Message::DiscardFileFinished(msg_file, Err(format!("{err:#}"))),
                 Err(err) => {
-                    Message::DiscardFileFinished(msg_path, Err(format!("discard failed: {err}")))
+                    Message::DiscardFileFinished(msg_file, Err(format!("discard failed: {err}")))
                 }
             }
         },
@@ -491,13 +515,18 @@ fn commit_details_task(repo_path: PathBuf, oid: String) -> Task<Message> {
 }
 
 /// Load one file's diff inside a historic commit.
-fn history_file_diff_task(repo_path: PathBuf, oid: String, rel_path: PathBuf) -> Task<Message> {
+fn history_file_diff_task(
+    repo_path: PathBuf,
+    oid: String,
+    old_path: Option<PathBuf>,
+    rel_path: PathBuf,
+) -> Task<Message> {
     let msg_oid = oid.clone();
     let msg_path = rel_path.clone();
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                git::load_commit_file_diff(&repo_path, &oid, &rel_path)
+                git::load_commit_file_diff(&repo_path, &oid, old_path.as_deref(), &rel_path)
             })
             .await
             {
@@ -1050,10 +1079,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             // Working-copy interaction always returns to the working-copy
             // pane when a historic commit is open.
             state.show_working_copy();
-            let path = match state.files.get(index) {
-                Some(f) => f.path.clone(),
+            let file = match state.files.get(index) {
+                Some(file) => file.clone(),
                 None => return Task::none(),
             };
+            let path = file.path.clone();
+            let old_path = file.old_path().map(|path| path.to_path_buf());
             if let Some(tab_index) = state.find_tab(&path) {
                 state.active_tab = Some(tab_index);
                 return Task::none();
@@ -1068,10 +1099,18 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Some(cached) => {
                     tab.diff_lines = cached.clone();
                     tab.diff_loaded = true;
-                    tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
+                    tasks.push(diff_task_for(
+                        state.repo_path.clone(),
+                        path.clone(),
+                        old_path.clone(),
+                    ));
                 }
                 None => {
-                    tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
+                    tasks.push(diff_task_for(
+                        state.repo_path.clone(),
+                        path.clone(),
+                        old_path.clone(),
+                    ));
                 }
             }
             tasks.push(file_content_task(state.repo_path.clone(), path));
@@ -1082,34 +1121,35 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::StageFile(index) => {
             state.show_working_copy();
             state.pending_discard = None;
-            let path = match state.files.get(index) {
-                Some(f) => f.path.clone(),
+            let file = match state.files.get(index) {
+                Some(file) => file.clone(),
                 None => return Task::none(),
             };
             state.clear_toast();
             let busy_delay = begin_busy(state);
-            Task::batch(vec![busy_delay, stage_task(state.repo_path.clone(), path)])
+            Task::batch(vec![busy_delay, stage_task(state.repo_path.clone(), file)])
         }
         Message::UnstageFile(index) => {
             state.show_working_copy();
             state.pending_discard = None;
-            let path = match state.files.get(index) {
-                Some(f) => f.path.clone(),
+            let file = match state.files.get(index) {
+                Some(file) => file.clone(),
                 None => return Task::none(),
             };
             state.clear_toast();
             let busy_delay = begin_busy(state);
             Task::batch(vec![
                 busy_delay,
-                unstage_task(state.repo_path.clone(), path),
+                unstage_task(state.repo_path.clone(), file),
             ])
         }
         Message::DiscardFile(index) => {
             state.show_working_copy();
-            let path = match state.files.get(index) {
-                Some(f) => f.path.clone(),
+            let file = match state.files.get(index) {
+                Some(file) => file.clone(),
                 None => return Task::none(),
             };
+            let path = file.path.clone();
             let armed = match state.pending_discard.as_ref() {
                 Some(pending) => pending == &path,
                 None => false,
@@ -1130,12 +1170,13 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             let busy_delay = begin_busy(state);
             Task::batch(vec![
                 busy_delay,
-                discard_file_task(state.repo_path.clone(), path),
+                discard_file_task(state.repo_path.clone(), file),
             ])
         }
-        Message::DiscardFileFinished(path, result) => {
+        Message::DiscardFileFinished(file, result) => {
             state.clear_busy();
             state.pending_discard = None;
+            let path = file.path.clone();
             match result {
                 Ok(()) => {
                     state.diff_cache.remove(&path);
@@ -1152,7 +1193,11 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     let expiry = show_success(state, format!("Discarded {}.", path.display()));
                     let mut tasks = vec![status_task(state.repo_path.clone()), expiry];
                     if state.find_tab(&path).is_some() {
-                        tasks.push(diff_task_for(state.repo_path.clone(), path.clone()));
+                        tasks.push(diff_task_for(
+                            state.repo_path.clone(),
+                            path.clone(),
+                            file.old_path().map(|path| path.to_path_buf()),
+                        ));
                         tasks.push(file_content_task(state.repo_path.clone(), path));
                     }
                     Task::batch(tasks)
@@ -1218,15 +1263,19 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 ),
             ])
         }
-        Message::StageFinished(path, result) | Message::UnstageFinished(path, result) => {
+        Message::StageFinished(file, result) | Message::UnstageFinished(file, result) => {
             state.clear_busy();
+            let path = file.path.clone();
             match result {
                 Ok(()) => {
                     state.diff_cache.remove(&path);
-                    // Refresh diff of the open tab for this file, if any.
                     let mut tasks = vec![status_task(state.repo_path.clone())];
                     if state.find_tab(&path).is_some() {
-                        tasks.push(diff_task_for(state.repo_path.clone(), path));
+                        tasks.push(diff_task_for(
+                            state.repo_path.clone(),
+                            path,
+                            file.old_path().map(|path| path.to_path_buf()),
+                        ));
                     }
                     Task::batch(tasks)
                 }
@@ -1241,7 +1290,17 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     let expiry = show_success(state, info);
                     let mut tasks = vec![status_task(state.repo_path.clone()), expiry];
                     for tab in &state.tabs {
-                        tasks.push(diff_task_for(state.repo_path.clone(), tab.path.clone()));
+                        let old_path = state
+                            .files
+                            .iter()
+                            .find(|file| file.path == tab.path)
+                            .and_then(|file| file.old_path())
+                            .map(|path| path.to_path_buf());
+                        tasks.push(diff_task_for(
+                            state.repo_path.clone(),
+                            tab.path.clone(),
+                            old_path,
+                        ));
                     }
                     Task::batch(tasks)
                 }
@@ -1354,7 +1413,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Err(err) => show_error(state, err),
             }
         }
-        Message::HistoryFileClicked(path) => {
+        Message::HistoryFileClicked(path, old_path) => {
             let oid = match state.active_history() {
                 Some(selected) => selected.oid().to_string(),
                 None => return Task::none(),
@@ -1370,7 +1429,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             if cached {
                 Task::none()
             } else {
-                history_file_diff_task(state.repo_path.clone(), oid, path)
+                history_file_diff_task(state.repo_path.clone(), oid, old_path, path)
             }
         }
         Message::HistoryFileDiffLoaded(oid, path, result) => {
@@ -1575,8 +1634,8 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                     // on-disk fingerprint so unchanged tabs keep their gaps.
                     let refresh = open_tab_refresh_paths(state);
                     state.force_tab_refresh = false;
-                    for (path, _) in &refresh {
-                        state.diff_cache.remove(path);
+                    for tab in &refresh {
+                        state.diff_cache.remove(&tab.path);
                     }
                     let tasks = open_tab_refresh_tasks(state, &refresh);
                     Task::batch(tasks)
@@ -1801,6 +1860,10 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 Some(tab) => tab.path.clone(),
                 None => return Task::none(),
             };
+            let file = match state.files.iter().find(|file| file.path == path) {
+                Some(file) => file.clone(),
+                None => return Task::none(),
+            };
             if state.tabs.get(tab_index).is_some_and(|t| t.is_dirty()) {
                 return show_info(state, "Save changes before staging.".to_string());
             }
@@ -1808,11 +1871,15 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.pending_discard = None;
             state.clear_toast();
             let busy_delay = begin_busy(state);
-            Task::batch(vec![busy_delay, stage_task(state.repo_path.clone(), path)])
+            Task::batch(vec![busy_delay, stage_task(state.repo_path.clone(), file)])
         }
         Message::UnstageTab(tab_index) => {
             let path = match state.tabs.get(tab_index) {
                 Some(tab) => tab.path.clone(),
+                None => return Task::none(),
+            };
+            let file = match state.files.iter().find(|file| file.path == path) {
+                Some(file) => file.clone(),
                 None => return Task::none(),
             };
             state.show_working_copy();
@@ -1821,13 +1888,17 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             let busy_delay = begin_busy(state);
             Task::batch(vec![
                 busy_delay,
-                unstage_task(state.repo_path.clone(), path),
+                unstage_task(state.repo_path.clone(), file),
             ])
         }
         Message::DiscardTab(tab_index) => {
             state.show_working_copy();
             let path = match state.tabs.get(tab_index) {
                 Some(tab) => tab.path.clone(),
+                None => return Task::none(),
+            };
+            let file = match state.files.iter().find(|file| file.path == path) {
+                Some(file) => file.clone(),
                 None => return Task::none(),
             };
             let armed = state.pending_discard.as_ref().is_some_and(|p| p == &path);
@@ -1847,7 +1918,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
             let busy_delay = begin_busy(state);
             Task::batch(vec![
                 busy_delay,
-                discard_file_task(state.repo_path.clone(), path),
+                discard_file_task(state.repo_path.clone(), file),
             ])
         }
         Message::SaveTab(tab_index) => {
@@ -1918,8 +1989,14 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
                         tab.snapshot_disk_state(&state.repo_path);
                     }
                     state.diff_cache.remove(&path);
+                    let old_path = state
+                        .files
+                        .iter()
+                        .find(|file| file.path == path)
+                        .and_then(|file| file.old_path())
+                        .map(|old| old.to_path_buf());
                     let mut tasks = vec![
-                        diff_task_for(state.repo_path.clone(), path.clone()),
+                        diff_task_for(state.repo_path.clone(), path.clone(), old_path),
                         status_task(state.repo_path.clone()),
                     ];
                     if tab_open {
@@ -2793,8 +2870,11 @@ mod tests {
         std::fs::write(dir.path().join("demo.txt"), "one\ntwo\n").expect("write must work");
         let refresh = open_tab_refresh_paths(&state);
         assert_eq!(refresh.len(), 1);
-        assert_eq!(refresh[0].0, PathBuf::from("demo.txt"));
-        assert!(refresh[0].1, "clean tab reloads diff and content");
+        assert_eq!(refresh[0].path, PathBuf::from("demo.txt"));
+        assert!(
+            refresh[0].needs_content,
+            "clean tab reloads diff and content"
+        );
     }
 
     #[test]
@@ -2809,8 +2889,8 @@ mod tests {
         std::fs::write(dir.path().join("demo.txt"), "one\ntwo\n").expect("write must work");
         let refresh = open_tab_refresh_paths(&state);
         assert_eq!(refresh.len(), 1);
-        assert_eq!(refresh[0].0, PathBuf::from("demo.txt"));
-        assert!(!refresh[0].1, "dirty tab reloads diff only");
+        assert_eq!(refresh[0].path, PathBuf::from("demo.txt"));
+        assert!(!refresh[0].needs_content, "dirty tab reloads diff only");
     }
 
     #[test]
@@ -2822,7 +2902,7 @@ mod tests {
         state.force_tab_refresh = true;
         let refresh = open_tab_refresh_paths(&state);
         assert_eq!(refresh.len(), 1);
-        assert!(refresh[0].1);
+        assert!(refresh[0].needs_content);
     }
 
     #[test]

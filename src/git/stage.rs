@@ -4,47 +4,89 @@ use anyhow::{Context, Result};
 use git2::Repository;
 use std::path::Path;
 
+use crate::git::FileStatus;
+
+/// Remove a path from the index, treating a missing entry as success.
+fn remove_index_path(index: &mut git2::Index, rel_path: &Path) -> Result<()> {
+    match index.remove_path(rel_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
+        Err(err) => Err(anyhow::anyhow!(
+            "failed to remove {} from the index: {}",
+            rel_path.display(),
+            err.message()
+        )),
+    }
+}
+
 /// Stage a single repository-relative path.
 ///
-/// Handles added, modified and deleted files: paths that no longer exist on
-/// disk are removed from the index instead of added.
+/// Use [`stage_status`] for entries returned by [`crate::git::load_status`]:
+/// renames need both the old and the new path so the deletion and addition
+/// are recorded together.
+#[allow(dead_code)] // Path-only convenience kept for non-rename and test callers.
 pub fn stage_file(repo_path: &Path, rel_path: &Path) -> Result<()> {
+    stage_paths(repo_path, rel_path, rel_path)
+}
+
+/// Stage the working-tree side of one change-list entry.
+///
+/// For a rename this removes the old index entry and adds the new working-tree
+/// file, so the resulting index records the rename as a deletion plus an
+/// addition and a later commit contains the new path.
+pub fn stage_status(repo_path: &Path, file: &FileStatus) -> Result<()> {
+    let (old_path, new_path) = file.stage_paths();
+    stage_paths(repo_path, old_path, new_path)
+}
+
+fn stage_paths(repo_path: &Path, old_path: &Path, new_path: &Path) -> Result<()> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
     let mut index = repo.index().context("failed to read git index")?;
 
-    let absolute = repo_path.join(rel_path);
+    // A rename leaves the old path in the index until staging removes it.
+    if old_path != new_path {
+        remove_index_path(&mut index, old_path)
+            .with_context(|| format!("failed to stage {}", old_path.display()))?;
+    }
+
+    let absolute = repo_path.join(new_path);
     if absolute.is_symlink() || absolute.is_file() {
         index
-            .add_path(rel_path)
-            .with_context(|| format!("failed to stage {}", rel_path.display()))?;
+            .add_path(new_path)
+            .with_context(|| format!("failed to stage {}", new_path.display()))?;
     } else {
         // The file was deleted from the workdir; record the deletion.
-        index
-            .remove_path(rel_path)
-            .with_context(|| format!("failed to stage deletion of {}", rel_path.display()))?;
+        remove_index_path(&mut index, new_path)
+            .with_context(|| format!("failed to stage deletion of {}", new_path.display()))?;
     }
     index.write().context("failed to write git index")?;
     Ok(())
 }
 
-/// Unstage a single repository-relative path (reset index entry to HEAD).
+/// Unstage a single repository-relative path (reset the index entry to HEAD).
 ///
-/// For repositories without any commit yet, unstaging an added file removes
-/// it from the index.
+/// Use [`unstage_status`] for change-list entries so both sides of a rename
+/// are reset.
+#[allow(dead_code)] // Path-only convenience kept for non-rename and test callers.
 pub fn unstage_file(repo_path: &Path, rel_path: &Path) -> Result<()> {
+    unstage_paths(repo_path, rel_path, rel_path)
+}
+
+/// Unstage one change-list entry, restoring both sides of a rename.
+pub fn unstage_status(repo_path: &Path, file: &FileStatus) -> Result<()> {
+    let (old_path, new_path) = file.unstage_paths();
+    unstage_paths(repo_path, old_path, new_path)
+}
+
+fn unstage_paths(repo_path: &Path, old_path: &Path, new_path: &Path) -> Result<()> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
 
-    let path_str = match rel_path.to_str() {
-        Some(s) => s.to_string(),
-        None => {
-            return Err(anyhow::anyhow!(
-                "cannot unstage non-UTF8 path: {}",
-                rel_path.display()
-            ));
-        }
-    };
+    let mut paths: Vec<&Path> = vec![old_path];
+    if new_path != old_path {
+        paths.push(new_path);
+    }
 
     match repo.head() {
         Ok(head) => {
@@ -57,24 +99,16 @@ pub fn unstage_file(repo_path: &Path, rel_path: &Path) -> Result<()> {
             let object = repo
                 .find_object(head_oid, None)
                 .context("failed to resolve HEAD")?;
-            repo.reset_default(Some(&object), [path_str.as_str()])
-                .with_context(|| format!("failed to unstage {}", rel_path.display()))?;
+            repo.reset_default(Some(&object), paths)
+                .with_context(|| format!("failed to unstage {}", new_path.display()))?;
             Ok(())
         }
         Err(_) => {
             // No HEAD yet: the file can only be an index addition, so drop it.
             let mut index = repo.index().context("failed to read git index")?;
-            // Removing a path that is not in the index is not an error for us.
-            match index.remove_path(rel_path) {
-                Ok(()) => {}
-                Err(err) if err.code() == git2::ErrorCode::NotFound => {}
-                Err(err) => {
-                    return Err(anyhow::anyhow!(
-                        "failed to unstage {}: {}",
-                        rel_path.display(),
-                        err.message()
-                    ));
-                }
+            for path in paths {
+                remove_index_path(&mut index, path)
+                    .with_context(|| format!("failed to unstage {}", path.display()))?;
             }
             index.write().context("failed to write git index")?;
             Ok(())
@@ -83,20 +117,20 @@ pub fn unstage_file(repo_path: &Path, rel_path: &Path) -> Result<()> {
 }
 
 /// Stage every file that currently has unstaged changes.
-pub fn stage_all(repo_path: &Path, files: &[crate::git::FileStatus]) -> Result<usize> {
+pub fn stage_all(repo_path: &Path, files: &[FileStatus]) -> Result<usize> {
     let mut staged = 0usize;
-    for file in files.iter().filter(|f| f.unstaged) {
-        stage_file(repo_path, &file.path)?;
+    for file in files.iter().filter(|file| file.unstaged) {
+        stage_status(repo_path, file)?;
         staged += 1;
     }
     Ok(staged)
 }
 
 /// Unstage every file that currently has staged changes.
-pub fn unstage_all(repo_path: &Path, files: &[crate::git::FileStatus]) -> Result<usize> {
+pub fn unstage_all(repo_path: &Path, files: &[FileStatus]) -> Result<usize> {
     let mut unstaged = 0usize;
-    for file in files.iter().filter(|f| f.staged) {
-        unstage_file(repo_path, &file.path)?;
+    for file in files.iter().filter(|file| file.staged) {
+        unstage_status(repo_path, file)?;
         unstaged += 1;
     }
     Ok(unstaged)

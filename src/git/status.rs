@@ -1,7 +1,7 @@
 //! Reading working-tree status via `git2`.
 
 use anyhow::{Context, Result};
-use git2::{Repository, Status, StatusOptions};
+use git2::{DiffDelta, Repository, Status, StatusOptions};
 use std::path::{Path, PathBuf};
 
 /// The kind of change detected for a path.
@@ -42,13 +42,80 @@ impl FileChangeKind {
     }
 }
 
+/// Old and new repository-relative paths of one side of a change.
+///
+/// A rename is represented by distinct paths; additions, deletions and
+/// modifications carry the same path on both sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathChange {
+    pub old_path: PathBuf,
+    pub new_path: PathBuf,
+}
+
 /// One row of the change list. `path` is repository-relative.
+///
+/// `path` always points at the newest side of the change (the working-tree
+/// path when an unstaged change exists, otherwise the index path), so the
+/// change list and diff tabs can address the file that exists on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStatus {
     pub path: PathBuf,
     pub kind: FileChangeKind,
     pub staged: bool,
     pub unstaged: bool,
+    /// HEAD -> index change, present when the entry has staged changes.
+    pub index_change: Option<PathChange>,
+    /// index -> working-tree change, present when the entry has unstaged
+    /// changes.
+    pub workdir_change: Option<PathChange>,
+}
+
+impl FileStatus {
+    /// Old path of a rename, or `None` when the paths did not change.
+    ///
+    /// The HEAD-side path is preferred so a staged rename followed by a
+    /// working-tree rename (`A -> B -> C`) still reports `A` as the origin.
+    pub fn old_path(&self) -> Option<&Path> {
+        let old_path = self
+            .index_change
+            .as_ref()
+            .map(|change| change.old_path.as_path())
+            .or_else(|| {
+                self.workdir_change
+                    .as_ref()
+                    .map(|change| change.old_path.as_path())
+            })?;
+        (old_path != self.path.as_path()).then_some(old_path)
+    }
+
+    /// Paths to reset for an unstage operation.
+    ///
+    /// Unstaging a rename must restore the old index entry and drop the new
+    /// one, so both endpoints are needed.
+    pub fn unstage_paths(&self) -> (&Path, &Path) {
+        match self.index_change.as_ref() {
+            Some(change) => (change.old_path.as_path(), change.new_path.as_path()),
+            None => (self.path.as_path(), self.path.as_path()),
+        }
+    }
+
+    /// Paths to stage for a working-tree change.
+    ///
+    /// The old index entry is removed and the new working-tree path is added,
+    /// which records a rename as a deletion plus an addition in the index.
+    pub fn stage_paths(&self) -> (&Path, &Path) {
+        match self.workdir_change.as_ref() {
+            Some(change) => (change.old_path.as_path(), change.new_path.as_path()),
+            None => (self.path.as_path(), self.path.as_path()),
+        }
+    }
+}
+
+fn path_change(delta: &DiffDelta<'_>) -> Option<PathChange> {
+    Some(PathChange {
+        old_path: delta.old_file().path()?.to_path_buf(),
+        new_path: delta.new_file().path()?.to_path_buf(),
+    })
 }
 
 /// Load the status of `repo_path`.
@@ -74,26 +141,44 @@ pub fn load_status(repo_path: &Path) -> Result<Vec<FileStatus>> {
 
     let mut files = Vec::with_capacity(statuses.len());
     for entry in statuses.iter() {
-        let raw_path = match entry.path() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
         let status = entry.status();
         if status.is_empty() {
             continue;
         }
-        let kind = classify(status);
         let staged = has_index_changes(status);
         let unstaged = has_worktree_changes(status);
         // Skip entries with neither side flagged (e.g. ignored leftovers).
         if !staged && !unstaged {
             continue;
         }
+        let index_change = if staged {
+            entry.head_to_index().as_ref().and_then(path_change)
+        } else {
+            None
+        };
+        let workdir_change = if unstaged {
+            entry.index_to_workdir().as_ref().and_then(path_change)
+        } else {
+            None
+        };
+        // `StatusEntry::path()` returns the old path for renames, so build the
+        // display path from the newest delta instead. Falling back to the raw
+        // entry keeps unusual entries (e.g. missing delta paths) visible.
+        let path = workdir_change
+            .as_ref()
+            .map(|change| change.new_path.clone())
+            .or_else(|| index_change.as_ref().map(|change| change.new_path.clone()))
+            .or_else(|| entry.path().ok().map(PathBuf::from));
+        let Some(path) = path else {
+            continue;
+        };
         files.push(FileStatus {
-            path: PathBuf::from(raw_path),
-            kind,
+            path,
+            kind: classify(status),
             staged,
             unstaged,
+            index_change,
+            workdir_change,
         });
     }
 

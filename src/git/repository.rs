@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use git2::{Repository, build::CheckoutBuilder};
 use std::path::{Path, PathBuf};
 
+use crate::git::FileStatus;
+
 /// Resolve the repository to use at startup: the git repo containing the
 /// current working directory. Falls back to the working directory itself so
 /// the UI can show a friendly "not a repository" error.
@@ -56,18 +58,56 @@ pub fn discard_all_changes(repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Discard the changes of a single repository-relative path.
+/// Discard the changes of a single repository-relative pathspec.
 ///
-/// Semantics mirror the per-file discard of common git GUIs:
-/// - Tracked file (present in `HEAD`): unstages the index entry and
-///   restores the workdir content from `HEAD`, covering modified, staged
-///   and deleted workdir states.
-/// - New file (absent from `HEAD`, e.g. untracked or staged-new): removes
-///   the index entry when present and deletes the workdir file, ignoring
-///   already-missing files.
-/// - Repository without any commit yet: every path counts as new, so the
-///   file is unindexed and deleted from disk.
+/// Use [`discard_status`] for entries returned by [`crate::git::load_status`]:
+/// a rename needs its old and new paths so the old file is restored and the
+/// new one is removed.
+#[allow(dead_code)] // Path-only convenience kept for non-rename and test callers.
 pub fn discard_file(repo_path: &Path, rel_path: &Path) -> Result<()> {
+    discard_paths(repo_path, rel_path, &[rel_path])
+}
+
+/// Discard every side of one change-list entry.
+///
+/// For a rename this resets the old and new index entries to HEAD, deletes
+/// working-tree paths that are absent from HEAD, and restores the old path.
+/// Modified, deleted and newly added files keep the same semantics as
+/// [`discard_file`].
+pub fn discard_status(repo_path: &Path, file: &FileStatus) -> Result<()> {
+    let head_path = file
+        .index_change
+        .as_ref()
+        .map(|change| change.old_path.as_path())
+        .or_else(|| {
+            file.workdir_change
+                .as_ref()
+                .map(|change| change.old_path.as_path())
+        })
+        .unwrap_or(file.path.as_path());
+
+    let mut paths: Vec<&Path> = vec![head_path];
+    for path in [
+        file.index_change
+            .as_ref()
+            .map(|change| change.new_path.as_path()),
+        file.workdir_change
+            .as_ref()
+            .map(|change| change.new_path.as_path()),
+        Some(file.path.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    discard_paths(repo_path, head_path, &paths)
+}
+
+fn discard_paths(repo_path: &Path, head_path: &Path, paths: &[&Path]) -> Result<()> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
 
@@ -77,84 +117,94 @@ pub fn discard_file(repo_path: &Path, rel_path: &Path) -> Result<()> {
         .ok()
         .and_then(|head| head.target())
         .and_then(|oid| repo.find_object(oid, None).ok());
-
-    let in_head = match head_object.as_ref() {
-        Some(object) => match object.peel_to_tree() {
-            Ok(tree) => tree.get_path(rel_path).is_ok(),
-            Err(_) => false,
-        },
-        None => false,
-    };
+    let head_tree = head_object
+        .as_ref()
+        .and_then(|object| object.peel_to_tree().ok());
+    let in_head = head_tree
+        .as_ref()
+        .is_some_and(|tree| tree.get_path(head_path).is_ok());
 
     if !in_head {
-        // New file: drop any index entry, then delete the workdir file.
-        match repo.index() {
-            Ok(mut index) => {
-                match index.remove_path(rel_path) {
-                    Ok(()) => {}
-                    Err(err) if err.code() == git2::ErrorCode::NotFound => {}
-                    Err(err) => {
-                        return Err(anyhow::anyhow!(
-                            "failed to discard {}: {}",
-                            rel_path.display(),
-                            err.message()
-                        ));
-                    }
+        // New file: drop any index entries, then delete the workdir files.
+        let mut index = repo.index().context("failed to read git index")?;
+        for path in paths {
+            match index.remove_path(path) {
+                Ok(()) => {}
+                Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                Err(err) => {
+                    return Err(anyhow::anyhow!(
+                        "failed to discard {}: {}",
+                        path.display(),
+                        err.message()
+                    ));
                 }
-                index.write().context("failed to write git index")?;
-            }
-            Err(err) => {
-                return Err(anyhow::anyhow!(
-                    "failed to read git index: {}",
-                    err.message()
-                ));
             }
         }
-        let absolute = repo_path.join(rel_path);
-        if absolute.is_dir() && !absolute.is_symlink() {
-            match std::fs::remove_dir_all(&absolute) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(anyhow::anyhow!(
-                        "failed to delete {}: {err}",
-                        rel_path.display()
-                    ));
-                }
-            }
-        } else {
-            match std::fs::remove_file(&absolute) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(anyhow::anyhow!(
-                        "failed to delete {}: {err}",
-                        rel_path.display()
-                    ));
-                }
-            }
+        index.write().context("failed to write git index")?;
+        for path in paths {
+            delete_workdir_path(repo_path, path)?;
         }
         return Ok(());
     }
 
-    // Tracked file: reset the index entry to HEAD first.
+    // Tracked file: reset every endpoint to HEAD. This restores the old index
+    // entry and drops index entries for the new rename path.
     let head_object = head_object.context("failed to resolve HEAD while discarding file")?;
-    let path_str = match rel_path.to_str() {
-        Some(s) => s.to_string(),
-        None => {
-            return Err(anyhow::anyhow!(
-                "cannot discard non-UTF8 path: {}",
-                rel_path.display()
-            ));
-        }
-    };
-    repo.reset_default(Some(&head_object), [path_str.as_str()])
-        .with_context(|| format!("failed to unstage {}", rel_path.display()))?;
+    repo.reset_default(Some(&head_object), paths.iter().copied())
+        .with_context(|| format!("failed to unstage {}", head_path.display()))?;
 
-    // Then restore the workdir content from HEAD for this exact path.
+    // Remove the working-tree paths that HEAD does not contain (the new side
+    // of a rename) before restoring the HEAD-side file.
+    for path in paths {
+        if head_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(path).is_ok())
+        {
+            continue;
+        }
+        delete_workdir_path(repo_path, path)?;
+    }
+
+    // Restore every path that exists in HEAD. For a rename this brings back
+    // the old file; HEAD-side paths that are also in the reset set survive.
     let mut builder = CheckoutBuilder::new();
-    builder.force().disable_pathspec_match(true).path(rel_path);
-    repo.checkout_head(Some(&mut builder))
-        .with_context(|| format!("failed to restore {}", rel_path.display()))?;
+    builder.force().disable_pathspec_match(true);
+    let mut has_path = false;
+    for path in paths {
+        if head_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(path).is_ok())
+        {
+            builder.path(*path);
+            has_path = true;
+        }
+    }
+    if has_path {
+        repo.checkout_head(Some(&mut builder))
+            .with_context(|| format!("failed to restore {}", head_path.display()))?;
+    }
     Ok(())
+}
+
+fn delete_workdir_path(repo_path: &Path, rel_path: &Path) -> Result<()> {
+    let absolute = repo_path.join(rel_path);
+    if absolute.is_dir() && !absolute.is_symlink() {
+        match std::fs::remove_dir_all(&absolute) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow::anyhow!(
+                "failed to delete {}: {err}",
+                rel_path.display()
+            )),
+        }
+    } else {
+        match std::fs::remove_file(&absolute) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow::anyhow!(
+                "failed to delete {}: {err}",
+                rel_path.display()
+            )),
+        }
+    }
 }
