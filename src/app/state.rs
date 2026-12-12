@@ -754,6 +754,207 @@ impl AppState {
             }
         }
     }
+
+    // -- Milestone 3 action transitions -------------------------------------
+    //
+    // Pure state transitions for the mutating actions, mirroring the
+    // master update branches. The GPUI view layer adds the effects
+    // (background tasks, busy timing, clipboard) around them.
+
+    /// Toggle the commit-options (secondary actions) menu.
+    pub fn toggle_commit_options(&mut self) {
+        self.commit_options_open = !self.commit_options_open;
+    }
+
+    /// Close the commit-options menu.
+    pub fn close_commit_options(&mut self) {
+        self.commit_options_open = false;
+    }
+
+    /// Open the stash message editor (closing the commit-options menu).
+    pub fn open_stash_editor(&mut self) {
+        self.commit_options_open = false;
+        self.stash_editor_open = true;
+        self.pending_stash_drop = None;
+    }
+
+    /// Close the stash message editor.
+    pub fn close_stash_editor(&mut self) {
+        self.stash_editor_open = false;
+    }
+
+    pub fn set_stash_message(&mut self, message: String) {
+        self.stash_message = message;
+    }
+
+    pub fn toggle_stash_include_untracked(&mut self) {
+        self.stash_include_untracked = !self.stash_include_untracked;
+    }
+
+    /// Open the stash list and mark its reload as running.
+    pub fn open_stash_list(&mut self) {
+        self.commit_options_open = false;
+        self.stash_list_open = true;
+        self.stash_list_loading = true;
+        self.pending_stash_drop = None;
+        self.clear_toast();
+    }
+
+    /// Close the stash list, dropping any pending drop confirmation.
+    pub fn close_stash_list(&mut self) {
+        self.stash_list_open = false;
+        self.stash_list_loading = false;
+        self.pending_stash_drop = None;
+        self.clear_toast();
+    }
+
+    /// Apply a finished stash-list load. Errors are returned for the
+    /// caller to surface as a toast.
+    pub fn apply_stash_list_loaded(
+        &mut self,
+        result: Result<Vec<StashEntry>, String>,
+    ) -> Result<(), String> {
+        self.stash_list_loading = false;
+        match result {
+            Ok(entries) => {
+                self.stash_list = entries;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Two-step drop confirmation for one stash entry. First call arms
+    /// the confirmation (with a persistent prompt toast) and returns
+    /// `false`; a second call for the same entry disarms and returns
+    /// `true` (the caller executes the drop).
+    pub fn arm_drop_stash(&mut self, index: usize) -> bool {
+        if self.pending_stash_drop == Some(index) {
+            self.pending_stash_drop = None;
+            true
+        } else {
+            self.pending_stash_drop = Some(index);
+            self.set_toast(
+                format!("Click Drop again to permanently delete stash #{index}."),
+                ToastKind::Info,
+            );
+            false
+        }
+    }
+
+    /// Two-step discard confirmation for one file. See [`Self::arm_drop_stash`].
+    pub fn arm_discard_file(&mut self, path: PathBuf) -> bool {
+        let armed = self.pending_discard.as_ref() == Some(&path);
+        if armed {
+            self.pending_discard = None;
+            true
+        } else {
+            self.pending_discard = Some(path.clone());
+            self.set_toast(
+                format!(
+                    "Press discard again to confirm discarding {}.",
+                    path.display()
+                ),
+                ToastKind::Info,
+            );
+            false
+        }
+    }
+
+    /// Two-step discard-all confirmation. See [`Self::arm_drop_stash`].
+    pub fn arm_discard_all(&mut self) -> bool {
+        if self.confirm_discard {
+            self.confirm_discard = false;
+            true
+        } else {
+            self.confirm_discard = true;
+            self.set_toast(
+                "Press Discard again to confirm, or Cancel.".to_string(),
+                ToastKind::Info,
+            );
+            false
+        }
+    }
+
+    /// Arm the hard-reset confirmation for `oid` (persistent prompt toast).
+    pub fn arm_history_reset(&mut self, oid: String) {
+        let short: String = oid.chars().take(8).collect();
+        self.pending_history_reset = Some(oid);
+        self.set_toast(
+            format!("Reset current branch to {short}? Press Reset again to confirm, or Cancel."),
+            ToastKind::Info,
+        );
+    }
+
+    /// Take the armed hard-reset target, if any.
+    pub fn take_history_reset(&mut self) -> Option<String> {
+        self.pending_history_reset.take()
+    }
+
+    /// Cancel every pending confirmation and hide the toast. This is
+    /// both the master's Cancel and Dismiss semantics (identical there).
+    pub fn cancel_discard(&mut self) {
+        self.confirm_discard = false;
+        self.pending_discard = None;
+        self.pending_history_reset = None;
+        self.pending_stash_drop = None;
+        self.clear_toast();
+    }
+
+    /// Open the history context menu at `position`.
+    pub fn open_history_menu(&mut self, oid: String, position: Point<Pixels>) {
+        self.history_context_menu = Some(HistoryContextMenu { oid, position });
+        self.menu_hovered = false;
+        // Invalidate any pending delayed-close timer.
+        self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
+        self.pending_history_reset = None;
+    }
+
+    /// Close the history context menu (action-style close).
+    pub fn close_history_menu(&mut self) {
+        self.history_context_menu = None;
+        self.menu_hovered = false;
+        self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
+        self.pending_history_reset = None;
+    }
+
+    /// Close every overlay (Escape / menu backdrop semantics, master
+    /// `HistoryContextMenuClosed`): menu, stash editor and list, plus
+    /// the pending reset, branch name and toast.
+    pub fn close_overlays_escape(&mut self) {
+        self.history_context_menu = None;
+        self.menu_hovered = false;
+        self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
+        self.pending_history_reset = None;
+        self.new_branch_name.clear();
+        self.stash_editor_open = false;
+        self.stash_list_open = false;
+        self.stash_list_loading = false;
+        self.pending_stash_drop = None;
+        self.clear_toast();
+    }
+
+    /// Mark the context menu hovered, cancelling any pending close.
+    pub fn hover_history_menu(&mut self) {
+        self.menu_hovered = true;
+        self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
+    }
+
+    /// Mark the context menu unhovered; returns the close-timer seq.
+    pub fn unhover_history_menu(&mut self) -> u64 {
+        self.menu_hovered = false;
+        self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
+        self.menu_close_seq
+    }
+
+    /// Close the context menu after its hover-delay expired (the caller
+    /// checks the seq guard with `should_close_menu` first).
+    pub fn expire_history_menu(&mut self) {
+        self.history_context_menu = None;
+        self.pending_history_reset = None;
+        self.new_branch_name.clear();
+        self.clear_toast();
+    }
 }
 
 #[cfg(test)]

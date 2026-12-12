@@ -27,14 +27,15 @@ use crate::theme;
 use crate::widgets::text_area::TextAreaView;
 use crate::widgets::text_field::TextFieldView;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Focusable, KeyBinding, MouseButton, MouseDownEvent,
-    Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Size, Task, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-actions!(fgcommit_app, [QuitApp]);
+actions!(fgcommit_app, [QuitApp, CloseOverlays]);
 
 /// Default window size: a landscape rectangle sized for the two-pane
 /// layout (400px left pane plus the right-hand viewer).
@@ -50,8 +51,15 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const WORKING_DELAY: Duration = Duration::from_millis(500);
 /// Animation interval of the working indicator spinner.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
-/// Error-toast lifetime (confirmations land with Milestone 3 actions).
+/// How long success/guidance toasts stay visible.
+const INFO_TOAST_DURATION: Duration = Duration::from_secs(3);
+/// Error-toast lifetime.
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(5);
+/// Delay after the cursor leaves the context menu before it closes.
+/// Re-entering the menu cancels the pending close.
+const MENU_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(1000);
+/// Hover delay before a tooltip appears.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(400);
 /// Braille spinner frames for the working indicator.
 const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -61,6 +69,47 @@ fn spinner_glyph(frame: usize) -> char {
         .get(frame % SPINNER_FRAMES.len())
         .copied()
         .unwrap_or('⠋')
+}
+
+/// Whether a delayed menu-close timer may close the menu now.
+///
+/// Stale timers (superseded by a newer hover enter/leave) never close,
+/// and a re-hovered menu stays open.
+fn should_close_menu(timer_seq: u64, current_seq: u64, hovered: bool) -> bool {
+    timer_seq == current_seq && !hovered
+}
+
+/// Clamp a cursor position to a menu offset that stays on screen.
+///
+/// Keeps a small margin from the top-left corner and leaves room for
+/// the menu card at the right/bottom edges (master `menu_offset`,
+/// generalized from the fixed 1280x800 default to the live window size).
+fn menu_offset(position: Point<Pixels>, window_size: Size<Pixels>) -> (f32, f32) {
+    const MENU_WIDTH: f32 = 300.0;
+    const MENU_HEIGHT: f32 = 480.0;
+    const MARGIN: f32 = 8.0;
+    let max_x = (f32::from(window_size.width) - MENU_WIDTH).max(MARGIN);
+    let max_y = (f32::from(window_size.height) - MENU_HEIGHT).max(MARGIN);
+    let x = (f32::from(position.x) + 4.0).max(MARGIN).min(max_x);
+    let y = (f32::from(position.y) + 4.0).max(MARGIN).min(max_y);
+    (x, y)
+}
+
+/// A history context-menu action to run on the background executor.
+#[derive(Debug, Clone)]
+enum HistoryOp {
+    Checkout(String),
+    Reset(String),
+    Revert(String),
+    Branch(String, String),
+}
+
+/// Pending tooltip: text and anchor captured from the hovered widget.
+#[derive(Debug, Clone)]
+struct TooltipData {
+    text: String,
+    pos: Point<Pixels>,
+    since: Instant,
 }
 
 /// Human friendly relative time ("5m ago", "3h ago", "4d ago").
@@ -175,8 +224,18 @@ pub struct AppView {
     title_input: Entity<TextFieldView>,
     /// Commit-body multi-line editor (synced into `state.commit_body`).
     body_input: Entity<TextAreaView>,
+    /// Stash-editor message field (synced into `state.stash_message`).
+    stash_message_input: Entity<TextFieldView>,
+    /// Context-menu branch-name field (synced into `state.new_branch_name`).
+    branch_name_input: Entity<TextFieldView>,
+    /// Focus handle of the root container, so Escape reaches the
+    /// overlay-close action from any focused descendant.
+    root_focus: FocusHandle,
     /// Whether the Changes statistics card is expanded.
     stats_open: bool,
+    /// Pending/visible tooltip (raw GPUI has no tooltip element).
+    tooltip: Option<TooltipData>,
+    tooltip_shown: bool,
     /// The 2-second polling loop; held so dropping it cannot cancel it.
     _poll_task: Option<Task<()>>,
 }
@@ -187,11 +246,18 @@ impl AppView {
         log::info!("starting with repository {}", repo_path.display());
         let title_input = cx.new(|cx| TextFieldView::new(cx, "Commit title (required)..."));
         let body_input = cx.new(|cx| TextAreaView::new(cx, "Extended description (optional)..."));
+        let stash_message_input = cx.new(|cx| TextFieldView::new(cx, "Message (optional)..."));
+        let branch_name_input = cx.new(|cx| TextFieldView::new(cx, "New branch name..."));
         let mut view = Self {
             state: AppState::new(repo_path),
             title_input,
             body_input,
+            stash_message_input,
+            branch_name_input,
+            root_focus: cx.focus_handle(),
             stats_open: false,
+            tooltip: None,
+            tooltip_shown: false,
             _poll_task: None,
         };
         view.refresh_status(cx, true);
@@ -243,6 +309,82 @@ impl AppView {
     fn show_error(&mut self, text: String, cx: &mut Context<Self>) {
         log::warn!("toast error: {text}");
         self.show_toast(text, ToastKind::Error, ERROR_TOAST_DURATION, cx);
+    }
+
+    /// Show a completed-operation toast that disappears on its own.
+    fn show_success(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_toast(text, ToastKind::Success, INFO_TOAST_DURATION, cx);
+    }
+
+    /// Show a guidance toast that disappears on its own.
+    fn show_info(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_toast(text, ToastKind::Info, INFO_TOAST_DURATION, cx);
+    }
+
+    /// Run a blocking git job on the background executor and apply its
+    /// result on the foreground thread. The job returns `Err(String)`
+    /// already formatted for display; the apply closure matches the
+    /// result explicitly (success side effects, error toasts, busy
+    /// clearing) exactly like the master finish handlers.
+    fn spawn_bg<T, Job, Apply>(&mut self, cx: &mut Context<Self>, job: Job, apply: Apply)
+    where
+        T: Send + 'static,
+        Job: FnOnce() -> Result<T, String> + Send + 'static,
+        Apply: FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+    {
+        let background = cx.background_spawn(async move { job() });
+        cx.spawn(async move |view, cx| {
+            let result = background.await;
+            match view.update(cx, |view, cx| apply(view, result, cx)) {
+                Ok(()) => {}
+                Err(err) => log::error!("view gone while applying background result: {err:#}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Clear the branch-name editor entity and its model string.
+    fn clear_branch_input(&mut self, cx: &mut Context<Self>) {
+        self.branch_name_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.state.new_branch_name.clear();
+    }
+
+    /// Clear the stash-message editor entity and its model string.
+    fn clear_stash_message_input(&mut self, cx: &mut Context<Self>) {
+        self.stash_message_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.state.stash_message.clear();
+    }
+
+    /// Tooltip hover tracking: remember text/position, restarting the
+    /// delay only when the hovered widget changes.
+    fn tooltip_hover(&mut self, text: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        match self.tooltip.as_mut() {
+            Some(current) if current.text == text => {
+                current.pos = pos;
+                if self.tooltip_shown {
+                    cx.notify();
+                }
+            }
+            _ => {
+                self.tooltip = Some(TooltipData {
+                    text,
+                    pos,
+                    since: Instant::now(),
+                });
+                self.tooltip_shown = false;
+            }
+        }
+    }
+
+    fn tooltip_exit(&mut self, cx: &mut Context<Self>) {
+        if self.tooltip.take().is_some() && self.tooltip_shown {
+            self.tooltip_shown = false;
+            cx.notify();
+        } else {
+            self.tooltip_shown = false;
+        }
     }
 
     // -- Status ------------------------------------------------------------
@@ -329,6 +471,15 @@ impl AppView {
                 match view.update(cx, |view, cx| {
                     if view.state.working_visible {
                         view.state.advance_spinner();
+                        cx.notify();
+                    }
+                    if !view.tooltip_shown
+                        && view
+                            .tooltip
+                            .as_ref()
+                            .is_some_and(|tip| tip.since.elapsed() >= TOOLTIP_DELAY)
+                    {
+                        view.tooltip_shown = true;
                         cx.notify();
                     }
                     if due {
@@ -861,6 +1012,776 @@ impl AppView {
         .detach();
     }
 
+    // -- Commit --------------------------------------------------------------
+    //
+    // Master `CommitPressed`/`CommitFinished`, re-expressed: the title
+    // and body live in editor entities, mirrored into the model on
+    // render, so here they are read back from state (kept in sync).
+
+    fn commit_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        if !self.state.can_commit() {
+            self.show_error(
+                "Add a commit title and stage at least one file.".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let title = self.state.commit_title.clone();
+        let body = self.state.commit_body.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::create_commit(&repo, &title, &body).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_commit_finished(result, cx),
+        );
+    }
+
+    fn apply_commit_finished(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.state.clear_busy();
+        match result {
+            Ok(id) => {
+                let short: String = id.chars().take(8).collect();
+                log::info!("commit created: {id}");
+                self.title_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.body_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.state.commit_title.clear();
+                self.state.commit_body.clear();
+                self.state.diff_cache.clear();
+                self.state.tabs.clear();
+                self.state.active_tab = None;
+                self.state.show_working_copy();
+                self.state.commit_options_open = false;
+                self.show_success(format!("Committed {short}"), cx);
+                self.refresh_status(cx, false);
+                self.load_history(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    // -- Stage / unstage / discard --------------------------------------------
+
+    fn stage_file_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        let Some(file) = self.state.files.get(index).cloned() else {
+            return;
+        };
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_file = file.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::stage_status(&repo, &file).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_file_stage_finished(msg_file, result, cx),
+        );
+    }
+
+    fn unstage_file_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        let Some(file) = self.state.files.get(index).cloned() else {
+            return;
+        };
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_file = file.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::unstage_status(&repo, &file).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_file_stage_finished(msg_file, result, cx),
+        );
+    }
+
+    fn apply_file_stage_finished(
+        &mut self,
+        file: FileStatus,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(()) => {
+                let path = file.path.clone();
+                self.state.diff_cache.remove(&path);
+                self.refresh_status(cx, false);
+                if self.state.find_tab(&path).is_some() {
+                    self.load_diff(path, file.old_path().map(|p| p.to_path_buf()), cx);
+                }
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    fn stage_all_pressed(&mut self, unstage: bool, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let files = self.state.files.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                let result = if unstage {
+                    crate::git::stage::unstage_all(&repo, &files)
+                } else {
+                    crate::git::stage::stage_all(&repo, &files)
+                };
+                result
+                    .map(|n| {
+                        format!(
+                            "{} {n} file(s).",
+                            if unstage { "Unstaged" } else { "Staged" }
+                        )
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            },
+            |view, result, cx| view.apply_bulk_stage_finished(result, cx),
+        );
+    }
+
+    fn apply_bulk_stage_finished(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(info) => {
+                self.state.diff_cache.clear();
+                self.show_success(info, cx);
+                self.refresh_status(cx, false);
+                let tabs: Vec<(PathBuf, Option<PathBuf>)> = self
+                    .state
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        let old_path = self
+                            .state
+                            .files
+                            .iter()
+                            .find(|file| file.path == tab.path)
+                            .and_then(|file| file.old_path())
+                            .map(|p| p.to_path_buf());
+                        (tab.path.clone(), old_path)
+                    })
+                    .collect();
+                for (path, old_path) in tabs {
+                    self.load_diff(path, old_path, cx);
+                }
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    fn discard_file_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        let Some(file) = self.state.files.get(index).cloned() else {
+            return;
+        };
+        let path = file.path.clone();
+        if !self.state.arm_discard_file(path) {
+            cx.notify();
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_file = file.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::discard_status(&repo, &file).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_discard_file_finished(msg_file, result, cx),
+        );
+    }
+
+    fn apply_discard_file_finished(
+        &mut self,
+        file: FileStatus,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        self.state.pending_discard = None;
+        let path = file.path.clone();
+        match result {
+            Ok(()) => {
+                self.state.diff_cache.remove(&path);
+                if let Some(tab_index) = self.state.find_tab(&path)
+                    && let Some(tab) = self.state.tabs.get_mut(tab_index)
+                {
+                    // The workdir content changed on disk; drop staged
+                    // edits so the reload rebuilds a clean model.
+                    tab.clear_edits();
+                }
+                log::warn!(
+                    "discarded {} in {}",
+                    path.display(),
+                    self.state.repo_path.display()
+                );
+                self.show_success(format!("Discarded {}.", path.display()), cx);
+                self.refresh_status(cx, false);
+                if self.state.find_tab(&path).is_some() {
+                    self.load_diff(path, file.old_path().map(|p| p.to_path_buf()), cx);
+                }
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    fn discard_all_pressed(&mut self, cx: &mut Context<Self>) {
+        // The menu item owns this click: the root click-outside handler
+        // must not close the menu before the two-step arm applies.
+        cx.stop_propagation();
+        if self.state.busy {
+            return;
+        }
+        if !self.state.arm_discard_all() {
+            cx.notify();
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::discard_all_changes(&repo).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_discard_all_finished(result, cx),
+        );
+    }
+
+    fn apply_discard_all_finished(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.state.clear_busy();
+        self.state.pending_discard = None;
+        match result {
+            Ok(()) => {
+                log::warn!(
+                    "all changes discarded in {}",
+                    self.state.repo_path.display()
+                );
+                self.state.diff_cache.clear();
+                self.state.commit_options_open = false;
+                self.show_success("All changes discarded.".to_string(), cx);
+                self.refresh_status(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    // -- Stash ------------------------------------------------------------------
+
+    fn stash_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.commit_options_open = false;
+        self.state.stash_editor_open = false;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let include_untracked = self.state.stash_include_untracked;
+        self.spawn_stash_push(cx, None, include_untracked);
+    }
+
+    fn stash_confirmed_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.commit_options_open = false;
+        self.state.clear_toast();
+        let message = if self.state.stash_message.trim().is_empty() {
+            None
+        } else {
+            Some(self.state.stash_message.clone())
+        };
+        self.begin_busy(cx);
+        let include_untracked = self.state.stash_include_untracked;
+        self.spawn_stash_push(cx, message, include_untracked);
+    }
+
+    fn spawn_stash_push(
+        &mut self,
+        cx: &mut Context<Self>,
+        message: Option<String>,
+        include_untracked: bool,
+    ) {
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                crate::git::stash_push(&repo, message.as_deref(), include_untracked)
+                    .map_err(|e| format!("{e:#}"))
+            },
+            |view, result, cx| view.apply_stash_finished(result, cx),
+        );
+    }
+
+    fn apply_stash_finished(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.state.clear_busy();
+        match result {
+            Ok(info) => {
+                log::info!("stash: {info}");
+                self.state.diff_cache.clear();
+                self.state.commit_options_open = false;
+                self.state.stash_editor_open = false;
+                self.clear_stash_message_input(cx);
+                self.show_success(info, cx);
+                self.refresh_status(cx, false);
+                if self.state.stash_list_open {
+                    self.state.stash_list_loading = true;
+                    self.load_stash_list(cx);
+                }
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    fn pop_stash_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.commit_options_open = false;
+        self.state.stash_list_open = false;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_stash_entry(cx, 0, false);
+    }
+
+    fn pop_stash_requested(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.pending_stash_drop = None;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_stash_entry(cx, index, false);
+    }
+
+    fn drop_stash_requested(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        if !self.state.arm_drop_stash(index) {
+            cx.notify();
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_stash_entry(cx, index, true);
+    }
+
+    fn spawn_stash_entry(&mut self, cx: &mut Context<Self>, index: usize, drop: bool) {
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                let result = if drop {
+                    crate::git::drop_stash(&repo, index)
+                } else {
+                    crate::git::pop_stash(&repo, index)
+                };
+                result.map_err(|e| format!("{e:#}"))
+            },
+            |view, result, cx| view.apply_stash_action_finished(result, cx),
+        );
+    }
+
+    fn apply_stash_action_finished(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        self.state.pending_stash_drop = None;
+        match result {
+            Ok(info) => {
+                log::info!("stash action: {info}");
+                self.state.diff_cache.clear();
+                self.state.commit_options_open = false;
+                self.show_success(info, cx);
+                self.refresh_status(cx, false);
+                if self.state.stash_list_open {
+                    self.state.stash_list_loading = true;
+                    self.load_stash_list(cx);
+                } else {
+                    self.state.stash_list_open = false;
+                }
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    fn load_stash_list(&mut self, cx: &mut Context<Self>) {
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::list_stashes(&repo).map_err(|e| format!("{e:#}")),
+            |view, result, cx| {
+                match view.state.apply_stash_list_loaded(result) {
+                    Ok(()) => {}
+                    Err(message) => view.show_error(message, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn open_stash_list_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.open_stash_list();
+        self.load_stash_list(cx);
+        cx.notify();
+    }
+
+    fn close_stash_list_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.close_stash_list();
+        cx.notify();
+    }
+
+    fn open_stash_editor_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.open_stash_editor();
+        cx.notify();
+    }
+
+    fn close_stash_editor_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.close_stash_editor();
+        cx.notify();
+    }
+
+    fn toggle_untracked_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.toggle_stash_include_untracked();
+        cx.notify();
+    }
+
+    // -- Commit options menu ------------------------------------------------------
+
+    fn commit_options_toggled_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_commit_options();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn cancel_discard_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.cancel_discard();
+        cx.notify();
+    }
+
+    fn dismiss_toast_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.cancel_discard();
+        cx.notify();
+    }
+
+    /// Click-outside close for the commit-options menu (root handler):
+    /// any left click that reaches the root closes it. Menu item clicks
+    /// stop propagation and close it through their own semantics.
+    fn root_mouse_down_pressed(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.commit_options_open {
+            self.state.close_commit_options();
+            cx.notify();
+        }
+    }
+
+    fn on_escape_pressed(
+        &mut self,
+        _: &CloseOverlays,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_overlays_escape();
+        self.state.close_commit_options();
+        self.clear_branch_input(cx);
+        cx.notify();
+    }
+
+    // -- History actions ------------------------------------------------------------
+
+    fn history_copy_id(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.state.close_history_menu();
+        let short: String = oid.chars().take(8).collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(oid));
+        self.show_success(format!("Commit {short} copied."), cx);
+    }
+
+    fn checkout_requested(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.close_history_menu();
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_history_action(cx, HistoryOp::Checkout(oid));
+    }
+
+    fn revert_requested(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.close_history_menu();
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_history_action(cx, HistoryOp::Revert(oid));
+    }
+
+    fn reset_requested(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.arm_history_reset(oid);
+        cx.notify();
+    }
+
+    fn reset_confirmed_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let Some(oid) = self.state.take_history_reset() else {
+            return;
+        };
+        self.state.close_history_menu();
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_history_action(cx, HistoryOp::Reset(oid));
+    }
+
+    fn branch_requested(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let name = self.state.new_branch_name.trim().to_string();
+        if name.is_empty() {
+            self.show_error("Enter a branch name first.".to_string(), cx);
+            return;
+        }
+        self.clear_branch_input(cx);
+        self.state.close_history_menu();
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        self.spawn_history_action(cx, HistoryOp::Branch(name, oid));
+    }
+
+    fn spawn_history_action(&mut self, cx: &mut Context<Self>, op: HistoryOp) {
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                let result = match &op {
+                    HistoryOp::Checkout(oid) => crate::git::checkout_commit(&repo, oid),
+                    HistoryOp::Reset(oid) => crate::git::reset_hard_to_commit(&repo, oid),
+                    HistoryOp::Revert(oid) => crate::git::revert_commit(&repo, oid),
+                    HistoryOp::Branch(name, oid) => {
+                        crate::git::create_branch_at_commit(&repo, name, oid)
+                    }
+                };
+                result.map_err(|e| format!("{e:#}"))
+            },
+            |view, result, cx| view.apply_history_action_finished(result, cx),
+        );
+    }
+
+    fn apply_history_action_finished(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        self.state.pending_history_reset = None;
+        match result {
+            Ok(info) => {
+                log::info!("history action: {info}");
+                self.state.history_context_menu = None;
+                self.clear_branch_input(cx);
+                self.state.diff_cache.clear();
+                self.show_success(info, cx);
+                self.refresh_status(cx, false);
+                self.load_history(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    // -- Context menu lifecycle -------------------------------------------------------
+
+    fn open_history_menu_at(&mut self, oid: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.state.last_cursor = Some(pos);
+        self.state.open_history_menu(oid, pos);
+        cx.notify();
+    }
+
+    fn menu_backdrop_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.close_overlays_escape();
+        self.clear_branch_input(cx);
+        cx.notify();
+    }
+
+    fn menu_hover_entered(&mut self, _cx: &mut Context<Self>) {
+        self.state.hover_history_menu();
+    }
+
+    fn menu_hover_exited(&mut self, cx: &mut Context<Self>) {
+        let seq = self.state.unhover_history_menu();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(MENU_HOVER_CLOSE_DELAY).await;
+            match view.update(cx, |view, cx| {
+                if view.state.history_context_menu.is_some()
+                    && should_close_menu(seq, view.state.menu_close_seq, view.state.menu_hovered)
+                {
+                    view.state.expire_history_menu();
+                    view.clear_branch_input(cx);
+                    cx.notify();
+                }
+            }) {
+                Ok(()) => {}
+                Err(err) => log::error!("view gone while expiring context menu: {err:#}"),
+            }
+        })
+        .detach();
+    }
+
+    // -- Diff toolbar tab actions -------------------------------------------------------
+
+    fn stage_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let Some(path) = self.state.tabs.get(tab_index).map(|t| t.path.clone()) else {
+            return;
+        };
+        if self.state.tabs.get(tab_index).is_some_and(|t| t.is_dirty()) {
+            self.show_info("Save changes before staging.".to_string(), cx);
+            return;
+        }
+        let Some(file) = self
+            .state
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .cloned()
+        else {
+            return;
+        };
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_file = file.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::stage_status(&repo, &file).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_file_stage_finished(msg_file, result, cx),
+        );
+    }
+
+    fn unstage_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let Some(path) = self.state.tabs.get(tab_index).map(|t| t.path.clone()) else {
+            return;
+        };
+        let Some(file) = self
+            .state
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .cloned()
+        else {
+            return;
+        };
+        self.state.show_working_copy();
+        self.state.pending_discard = None;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_file = file.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::unstage_status(&repo, &file).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_file_stage_finished(msg_file, result, cx),
+        );
+    }
+
+    fn discard_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        let Some(path) = self.state.tabs.get(tab_index).map(|t| t.path.clone()) else {
+            return;
+        };
+        let Some(file) = self
+            .state
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.state.arm_discard_file(path) {
+            cx.notify();
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_file = file.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::discard_status(&repo, &file).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_discard_file_finished(msg_file, result, cx),
+        );
+    }
+
     fn on_open_clicked(
         &mut self,
         _event: &MouseDownEvent,
@@ -887,25 +1808,85 @@ impl AppView {
     ) {
         self.refresh_history(cx);
     }
-
-    fn on_dismiss_toast(
-        &mut self,
-        _event: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.state.clear_toast();
-        self.state.confirm_discard = false;
-        self.state.pending_discard = None;
-        self.state.pending_history_reset = None;
-        self.state.pending_stash_drop = None;
-        cx.notify();
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Shared little elements
 // ---------------------------------------------------------------------------
+
+/// Full-width context-menu entry button (soft, or danger for destructive
+/// actions); dimmed while `disabled`.
+fn menu_button<H>(
+    id: &'static str,
+    label: String,
+    disabled: bool,
+    danger: bool,
+    handler: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+{
+    let (bg, fg, border) = if danger {
+        (
+            theme::danger_button_color(false, false, disabled),
+            theme::danger_button_text(false, false, disabled),
+            Some(theme::danger_button_border()),
+        )
+    } else {
+        (
+            theme::soft_button_color(false, false, disabled),
+            if disabled {
+                theme::text_muted()
+            } else {
+                theme::text_primary()
+            },
+            Some(theme::border_color()),
+        )
+    };
+    let mut button = div()
+        .id(id)
+        .w_full()
+        .px_3()
+        .py_1()
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(theme::TEXT_SIZE_BODY))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, handler)
+        .child(label);
+    if let Some(border_color) = border {
+        button = button.border_1().border_color(border_color);
+    }
+    button
+}
+
+/// Invisible full-screen backdrop that dismisses overlays on click
+/// (master pattern: menu items sit above it and never reach it).
+fn overlay_backdrop(
+    entity: Entity<AppView>,
+    close: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+) -> AnyElement {
+    let close = std::rc::Rc::new(close);
+    let left_close = close.clone();
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                left_close(view, cx)
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            entity_handler(entity, move |view, _ev, _w, cx| close(view, cx)),
+        )
+        .into_any_element()
+}
 
 /// Accent "Open repo..." header button.
 fn open_button() -> gpui::Stateful<gpui::Div> {
@@ -1172,9 +2153,30 @@ fn working_status_text(tab: &DiffTab) -> String {
 }
 
 impl AppView {
-    fn render_commit_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
+    /// Wrap an icon/button element with the owned delayed tooltip
+    /// (master hover texts): tracks hover position, shows after
+    /// `TOOLTIP_DELAY`, clears on exit.
+    fn with_tooltip(&self, element: AnyElement, text: &str, cx: &Context<Self>) -> AnyElement {
+        let entity = cx.entity();
+        let tip = text.to_string();
+        div()
+            .child(element)
+            .on_mouse_move(entity_handler(
+                entity.clone(),
+                move |view, ev: &MouseMoveEvent, _w, cx| {
+                    view.tooltip_hover(tip.clone(), ev.position, cx);
+                },
+            ))
+            .on_mouse_exit(entity_handler(entity, |view, _ev, _w, cx| {
+                view.tooltip_exit(cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_commit_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let staged = self.state.staged_count();
         let can_commit = self.state.can_commit();
+        let busy = self.state.busy;
         let commit_label = if staged > 0 {
             format!("Commit ({staged})")
         } else {
@@ -1184,6 +2186,154 @@ impl AppView {
             theme::primary_button_color(false, false, false)
         } else {
             theme::primary_button_color(false, false, true)
+        };
+        let entity = cx.entity();
+
+        // Secondary-actions menu (master commit_panel): Stash changes,
+        // Pop stash (each with a `>` redirect to its overlay) and the
+        // two-step Discard all. Rendered inline below the split button
+        // (master floats it; GPUI inline expansion keeps the same
+        // open/close/Esc/click-outside semantics without anchoring).
+        let menu = if self.state.commit_options_open {
+            let item_bg = theme::soft_button_color(false, false, busy);
+            let item_text = if busy {
+                theme::text_muted()
+            } else {
+                theme::text_primary()
+            };
+            let discard_label = if self.state.confirm_discard {
+                "Click again to confirm discard"
+            } else {
+                "Discard all changes"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .p(px(10.))
+                .rounded(px(theme::RADIUS_MENU))
+                .bg(theme::context_menu_surface())
+                .border_1()
+                .border_color(theme::border_color())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("stash-changes-menu")
+                                .flex_1()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(item_bg)
+                                .text_color(item_text)
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                        view.stash_pressed(cx);
+                                    }),
+                                )
+                                .child("Stash changes"),
+                        )
+                        .child(
+                            div()
+                                .id("stash-editor-open")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(item_bg)
+                                .text_color(item_text)
+                                .text_size(px(theme::TEXT_SIZE_TITLE))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                        view.open_stash_editor_pressed(cx);
+                                    }),
+                                )
+                                .child("›"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("pop-stash-menu")
+                                .flex_1()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(item_bg)
+                                .text_color(item_text)
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                        view.pop_stash_pressed(cx);
+                                    }),
+                                )
+                                .child("Pop stash"),
+                        )
+                        .child(
+                            div()
+                                .id("stash-list-open")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_BUTTON))
+                                .bg(item_bg)
+                                .text_color(item_text)
+                                .text_size(px(theme::TEXT_SIZE_TITLE))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                        view.open_stash_list_pressed(cx);
+                                    }),
+                                )
+                                .child("›"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("discard-all-menu")
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::danger_button_color(false, false, busy))
+                        .border_1()
+                        .border_color(theme::danger_button_border())
+                        .text_color(theme::danger_button_text(false, false, busy))
+                        .text_size(px(theme::TEXT_SIZE_BODY))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.discard_all_pressed(cx);
+                            }),
+                        )
+                        .child(discard_label),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let chevron = if self.state.commit_options_open {
+            "\u{25B4}"
+        } else {
+            "\u{25BE}"
         };
         div()
             .flex()
@@ -1203,23 +2353,60 @@ impl AppView {
             .child(self.title_input.clone())
             .child(self.body_input.clone())
             .child(
-                div().flex().flex_row().child(
-                    div()
-                        .flex_1()
-                        .text_center()
-                        .px_3()
-                        .py(px(9.))
-                        .rounded(px(theme::RADIUS_BUTTON))
-                        .bg(commit_bg)
-                        .text_color(if can_commit {
-                            theme::text_on_accent()
-                        } else {
-                            theme::text_muted()
-                        })
-                        .text_size(px(theme::TEXT_SIZE_TITLE))
-                        .child(commit_label),
-                ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("commit-button")
+                            .flex_1()
+                            .text_center()
+                            .px_3()
+                            .py(px(9.))
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(commit_bg)
+                            .text_color(if can_commit {
+                                theme::text_on_accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .when(can_commit, |this| {
+                                this.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                        view.commit_pressed(cx);
+                                    }),
+                                )
+                            })
+                            .child(commit_label),
+                    )
+                    .child(
+                        div()
+                            .id("commit-options-toggle")
+                            .px_3()
+                            .py(px(9.))
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(if self.state.commit_options_open {
+                                theme::accent()
+                            } else {
+                                theme::accent_split_idle()
+                            })
+                            .text_color(theme::text_on_accent())
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                    view.commit_options_toggled_pressed(cx);
+                                }),
+                            )
+                            .child(chevron),
+                    ),
             )
+            .child(menu)
             .into_any_element()
     }
 
@@ -1339,7 +2526,7 @@ impl AppView {
         let files_empty = self.state.files.is_empty();
         let entity = cx.entity();
 
-        let mut header = div()
+        let header = div()
             .flex()
             .flex_row()
             .items_center()
@@ -1372,26 +2559,46 @@ impl AppView {
                     .child("i"),
             )
             .child(div().flex_1())
-            .child(soft_labeled_button(
-                "stage-all",
-                "Stage all".to_string(),
-                busy || files_empty,
-            ))
-            .child(soft_labeled_button(
-                "unstage-all",
-                "Unstage all".to_string(),
-                busy || files_empty,
-            ))
-            .child(refresh_icon_button("refresh-status", busy).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(Self::on_refresh_status_clicked),
-            ));
-
-        if self.stats_open {
-            header = header.child(self.render_stats_card());
-        }
+            .child(
+                soft_labeled_button("stage-all", "Stage all".to_string(), busy || files_empty)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.stage_all_pressed(false, cx);
+                        }),
+                    ),
+            )
+            .child(
+                soft_labeled_button(
+                    "unstage-all",
+                    "Unstage all".to_string(),
+                    busy || files_empty,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                        view.stage_all_pressed(true, cx);
+                    }),
+                ),
+            )
+            .child(
+                self.with_tooltip(
+                    refresh_icon_button("refresh-status", busy)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(Self::on_refresh_status_clicked),
+                        )
+                        .into_any_element(),
+                    "Refresh status",
+                    cx,
+                ),
+            );
 
         let mut column = div().flex().flex_col().gap_1().w_full().child(header);
+
+        if self.stats_open {
+            column = column.child(self.render_stats_card());
+        }
 
         if files_empty && !self.stats_open {
             column = column.child(
@@ -1416,51 +2623,93 @@ impl AppView {
             let mut actions = div().flex().flex_row().gap_1();
             if file.unstaged {
                 actions = actions.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(theme::RADIUS_ICON_BUTTON))
-                        .bg(theme::soft_button_color(false, false, busy))
-                        .border_1()
-                        .border_color(theme::border_color())
-                        .text_color(if busy {
-                            theme::text_muted()
-                        } else {
-                            theme::text_primary()
-                        })
-                        .text_size(px(theme::TEXT_SIZE_TITLE))
-                        .child("+"),
+                    self.with_tooltip(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(theme::soft_button_color(false, false, busy))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(if busy {
+                                theme::text_muted()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                    view.stage_file_at(index, cx);
+                                }),
+                            )
+                            .child("+")
+                            .into_any_element(),
+                        "Stage",
+                        cx,
+                    ),
                 );
             }
             if file.staged {
                 actions = actions.child(
+                    self.with_tooltip(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(theme::soft_button_color(false, false, busy))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(if busy {
+                                theme::text_muted()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                    view.unstage_file_at(index, cx);
+                                }),
+                            )
+                            .child("\u{2212}")
+                            .into_any_element(),
+                        "Unstage",
+                        cx,
+                    ),
+                );
+            }
+            let discard_armed = self.state.pending_discard.as_ref() == Some(&file.path);
+            let (discard_label, discard_tip) = if discard_armed {
+                ("?", "Click again to confirm discard")
+            } else {
+                ("\u{d7}", "Discard changes")
+            };
+            actions = actions.child(
+                self.with_tooltip(
                     div()
                         .px_2()
                         .py_1()
                         .rounded(px(theme::RADIUS_ICON_BUTTON))
-                        .bg(theme::soft_button_color(false, false, busy))
+                        .bg(theme::danger_button_color(false, false, busy))
                         .border_1()
-                        .border_color(theme::border_color())
-                        .text_color(if busy {
-                            theme::text_muted()
-                        } else {
-                            theme::text_primary()
-                        })
+                        .border_color(theme::danger_button_border())
+                        .text_color(theme::danger_button_text(false, false, busy))
                         .text_size(px(theme::TEXT_SIZE_TITLE))
-                        .child("\u{2212}"),
-                );
-            }
-            actions = actions.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(theme::RADIUS_ICON_BUTTON))
-                    .bg(theme::danger_button_color(false, false, busy))
-                    .border_1()
-                    .border_color(theme::danger_button_border())
-                    .text_color(theme::danger_button_text(false, false, busy))
-                    .text_size(px(theme::TEXT_SIZE_TITLE))
-                    .child("\u{d7}"),
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                view.discard_file_at(index, cx);
+                            }),
+                        )
+                        .child(discard_label)
+                        .into_any_element(),
+                    discard_tip,
+                    cx,
+                ),
             );
 
             let staged_marker_color = if file.staged {
@@ -1553,10 +2802,18 @@ impl AppView {
                         .child(format!("History ({})", self.state.history.len())),
                 )
                 .child(div().flex_1())
-                .child(refresh_icon_button("refresh-history", busy).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(Self::on_refresh_history_clicked),
-                )),
+                .child(
+                    self.with_tooltip(
+                        refresh_icon_button("refresh-history", busy)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::on_refresh_history_clicked),
+                            )
+                            .into_any_element(),
+                        "Refresh history",
+                        cx,
+                    ),
+                ),
         );
 
         if self.state.history.is_empty() {
@@ -1579,6 +2836,7 @@ impl AppView {
             for commit in self.state.history.iter() {
                 let selected = selected_oid.as_deref() == Some(commit.id.as_str());
                 let oid = commit.id.clone();
+                let oid_right = oid.clone();
                 rows.push(
                     div()
                         .flex()
@@ -1600,11 +2858,26 @@ impl AppView {
                             theme::border_color()
                         })
                         .cursor_pointer()
+                        .on_mouse_move(entity_handler(
+                            entity.clone(),
+                            |view, ev: &MouseMoveEvent, _w, _cx| {
+                                view.state.last_cursor = Some(ev.position);
+                            },
+                        ))
                         .on_mouse_down(
                             MouseButton::Left,
                             entity_handler(entity.clone(), move |view, _ev, _w, cx| {
                                 view.history_clicked(oid.clone(), cx);
                             }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            entity_handler(
+                                entity.clone(),
+                                move |view, ev: &MouseDownEvent, _w, cx| {
+                                    view.open_history_menu_at(oid_right.clone(), ev.position, cx);
+                                },
+                            ),
                         )
                         .child(
                             div()
@@ -1736,20 +3009,25 @@ impl AppView {
                             .child(label),
                     )
                     .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(theme::RADIUS_ICON_BUTTON))
-                            .text_color(theme::text_muted())
-                            .text_size(px(theme::TEXT_SIZE_BODY))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.close_tab(index, cx);
-                                }),
-                            )
-                            .child("×"),
+                        self.with_tooltip(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                .text_color(theme::text_muted())
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                        view.close_tab(index, cx);
+                                    }),
+                                )
+                                .child("×")
+                                .into_any_element(),
+                            "Close",
+                            cx,
+                        ),
                     ),
             );
         }
@@ -1794,20 +3072,25 @@ impl AppView {
                             .child(label),
                     )
                     .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(theme::RADIUS_ICON_BUTTON))
-                            .text_color(theme::text_muted())
-                            .text_size(px(theme::TEXT_SIZE_BODY))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.close_history_tab(index, cx);
-                                }),
-                            )
-                            .child("×"),
+                        self.with_tooltip(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                .text_color(theme::text_muted())
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                        view.close_history_tab(index, cx);
+                                    }),
+                                )
+                                .child("×")
+                                .into_any_element(),
+                            "Close",
+                            cx,
+                        ),
                     ),
             );
         }
@@ -1844,6 +3127,10 @@ impl AppView {
             None => tab.path.to_string_lossy().into_owned(),
         };
         let dirty = tab.is_dirty();
+        let busy = self.state.busy;
+        let staged = entry.is_some_and(|f| f.staged);
+        let unstaged = entry.is_some_and(|f| f.unstaged);
+        let discard_armed = self.state.pending_discard.as_ref() == Some(&tab.path);
         let items = collapse_diff_lines(&tab.diff_lines, &tab.expanded_gaps);
         let all_expanded = !items
             .iter()
@@ -1857,6 +3144,101 @@ impl AppView {
         };
         let entity = cx.entity();
         let entity_for_gap = entity.clone();
+
+        // Diff-toolbar tab actions (master toolbar): stage/unstage/
+        // discard act now; save stays disabled until the Milestone 4
+        // inline editor makes tabs dirty-able.
+        let icon_btn = |label: &'static str, bg: gpui::Rgba, fg: gpui::Rgba| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                .bg(bg)
+                .border_1()
+                .border_color(theme::border_color())
+                .text_color(fg)
+                .text_size(px(theme::TEXT_SIZE_TITLE))
+                .child(label)
+        };
+        let stage_tip = if dirty {
+            "Save changes before staging"
+        } else {
+            "Stage"
+        };
+        let stage_btn = self.with_tooltip(
+            icon_btn(
+                "+",
+                theme::soft_button_color(false, false, busy),
+                if busy {
+                    theme::text_muted()
+                } else {
+                    theme::text_primary()
+                },
+            )
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.stage_tab(tab_index, cx);
+                }),
+            )
+            .into_any_element(),
+            stage_tip,
+            cx,
+        );
+        let unstage_btn = self.with_tooltip(
+            icon_btn(
+                "\u{2212}",
+                theme::soft_button_color(false, false, busy),
+                if busy {
+                    theme::text_muted()
+                } else {
+                    theme::text_primary()
+                },
+            )
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.unstage_tab(tab_index, cx);
+                }),
+            )
+            .into_any_element(),
+            "Unstage",
+            cx,
+        );
+        let discard_btn = self.with_tooltip(
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                .bg(theme::danger_button_color(false, false, busy))
+                .border_1()
+                .border_color(theme::danger_button_border())
+                .text_color(theme::danger_button_text(false, false, busy))
+                .text_size(px(theme::TEXT_SIZE_TITLE))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                        view.discard_tab(tab_index, cx);
+                    }),
+                )
+                .child(if discard_armed { "?" } else { "\u{d7}" })
+                .into_any_element(),
+            if discard_armed {
+                "Click again to confirm discard"
+            } else {
+                "Discard changes"
+            },
+            cx,
+        );
+        let save_btn = self.with_tooltip(
+            icon_btn("\u{2193}", theme::disabled_surface(), theme::text_muted()).into_any_element(),
+            "Saving unavailable for this file",
+            cx,
+        );
+
         let rows = diff_row_elements(&tab.diff_lines, &tab.expanded_gaps, |gap_index| {
             entity_handler(entity_for_gap.clone(), move |view, _ev, _w, cx| {
                 view.toggle_diff_gap(tab_index, gap_index, cx);
@@ -1926,7 +3308,11 @@ impl AppView {
                                 )
                             })
                             .child(expand_label.to_string()),
-                    ),
+                    )
+                    .when(unstaged, |this| this.child(stage_btn))
+                    .when(staged, |this| this.child(unstage_btn))
+                    .child(discard_btn)
+                    .child(save_btn),
             )
             .child(
                 div()
@@ -2209,10 +3595,584 @@ impl AppView {
     ) {
         self.back_to_working_copy(cx);
     }
+
+    // -- Overlays ---------------------------------------------------------------
+    //
+    // Master layer order (stack): content, working, toast, context
+    // menu, stash editor, stash list. The working indicator stays in
+    // the header (Milestone 1); the rest render here as absolute
+    // layers inside the relative root.
+
+    fn render_context_menu_overlay(
+        &self,
+        cx: &mut Context<Self>,
+        window_size: Size<Pixels>,
+    ) -> AnyElement {
+        let Some(menu) = self.state.history_context_menu.clone() else {
+            return div().into_any_element();
+        };
+        let oid = menu.oid.clone();
+        let summary = self.state.history.iter().find(|c| c.id == oid);
+        let short = summary.map_or("????????".to_string(), |c| c.short_id.clone());
+        let title: String = summary
+            .map_or("Unknown commit".to_string(), |c| c.title.clone())
+            .chars()
+            .take(40)
+            .collect();
+        let meta = summary.map_or(String::new(), |c| c.author.clone());
+        let reset_armed = self.state.pending_history_reset.as_ref() == Some(&oid);
+        let busy = self.state.busy;
+        let entity = cx.entity();
+
+        let divider = || div().h(px(1.)).w_full().bg(theme::menu_divider());
+
+        let copy_oid = oid.clone();
+        let checkout_oid = oid.clone();
+        let revert_oid = oid.clone();
+        let branch_oid = oid.clone();
+        let reset_oid = oid.clone();
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(300.))
+            .p(px(10.))
+            .rounded(px(theme::RADIUS_MENU))
+            .bg(theme::context_menu_surface())
+            .border_1()
+            .border_color(theme::border_color())
+            .on_mouse_move(entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.menu_hover_entered(cx);
+            }))
+            .on_mouse_exit(entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.menu_hover_exited(cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_SIZE_SECTION))
+                            .text_color(theme::text_muted())
+                            .child("COMMIT ACTIONS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(theme::RADIUS_BADGE))
+                                    .bg(theme::accent_badge_tint())
+                                    .border_1()
+                                    .border_color(theme::accent())
+                                    .text_color(theme::accent_badge_text())
+                                    .text_size(px(theme::TEXT_SIZE_BADGE))
+                                    .child(short),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(theme::TEXT_SIZE_BODY))
+                                            .text_color(theme::text_primary())
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_SIZE_BADGE))
+                                            .text_color(theme::text_muted())
+                                            .child(meta),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(divider())
+            .child(menu_button(
+                "history-copy-id",
+                "Copy commit ID".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.history_copy_id(copy_oid.clone(), cx);
+                }),
+            ))
+            .child(menu_button(
+                "history-checkout",
+                "Check out this commit".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.checkout_requested(checkout_oid.clone(), cx);
+                }),
+            ))
+            .child(menu_button(
+                "history-revert",
+                "Revert this commit".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.revert_requested(revert_oid.clone(), cx);
+                }),
+            ))
+            .child(divider())
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_SECTION))
+                    .text_color(theme::text_muted())
+                    .child("CREATE BRANCH"),
+            )
+            .child(self.branch_name_input.clone())
+            .child(menu_button(
+                "history-branch",
+                "Create branch here".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.branch_requested(branch_oid.clone(), cx);
+                }),
+            ))
+            .child(divider())
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_SECTION))
+                    .text_color(theme::text_muted())
+                    .child("DANGER ZONE"),
+            )
+            .child(menu_button(
+                "history-reset",
+                if reset_armed {
+                    "Confirm reset --hard to here".to_string()
+                } else {
+                    "Reset current branch here (--hard)".to_string()
+                },
+                busy,
+                true,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    if reset_armed {
+                        view.reset_confirmed_pressed(cx);
+                    } else {
+                        view.reset_requested(reset_oid.clone(), cx);
+                    }
+                }),
+            ));
+
+        let (offset_x, offset_y) = menu_offset(menu.position, window_size);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(overlay_backdrop(entity.clone(), |view, cx| {
+                view.menu_backdrop_pressed(cx);
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(offset_x))
+                    .top(px(offset_y))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    fn render_stash_editor_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.stash_editor_open {
+            return div().into_any_element();
+        }
+        let busy = self.state.busy;
+        let entity = cx.entity();
+        let untracked_label = if self.state.stash_include_untracked {
+            "☑ Include untracked files"
+        } else {
+            "☐ Include untracked files"
+        };
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(360.))
+            .p_3()
+            .rounded(px(theme::RADIUS_MENU))
+            .bg(theme::context_menu_surface())
+            .border_1()
+            .border_color(theme::border_color())
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_SECTION))
+                    .text_color(theme::text_muted())
+                    .child("STASH CHANGES"),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_primary())
+                    .child("Temporarily save your changes."),
+            )
+            .child(self.stash_message_input.clone())
+            .child(menu_button(
+                "stash-untracked-toggle",
+                untracked_label.to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                    view.toggle_untracked_pressed(cx);
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("stash-cancel")
+                            .flex_1()
+                            .text_center()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(theme::soft_button_color(false, false, false))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(theme::text_primary())
+                            .text_size(px(theme::TEXT_SIZE_BODY))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                    view.close_stash_editor_pressed(cx);
+                                }),
+                            )
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("stash-confirm")
+                            .flex_1()
+                            .text_center()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(theme::primary_button_color(false, false, busy))
+                            .text_color(if busy {
+                                theme::text_muted()
+                            } else {
+                                theme::text_on_accent()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_BODY))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                    view.stash_confirmed_pressed(cx);
+                                }),
+                            )
+                            .child("Stash changes"),
+                    ),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(overlay_backdrop(entity.clone(), |view, cx| {
+                view.close_stash_editor_pressed(cx);
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    fn render_stash_list_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.stash_list_open {
+            return div().into_any_element();
+        }
+        let busy = self.state.busy;
+        let entity = cx.entity();
+        let divider = || div().h(px(1.)).w_full().bg(theme::menu_divider());
+
+        let mut entries: Vec<AnyElement> = Vec::new();
+        for entry in self.state.stash_list.iter() {
+            let index = entry.index;
+            let drop_armed = self.state.pending_stash_drop == Some(index);
+            entries.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .p_2()
+                    .rounded(px(theme::RADIUS_ROW))
+                    .bg(theme::row_background())
+                    .border_1()
+                    .border_color(theme::row_border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(theme::RADIUS_BADGE))
+                                    .bg(theme::accent_badge_tint())
+                                    .border_1()
+                                    .border_color(theme::accent())
+                                    .text_color(theme::accent_badge_text())
+                                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                                    .child(format!("#{}", entry.index)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .text_color(theme::text_primary())
+                                    .child(entry.message.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("stash-pop", index))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(theme::RADIUS_BUTTON))
+                                    .bg(theme::soft_button_color(false, false, busy))
+                                    .border_1()
+                                    .border_color(theme::border_color())
+                                    .text_color(if busy {
+                                        theme::text_muted()
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                            view.pop_stash_requested(index, cx);
+                                        }),
+                                    )
+                                    .child("Pop"),
+                            )
+                            .child(
+                                div()
+                                    .id(("stash-drop", index))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(theme::RADIUS_BUTTON))
+                                    .bg(theme::danger_button_color(false, false, busy))
+                                    .border_1()
+                                    .border_color(theme::danger_button_border())
+                                    .text_color(theme::danger_button_text(false, false, busy))
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                            view.drop_stash_requested(index, cx);
+                                        }),
+                                    )
+                                    .child(if drop_armed { "Confirm drop" } else { "Drop" }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !self.state.stash_list_loading && self.state.stash_list.is_empty() {
+            entries.push(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child("No saved stashes yet.")
+                    .into_any_element(),
+            );
+        }
+
+        let show_hint = self.state.stash_list_loading || !self.state.stash_list.is_empty();
+        let mut card_children: Vec<AnyElement> = vec![
+            div()
+                .text_size(px(theme::TEXT_SIZE_SECTION))
+                .text_color(theme::text_muted())
+                .child("STASH LIST")
+                .into_any_element(),
+        ];
+        if show_hint {
+            card_children.push(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child("Pop restores a stash. Drop deletes it permanently.")
+                    .into_any_element(),
+            );
+        }
+        card_children.push(divider().into_any_element());
+        card_children.push(
+            div()
+                .id("stash-list-scroll")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .h(px(280.))
+                .w_full()
+                .overflow_scroll()
+                .children(entries)
+                .into_any_element(),
+        );
+        card_children.push(divider().into_any_element());
+        card_children.push(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .w_full()
+                .child(
+                    div()
+                        .id("stash-list-refresh")
+                        .flex_1()
+                        .text_center()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::soft_button_color(false, false, busy))
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(if busy {
+                            theme::text_muted()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .text_size(px(theme::TEXT_SIZE_BODY))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.open_stash_list_pressed(cx);
+                            }),
+                        )
+                        .child("Refresh"),
+                )
+                .child(
+                    div()
+                        .id("stash-list-close")
+                        .flex_1()
+                        .text_center()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::soft_button_color(false, false, false))
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(theme::text_primary())
+                        .text_size(px(theme::TEXT_SIZE_BODY))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.close_stash_list_pressed(cx);
+                            }),
+                        )
+                        .child("Close"),
+                )
+                .into_any_element(),
+        );
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(420.))
+            .p_3()
+            .rounded(px(theme::RADIUS_MENU))
+            .bg(theme::context_menu_surface())
+            .border_1()
+            .border_color(theme::border_color())
+            .children(card_children);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(overlay_backdrop(entity.clone(), |view, cx| {
+                view.close_stash_list_pressed(cx);
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    fn render_tooltip_layer(&self) -> AnyElement {
+        let Some(tip) = self.tooltip.as_ref() else {
+            return div().into_any_element();
+        };
+        if !self.tooltip_shown || tip.since.elapsed() < TOOLTIP_DELAY {
+            return div().into_any_element();
+        }
+        div()
+            .absolute()
+            .left(tip.pos.x + px(12.))
+            .top(tip.pos.y + px(12.))
+            .px_2()
+            .py_1()
+            .rounded(px(theme::RADIUS_INPUT))
+            .bg(theme::tooltip_background())
+            .border_1()
+            .border_color(theme::border_color())
+            .text_color(theme::text_primary())
+            .text_size(px(theme::TEXT_SIZE_BUTTON))
+            .child(tip.text.clone())
+            .into_any_element()
+    }
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The editor entities own editing state; mirror their text into
         // the model so can_commit and later commit flows read one source.
         let title_text = self.title_input.read(cx).state().text().to_string();
@@ -2223,20 +4183,84 @@ impl Render for AppView {
         if self.state.commit_body != body_text {
             self.state.commit_body = body_text;
         }
+        let stash_text = self.stash_message_input.read(cx).state().text().to_string();
+        if self.state.stash_message != stash_text {
+            self.state.stash_message = stash_text;
+        }
+        let branch_text = self.branch_name_input.read(cx).state().text().to_string();
+        if self.state.new_branch_name != branch_text {
+            self.state.new_branch_name = branch_text;
+        }
         let working = self.state.working_visible;
         let spinner = spinner_glyph(self.state.spinner_frame);
+        let window_size = window.bounds().size;
+        let entity = cx.entity();
 
+        // Floating toast near the bottom edge (master `toast_overlay`):
+        // Cancel appears while any destructive confirmation is armed.
         let toast_element = match self.state.toast.clone() {
             Some(toast) => {
                 let (background, border) = theme::toast_colors(toast.kind);
+                let show_cancel = self.state.confirm_discard
+                    || self.state.pending_discard.is_some()
+                    || self.state.pending_history_reset.is_some();
+                let mut actions = div().flex().flex_row().gap_1();
+                if show_cancel {
+                    actions = actions.child(
+                        div()
+                            .id("toast-cancel")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(theme::soft_button_color(false, false, false))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(theme::text_primary())
+                            .text_size(px(theme::TEXT_SIZE_BUTTON))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                    view.cancel_discard_pressed(cx);
+                                }),
+                            )
+                            .child("Cancel"),
+                    );
+                }
+                actions = actions.child(
+                    div()
+                        .id("dismiss-toast")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_ICON_BUTTON))
+                        .bg(theme::soft_button_color(false, false, false))
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(theme::text_primary())
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.dismiss_toast_pressed(cx);
+                            }),
+                        )
+                        .child("Dismiss"),
+                );
                 div()
+                    .absolute()
+                    .bottom(px(28.))
+                    .left_0()
+                    .right_0()
                     .flex()
                     .flex_row()
                     .justify_center()
-                    .p_2()
                     .child(
                         div()
-                            .id("dismiss-toast")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .px_4()
                             .py_2()
                             .rounded(px(theme::RADIUS_TOAST))
@@ -2245,9 +4269,8 @@ impl Render for AppView {
                             .border_color(border)
                             .text_color(theme::text_on_accent())
                             .text_size(px(theme::TEXT_SIZE_BODY))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_dismiss_toast))
-                            .child(toast.text),
+                            .child(div().flex_1().child(toast.text))
+                            .child(actions),
                     )
                     .into_any_element()
             }
@@ -2261,9 +4284,17 @@ impl Render for AppView {
         };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
+            .key_context("AppRoot")
+            .track_focus(&self.root_focus)
+            .on_action(cx.listener(Self::on_escape_pressed))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(Self::root_mouse_down_pressed),
+            )
             .bg(theme::background())
             .text_color(theme::text_primary())
             .text_size(px(theme::TEXT_SIZE_BODY))
@@ -2356,6 +4387,10 @@ impl Render for AppView {
                     ),
             )
             .child(toast_element)
+            .child(self.render_context_menu_overlay(cx, window_size))
+            .child(self.render_stash_editor_overlay(cx))
+            .child(self.render_stash_list_overlay(cx))
+            .child(self.render_tooltip_layer())
     }
 }
 
@@ -2364,7 +4399,10 @@ pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         crate::widgets::text_field::init(cx);
         crate::widgets::text_area::init(cx);
-        cx.bind_keys([KeyBinding::new("secondary-q", QuitApp, None)]);
+        cx.bind_keys([
+            KeyBinding::new("secondary-q", QuitApp, None),
+            KeyBinding::new("escape", CloseOverlays, None),
+        ]);
         cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
 
         let bounds = Bounds::centered(
@@ -2403,7 +4441,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{SPINNER_FRAMES, open_tab_refresh_paths, spinner_glyph};
+    use super::{
+        SPINNER_FRAMES, menu_offset, open_tab_refresh_paths, should_close_menu, spinner_glyph,
+    };
     use crate::app::state::{AppState, DiffTab};
     use std::path::PathBuf;
 
@@ -2482,5 +4522,129 @@ mod tests {
         state.tabs.push(DiffTab::new(PathBuf::from("demo.txt")));
         state.force_tab_refresh = true;
         assert!(open_tab_refresh_paths(&state).is_empty());
+    }
+
+    #[test]
+    fn commit_options_toggle_and_close() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert!(!state.commit_options_open);
+        state.toggle_commit_options();
+        assert!(state.commit_options_open);
+        state.toggle_commit_options();
+        assert!(!state.commit_options_open);
+        state.toggle_commit_options();
+        state.close_commit_options();
+        assert!(!state.commit_options_open);
+    }
+
+    #[test]
+    fn stale_close_timer_does_not_close_menu() {
+        assert!(should_close_menu(3, 3, false));
+        assert!(!should_close_menu(2, 3, false));
+        assert!(!should_close_menu(3, 3, true));
+    }
+
+    #[test]
+    fn menu_offset_keeps_margin_and_stays_on_screen() {
+        let window = gpui::size(gpui::px(1280.), gpui::px(800.));
+        let (x, y) = menu_offset(gpui::Point::new(gpui::px(0.), gpui::px(0.)), window);
+        assert!(x >= 8.0 && y >= 8.0);
+        let (x, y) = menu_offset(gpui::Point::new(gpui::px(200.), gpui::px(150.)), window);
+        assert!((x - 204.0).abs() < f32::EPSILON);
+        assert!((y - 154.0).abs() < f32::EPSILON);
+        let (x, y) = menu_offset(gpui::Point::new(gpui::px(5000.), gpui::px(5000.)), window);
+        assert!(x <= 1280.0 - 300.0 && y <= 800.0 - 480.0);
+    }
+
+    #[test]
+    fn stash_editor_opens_closes_and_tracks_input() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.open_stash_editor();
+        assert!(state.stash_editor_open);
+        assert!(!state.commit_options_open);
+        state.set_stash_message("my stash".to_string());
+        assert_eq!(state.stash_message, "my stash");
+        let before = state.stash_include_untracked;
+        state.toggle_stash_include_untracked();
+        assert_eq!(state.stash_include_untracked, !before);
+        state.close_stash_editor();
+        assert!(!state.stash_editor_open);
+    }
+
+    #[test]
+    fn stash_list_open_load_and_close() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.open_stash_list();
+        assert!(state.stash_list_open);
+        assert!(state.stash_list_loading);
+        let entry = crate::git::StashEntry {
+            index: 0,
+            message: "my stash".to_string(),
+            oid: "abc123".to_string(),
+        };
+        assert!(state.apply_stash_list_loaded(Ok(vec![entry])).is_ok());
+        assert!(!state.stash_list_loading);
+        assert_eq!(state.stash_list.len(), 1);
+        state.close_stash_list();
+        assert!(!state.stash_list_open);
+    }
+
+    #[test]
+    fn drop_stash_requires_confirm_and_escape_closes_overlays() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.open_stash_list();
+        assert!(!state.arm_drop_stash(0));
+        assert_eq!(state.pending_stash_drop, Some(0));
+        assert!(state.toast.is_some());
+        state.close_overlays_escape();
+        assert!(!state.stash_list_open);
+        assert_eq!(state.pending_stash_drop, None);
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn discard_confirmation_arming() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        // Discard-all: first press arms with a persistent prompt.
+        assert!(!state.arm_discard_all());
+        assert!(state.confirm_discard);
+        assert!(state.toast.is_some());
+        assert!(state.arm_discard_all());
+        assert!(!state.confirm_discard);
+        // Per-file: first press arms for that path only.
+        assert!(!state.arm_discard_file(PathBuf::from("demo.txt")));
+        assert_eq!(state.pending_discard, Some(PathBuf::from("demo.txt")));
+        assert!(state.arm_discard_file(PathBuf::from("demo.txt")));
+        assert_eq!(state.pending_discard, None);
+        // Cancel clears every armed confirmation and the toast.
+        assert!(!state.arm_discard_all());
+        assert!(!state.arm_discard_file(PathBuf::from("other.txt")));
+        state.cancel_discard();
+        assert!(!state.confirm_discard);
+        assert_eq!(state.pending_discard, None);
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn history_menu_open_hover_and_expire_flow() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let pos = gpui::Point::new(gpui::px(10.), gpui::px(20.));
+        state.open_history_menu("abc123".to_string(), pos);
+        assert_eq!(
+            state.history_context_menu.as_ref().map(|m| m.oid.as_str()),
+            Some("abc123")
+        );
+        assert!(!state.menu_hovered);
+        state.hover_history_menu();
+        assert!(state.menu_hovered);
+        let seq = state.unhover_history_menu();
+        assert!(!state.menu_hovered);
+        assert!(should_close_menu(
+            seq,
+            state.menu_close_seq,
+            state.menu_hovered
+        ));
+        state.expire_history_menu();
+        assert!(state.history_context_menu.is_none());
     }
 }

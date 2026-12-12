@@ -538,6 +538,15 @@ impl TextAreaView {
         &self.state
     }
 
+    /// Replace the whole content (used when the owner clears the field,
+    /// for example after a successful commit).
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        let len = self.state.text().len();
+        self.state.replace_range(0..len, text);
+        cx.notify();
+    }
+
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
