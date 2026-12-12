@@ -1,10 +1,18 @@
 //! Central application state.
 
+// The model already carries the diff-tab, history and stash state the
+// later panels consume; the foundation skeleton exercises only part of
+// it (the rest is covered by the unit tests below), so dead-code
+// analysis would flag the not-yet-wired surface. Remove this allowance
+// as each panel lands.
+#![allow(dead_code)]
+
 use crate::git::{
     ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, StashEntry,
     build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
 };
-use iced::widget::text_editor;
+use crate::widgets::text_field::TextState;
+use gpui::{Pixels, Point};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -76,7 +84,7 @@ pub struct DiffTab {
     /// Per-row editor contents (single-line each). Built once the tab is
     /// editable and kept in sync with `line_overrides`/`inserted_before`,
     /// so typing, cursor and focus survive re-renders.
-    pub row_contents: HashMap<RowKey, text_editor::Content>,
+    pub row_contents: HashMap<RowKey, TextState>,
     /// Per-hunk gap indexes currently expanded in this tab.
     /// Gaps are numbered by `diff_viewer::build_inline_items`.
     pub expanded_gaps: HashSet<usize>,
@@ -242,10 +250,8 @@ impl DiffTab {
                 .line_overrides
                 .get(&idx)
                 .map_or(base.as_str(), String::as_str);
-            self.row_contents.insert(
-                RowKey::Base(idx),
-                text_editor::Content::with_text(&single_line(text)),
-            );
+            self.row_contents
+                .insert(RowKey::Base(idx), TextState::new(single_line(text)));
         }
         let anchors: Vec<usize> = self.inserted_before.keys().copied().collect();
         for anchor in anchors {
@@ -256,7 +262,7 @@ impl DiffTab {
                             anchor,
                             id: extra.id,
                         },
-                        text_editor::Content::with_text(&single_line(&extra.text)),
+                        TextState::new(single_line(&extra.text)),
                     );
                 }
             }
@@ -267,17 +273,13 @@ impl DiffTab {
     pub fn row_text(&self, key: RowKey) -> String {
         self.row_contents
             .get(&key)
-            .map_or(String::new(), |content| {
-                content
-                    .line(0)
-                    .map_or(String::new(), |line| line.text.into_owned())
-            })
+            .map_or(String::new(), |state| state.text().to_string())
     }
 
     /// Replace a row editor with fresh content (cursor moves to the end).
     pub fn set_row_text(&mut self, key: RowKey, text: &str) {
         self.row_contents
-            .insert(key, text_editor::Content::with_text(&single_line(text)));
+            .insert(key, TextState::new(single_line(text)));
     }
 
     /// Push a row editor's text into the save model (`line_overrides` or the
@@ -322,7 +324,7 @@ impl DiffTab {
         );
         self.row_contents.insert(
             RowKey::Extra { anchor, id },
-            text_editor::Content::with_text(&single_line(&text)),
+            TextState::new(single_line(&text)),
         );
         id
     }
@@ -435,7 +437,7 @@ pub struct HistoryContextMenu {
     /// Full commit id the menu acts on.
     pub oid: String,
     /// Cursor position the menu is anchored to.
-    pub position: iced::Point,
+    pub position: Point<Pixels>,
 }
 
 /// Severity of a floating toast notification.
@@ -468,8 +470,10 @@ pub struct AppState {
     pub repo_path: PathBuf,
     /// Commit title (single line, required).
     pub commit_title: String,
-    /// Commit body editor content (optional, multi-line).
-    pub commit_body: text_editor::Content,
+    /// Commit body text (optional, multi-line). Kept as a plain string
+    /// until the multi-line editor widget lands; the commit panel binds
+    /// its single-line title field to `commit_title` in the meantime.
+    pub commit_body: String,
     /// Current change list.
     pub files: Vec<FileStatus>,
     /// Open diff tabs.
@@ -519,7 +523,7 @@ pub struct AppState {
     pub history_context_menu: Option<HistoryContextMenu>,
     /// Last cursor position seen over a history row. Used to place the
     /// context menu next to the mouse.
-    pub last_cursor: Option<iced::Point>,
+    pub last_cursor: Option<Point<Pixels>>,
     /// Whether the cursor currently hovers the open context menu.
     pub menu_hovered: bool,
     /// Sequence counter for delayed menu-close timers after hover ends.
@@ -566,7 +570,7 @@ impl AppState {
         Self {
             repo_path,
             commit_title: String::new(),
-            commit_body: text_editor::Content::new(),
+            commit_body: String::new(),
             files: Vec::new(),
             tabs: Vec::new(),
             active_tab: None,
