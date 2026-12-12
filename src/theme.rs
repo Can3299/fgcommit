@@ -6,9 +6,9 @@
 //! text sizes collect the constants the views applied inline so styling
 //! stays in one place instead of being repeated at call sites.
 
-// Several tokens serve panels that land in later milestones (diff rows,
-// context menus, history badges); they are part of the ported token set
-// even though the foundation skeleton does not consume them yet.
+// A few tokens serve controls that land in Milestone 3 (split-button
+// toggle idle color, context-menu surface/divider, close-button hover);
+// they remain part of the ported token set meanwhile.
 #![allow(dead_code)]
 
 use crate::app::state::ToastKind;
@@ -295,6 +295,8 @@ pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
 /// Panel padding step.
 pub const SPACE_LG: f32 = 16.0;
+/// Card content padding used by the commit/diff cards.
+pub const SPACE_CARD: f32 = 14.0;
 
 /// Width of the left-hand pane (file list + commit panel).
 pub const PANE_WIDTH: f32 = 400.0;
@@ -309,3 +311,5 @@ pub const TEXT_SIZE_BUTTON: f32 = 12.0;
 pub const TEXT_SIZE_BODY: f32 = 13.0;
 /// Prominent row/title text size.
 pub const TEXT_SIZE_TITLE: f32 = 14.0;
+/// Large heading text size (historic commit title).
+pub const TEXT_SIZE_HEADING: f32 = 18.0;

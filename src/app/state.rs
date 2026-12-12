@@ -1,10 +1,10 @@
 //! Central application state.
 
-// The model already carries the diff-tab, history and stash state the
-// later panels consume; the foundation skeleton exercises only part of
-// it (the rest is covered by the unit tests below), so dead-code
-// analysis would flag the not-yet-wired surface. Remove this allowance
-// as each panel lands.
+// The model carries the full diff-editor state for Milestone 4
+// (row contents, edit sync, disk snapshots); the read-path panels wired
+// in Milestone 2 use the tab/history surface, while the inline-editing
+// methods are exercised by the unit tests below until the editor lands.
+// Remove this allowance with that milestone.
 #![allow(dead_code)]
 
 use crate::git::{
