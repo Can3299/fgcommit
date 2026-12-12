@@ -1,12 +1,5 @@
 //! Central application state.
 
-// The model carries the full diff-editor state for Milestone 4
-// (row contents, edit sync, disk snapshots); the read-path panels wired
-// in Milestone 2 use the tab/history surface, while the inline-editing
-// methods are exercised by the unit tests below until the editor lands.
-// Remove this allowance with that milestone.
-#![allow(dead_code)]
-
 use crate::git::{
     ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, StashEntry,
     build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
@@ -306,6 +299,153 @@ impl DiffTab {
                 }
             }
         }
+    }
+
+    /// Total number of inserted (extra) lines across all anchors.
+    pub fn inserted_line_count(&self) -> usize {
+        self.inserted_before.values().map(Vec::len).sum()
+    }
+
+    /// Drop a row absorbed by a neighbor (its text was merged elsewhere).
+    fn remove_row_key(&mut self, key: RowKey) {
+        match key {
+            RowKey::Base(idx) => self.absorb_base(idx),
+            RowKey::Extra { anchor, id } => self.remove_extra(anchor, id),
+        }
+    }
+
+    /// Split a row editor's lines into a kept first line plus inserted
+    /// rows after it (master `break_row`). Returns the new extra-row keys
+    /// in order. `Err(())` when the inserted-line cap would be exceeded;
+    /// the caller rolls back with [`DiffTab::build_contents`].
+    pub fn break_row_lines(&mut self, key: RowKey, lines: Vec<String>) -> Result<Vec<RowKey>, ()> {
+        let Some((first, rest)) = lines.split_first() else {
+            return Ok(Vec::new());
+        };
+        if rest.is_empty() {
+            self.sync_row(key);
+            return Ok(Vec::new());
+        }
+        if self.inserted_line_count().saturating_add(rest.len()) > crate::git::diff::MAX_DIFF_LINES
+        {
+            return Err(());
+        }
+        self.set_row_text(key, first);
+        self.sync_row(key);
+        let (anchor, start_pos) = match key {
+            RowKey::Base(idx) => (idx.saturating_add(1).min(self.base_lines.len()), 0),
+            RowKey::Extra { anchor, id } => {
+                let pos = self.inserted_before.get(&anchor).map_or(0, |extras| {
+                    extras
+                        .iter()
+                        .position(|e| e.id == id)
+                        .map_or(extras.len(), |i| i.saturating_add(1))
+                });
+                (anchor, pos)
+            }
+        };
+        let mut created = Vec::with_capacity(rest.len());
+        for (offset, line) in rest.iter().enumerate() {
+            let id = self.insert_extra_at(anchor, start_pos.saturating_add(offset), line.clone());
+            created.push(RowKey::Extra { anchor, id });
+        }
+        Ok(created)
+    }
+
+    /// Enter at `caret` (byte offset): split the row, returning the new
+    /// extra row to focus. `Err(())` on the inserted-line cap.
+    pub fn split_row_at(&mut self, key: RowKey, caret: usize) -> Result<RowKey, ()> {
+        let text = self.row_text(key);
+        let mut caret = caret.min(text.len());
+        while caret > 0 && !text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        let lines = vec![text[..caret].to_string(), text[caret..].to_string()];
+        match self.break_row_lines(key, lines) {
+            Ok(mut created) => Ok(created.pop().unwrap_or(key)),
+            Err(()) => Err(()),
+        }
+    }
+
+    /// Multi-line paste into a row, replacing `selection`. Returns the
+    /// row that should hold the caret afterwards (the last inserted row
+    /// the paste reached, or the row itself for single-line pastes).
+    /// `Err(())` on the inserted-line cap.
+    pub fn paste_into_row(
+        &mut self,
+        key: RowKey,
+        selection: std::ops::Range<usize>,
+        clipboard: &str,
+    ) -> Result<RowKey, ()> {
+        let text = self.row_text(key);
+        let snap = |offset: usize| {
+            let mut offset = offset.min(text.len());
+            while offset > 0 && !text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        let start = snap(selection.start);
+        let end = snap(selection.end.max(start));
+        let inserted = crate::widgets::text_area::sanitize_multi_line(clipboard);
+        let caret_byte = start + inserted.len();
+        let full = format!("{}{}{}", &text[..start], inserted, &text[end..]);
+        let focus_line = full[..caret_byte].matches('\n').count();
+        let lines: Vec<String> = full.split('\n').map(|l| l.to_string()).collect();
+        let created = self.break_row_lines(key, lines)?;
+        Ok(match focus_line {
+            0 => key,
+            line => created.get(line - 1).copied().unwrap_or(key),
+        })
+    }
+
+    /// Backspace at a row start: merge the row into the previous visible
+    /// row, caret at the junction. Returns the row to focus, or `None`
+    /// when the first row was removed. (Master `merge_up`.)
+    pub fn merge_up(&mut self, key: RowKey) -> Option<RowKey> {
+        let current = self.row_text(key);
+        let prev_key = self.prev_key(key)?;
+        let prev_text = self.row_text(prev_key);
+        let junction = prev_text.len();
+        let combined = format!("{prev_text}{current}");
+        if let Some(state) = self.row_contents.get_mut(&prev_key) {
+            *state = TextState::new(single_line(&combined));
+            state.move_to(junction);
+        }
+        self.remove_row_key(key);
+        self.sync_row(prev_key);
+        Some(prev_key)
+    }
+
+    /// Backspace at the start of the first row: an empty row vanishes.
+    /// Returns true when the row was removed. (Master `merge_up` tail.)
+    pub fn remove_first_row_if_empty(&mut self, key: RowKey) -> bool {
+        if self.prev_key(key).is_none() && self.row_text(key).is_empty() {
+            self.remove_row_key(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete at a row end: merge the next visible row into this one,
+    /// caret at the junction. Returns false when there is no next row.
+    /// (Master `merge_down`.)
+    pub fn merge_down(&mut self, key: RowKey) -> bool {
+        let Some(next_key) = self.next_key(key) else {
+            return false;
+        };
+        let current = self.row_text(key);
+        let junction = current.len();
+        let following = self.row_text(next_key);
+        let combined = format!("{current}{following}");
+        if let Some(state) = self.row_contents.get_mut(&key) {
+            *state = TextState::new(single_line(&combined));
+            state.move_to(junction);
+        }
+        self.remove_row_key(next_key);
+        self.sync_row(key);
+        true
     }
 
     /// Insert an inserted line at `pos` within an anchor (`anchor` clamped by
@@ -1201,5 +1341,90 @@ mod tests {
         state.spinner_frame = usize::MAX;
         state.advance_spinner();
         assert_eq!(state.spinner_frame, 0);
+    }
+
+    #[test]
+    fn split_row_at_caret_inserts_extra_after_base_row() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["abcd".to_string()];
+        tab.set_row_text(RowKey::Base(0), "abcd");
+        let new_key = tab
+            .split_row_at(RowKey::Base(0), 2)
+            .expect("split must succeed");
+        assert_eq!(new_key, RowKey::Extra { anchor: 1, id: 0 });
+        assert_eq!(tab.row_text(RowKey::Base(0)), "ab");
+        assert_eq!(tab.row_text(new_key), "cd");
+        assert_eq!(tab.line_overrides.get(&0).map(String::as_str), Some("ab"));
+        assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn split_at_end_creates_empty_extra_row() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["ab".to_string()];
+        tab.set_row_text(RowKey::Base(0), "ab");
+        let new_key = tab
+            .split_row_at(RowKey::Base(0), 2)
+            .expect("split must succeed");
+        assert_eq!(tab.row_text(RowKey::Base(0)), "ab");
+        assert_eq!(tab.row_text(new_key), "");
+    }
+
+    #[test]
+    fn merge_up_appends_to_previous_and_removes_row() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["one".to_string(), "two".to_string()];
+        tab.set_row_text(RowKey::Base(0), "one");
+        tab.set_row_text(RowKey::Base(1), "two");
+        let focus = tab.merge_up(RowKey::Base(1));
+        assert_eq!(focus, Some(RowKey::Base(0)));
+        assert_eq!(tab.row_text(RowKey::Base(0)), "onetwo");
+        assert!(!tab.row_contents.contains_key(&RowKey::Base(1)));
+        assert_eq!(
+            tab.row_contents.get(&RowKey::Base(0)).map(|s| s.cursor()),
+            Some(3)
+        );
+        assert_eq!(
+            tab.line_overrides.get(&0).map(String::as_str),
+            Some("onetwo")
+        );
+    }
+
+    #[test]
+    fn merge_down_pulls_next_row_up() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["one".to_string(), "two".to_string()];
+        tab.set_row_text(RowKey::Base(0), "one");
+        tab.set_row_text(RowKey::Base(1), "two");
+        assert!(tab.merge_down(RowKey::Base(0)));
+        assert_eq!(tab.row_text(RowKey::Base(0)), "onetwo");
+        assert!(!tab.row_contents.contains_key(&RowKey::Base(1)));
+        assert!(!tab.merge_down(RowKey::Base(0)));
+    }
+
+    #[test]
+    fn paste_into_row_splits_lines_and_focuses_last_inserted() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["hello world".to_string()];
+        tab.set_row_text(RowKey::Base(0), "hello world");
+        let focus = tab
+            .paste_into_row(RowKey::Base(0), 5..5, "a\nb\nc")
+            .expect("paste must succeed");
+        assert_eq!(tab.row_text(RowKey::Base(0)), "helloa");
+        assert_eq!(tab.row_text(RowKey::Extra { anchor: 1, id: 0 }), "b");
+        assert_eq!(tab.row_text(RowKey::Extra { anchor: 1, id: 1 }), "c world");
+        assert_eq!(focus, RowKey::Extra { anchor: 1, id: 1 });
+    }
+
+    #[test]
+    fn split_beyond_inserted_cap_is_rejected() {
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["x".to_string()];
+        for i in 0..crate::git::diff::MAX_DIFF_LINES {
+            tab.insert_extra_at(1, i, "y".to_string());
+        }
+        tab.set_row_text(RowKey::Base(0), "x");
+        assert!(tab.split_row_at(RowKey::Base(0), 1).is_err());
+        assert_eq!(tab.row_text(RowKey::Base(0)), "x");
     }
 }

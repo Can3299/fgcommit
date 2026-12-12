@@ -17,21 +17,23 @@ pub mod state;
 
 pub use state::{AppState, ToastKind};
 
-use crate::app::diff_view::{DiffViewItem, collapse_diff_lines, gap_count};
-use crate::app::state::{DiffTab, HistoricCommitView};
+use crate::app::diff_view::{
+    DiffViewItem, InlineItem, build_inline_items, collapse_diff_lines, inline_gap_range,
+};
+use crate::app::state::{DiffTab, HistoricCommitView, RowKey};
 use crate::git::{
     CommitDetails, DiffLine, DiffLineKind, FileStatus, HistoricFile, is_binary_diff,
     is_truncated_diff,
 };
 use crate::theme;
 use crate::widgets::text_area::TextAreaView;
-use crate::widgets::text_field::TextFieldView;
+use crate::widgets::text_field::{TextFieldEvent, TextFieldView};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Size, Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -175,26 +177,21 @@ where
 struct TabRefresh {
     path: PathBuf,
     old_path: Option<PathBuf>,
-    #[allow(dead_code)]
     needs_content: bool,
 }
 
-/// Which open tabs need a background diff refresh after a status load.
+/// Which open tabs need a background refresh after a status load.
 ///
-/// Tabs still loading their first diff are skipped (their in-flight task
-/// will finish). A manual refresh reloads every open tab; automatic
-/// polls reload only tabs whose on-disk fingerprint changed.
-///
-/// Milestone 2 adaptation: the master also required loaded file content
-/// (and reloaded content for clean tabs) because tabs were inline
-/// editors. Read-only tabs have no content yet, so selection keys on the
-/// loaded diff alone and refresh is diff-only; `needs_content` keeps the
-/// master's clean/dirty meaning for the Milestone 4 editor.
+/// Tabs still loading their first diff/content are skipped (their
+/// in-flight tasks will finish). Otherwise a manual refresh reloads
+/// every open tab, while automatic polls reload only tabs whose
+/// on-disk fingerprint changed, so unchanged tabs keep their expanded
+/// gaps and avoid wasted diff work. (Master logic, verbatim.)
 fn open_tab_refresh_paths(state: &AppState) -> Vec<TabRefresh> {
     state
         .tabs
         .iter()
-        .filter(|tab| tab.diff_loaded)
+        .filter(|tab| tab.diff_loaded && tab.content_loaded)
         .filter(|tab| state.force_tab_refresh || tab.disk_changed(&state.repo_path))
         .map(|tab| {
             let old_path = state
@@ -236,6 +233,13 @@ pub struct AppView {
     /// Pending/visible tooltip (raw GPUI has no tooltip element).
     tooltip: Option<TooltipData>,
     tooltip_shown: bool,
+    /// Per-row inline editors keyed by (tab path, row key). Entities
+    /// persist across re-renders so caret/focus/selection survive;
+    /// `DiffTab::row_contents` mirrors their text into the model.
+    row_editors: HashMap<(PathBuf, RowKey), Entity<TextFieldView>>,
+    /// Row editor to focus on the next render (focus needs a Window,
+    /// which event-time handlers do not have).
+    pending_focus: Option<Entity<TextFieldView>>,
     /// The 2-second polling loop; held so dropping it cannot cancel it.
     _poll_task: Option<Task<()>>,
 }
@@ -248,6 +252,31 @@ impl AppView {
         let body_input = cx.new(|cx| TextAreaView::new(cx, "Extended description (optional)..."));
         let stash_message_input = cx.new(|cx| TextFieldView::new(cx, "Message (optional)..."));
         let branch_name_input = cx.new(|cx| TextFieldView::new(cx, "New branch name..."));
+        // Standalone editors sync into the model on every edit (with a
+        // root re-render so dependent affordances such as the Commit
+        // button update immediately).
+        cx.observe(&title_input, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            view.state.commit_title = text;
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&body_input, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            view.state.commit_body = text;
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&stash_message_input, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            view.state.stash_message = text;
+        })
+        .detach();
+        cx.observe(&branch_name_input, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            view.state.new_branch_name = text;
+        })
+        .detach();
         let mut view = Self {
             state: AppState::new(repo_path),
             title_input,
@@ -258,6 +287,8 @@ impl AppView {
             stats_open: false,
             tooltip: None,
             tooltip_shown: false,
+            row_editors: HashMap::new(),
+            pending_focus: None,
             _poll_task: None,
         };
         view.refresh_status(cx, true);
@@ -433,12 +464,15 @@ impl AppView {
                         view.state.diff_cache.remove(&tab.path);
                         log::debug!("queueing diff refresh for {}", tab.path.display());
                     }
-                    let refreshes: Vec<(PathBuf, Option<PathBuf>)> = refresh
+                    let refreshes: Vec<(PathBuf, Option<PathBuf>, bool)> = refresh
                         .into_iter()
-                        .map(|tab| (tab.path, tab.old_path))
+                        .map(|tab| (tab.path, tab.old_path, tab.needs_content))
                         .collect();
-                    for (path, old_path) in refreshes {
-                        view.load_diff(path, old_path, cx);
+                    for (path, old_path, needs_content) in refreshes {
+                        view.load_diff(path.clone(), old_path, cx);
+                        if needs_content {
+                            view.load_content(path, cx);
+                        }
                     }
                     cx.notify();
                 }
@@ -531,20 +565,19 @@ impl AppView {
                 self.state
                     .diff_cache
                     .insert(path.to_path_buf(), lines.clone());
-                let repo_path = self.state.repo_path.clone();
                 if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
                     && let Some(tab) = self.state.tabs.get_mut(tab_index)
                 {
                     tab.diff_lines = lines;
                     tab.diff_loaded = true;
                     if tab.is_dirty() {
+                        // Never shift anchors under unsaved edits.
                         tab.stale_model = true;
+                    } else if tab.content_loaded && tab.content_error.is_none() {
+                        tab.rebuild_model();
                     }
-                    // Read-only tabs snapshot the fingerprint here (the
-                    // master snapshots on content load) so automatic
-                    // polls stay quiet while the file is unchanged.
-                    tab.snapshot_disk_state(&repo_path);
                 }
+                self.sync_row_editors(path, cx, false);
             }
             Err(message) => {
                 // Only surface the error when the tab is still open.
@@ -565,7 +598,73 @@ impl AppView {
         cx.notify();
     }
 
-    /// Open (or activate) the read-only diff tab for a changed file.
+    /// Load one file's workdir content on the background executor
+    /// (capped by `MAX_FILE_BYTES` in the git layer).
+    fn load_content(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let repo_path = self.state.repo_path.clone();
+        let msg_path = path.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::load_text_content(&repo_path, &path).map_err(|e| format!("{e:#}")),
+            move |view, result, cx| view.apply_content_loaded(&msg_path, result, cx),
+        );
+    }
+
+    fn apply_content_loaded(
+        &mut self,
+        path: &Path,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Path-based lookup: tab indexes may have shifted while loading.
+        let tab_index = self.state.find_tab(&path.to_path_buf());
+        let repo_path = self.state.repo_path.clone();
+        match result {
+            Ok(content) => {
+                if let Some(tab) = tab_index.and_then(|i| self.state.tabs.get_mut(i)) {
+                    if tab.is_dirty() {
+                        // A load queued while clean raced unsaved edits:
+                        // keep the editing base and flag the model stale
+                        // instead of shifting anchors under the user.
+                        if tab.diff_loaded {
+                            tab.stale_model = true;
+                        }
+                    } else {
+                        let (lines, final_newline) = crate::git::split_content_lines(&content);
+                        tab.base_lines = lines;
+                        tab.final_newline = final_newline;
+                        tab.content_loaded = true;
+                        tab.content_error = None;
+                        tab.snapshot_disk_state(&repo_path);
+                        if tab.diff_loaded {
+                            tab.rebuild_model();
+                        }
+                    }
+                }
+            }
+            Err(message) => {
+                // Expected read-only cases (binary, too large, unreadable)
+                // are explained by the tab status line, so keep them out
+                // of the global error banner. Dirty tabs keep their
+                // editing base; only flag staleness.
+                if let Some(tab) = tab_index.and_then(|i| self.state.tabs.get_mut(i)) {
+                    if tab.is_dirty() {
+                        if tab.diff_loaded {
+                            tab.stale_model = true;
+                        }
+                    } else {
+                        tab.content_loaded = true;
+                        tab.content_error = Some(message);
+                        tab.snapshot_disk_state(&repo_path);
+                    }
+                }
+            }
+        }
+        self.sync_row_editors(path, cx, false);
+        cx.notify();
+    }
+
+    /// Open (or activate) the diff tab for a changed file.
     fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
         self.state.show_working_copy();
         let file = match self.state.files.get(index) {
@@ -586,9 +685,12 @@ impl AppView {
         }
         self.state.tabs.push(tab);
         self.state.active_tab = Some(self.state.tabs.len().saturating_sub(1));
-        // Always (re)validate in the background so external edits cannot
-        // leave a stale diff on screen.
-        self.load_diff(path, old_path, cx);
+        // Always (re)validate diff and content in the background so an
+        // external edit cannot leave a stale tab on screen. The content
+        // task snapshots the disk fingerprint on arrival, which keeps
+        // later polls quiet when unchanged.
+        self.load_diff(path.clone(), old_path, cx);
+        self.load_content(path, cx);
         cx.notify();
     }
 
@@ -604,8 +706,13 @@ impl AppView {
     fn expand_all_gaps(&mut self, tab_index: usize, cx: &mut Context<Self>) {
         if let Some(tab) = self.state.tabs.get_mut(tab_index) {
             // Count gaps against a fully collapsed layout so already
-            // expanded gaps are included in the total.
-            let count = gap_count(&tab.diff_lines);
+            // expanded gaps are included in the total (master counts
+            // inline-editor gaps).
+            tab.expanded_gaps.clear();
+            let count = build_inline_items(tab)
+                .iter()
+                .filter(|i| matches!(i, InlineItem::Gap { .. }))
+                .count();
             tab.expanded_gaps = (0..count).collect();
         }
         cx.notify();
@@ -628,6 +735,9 @@ impl AppView {
 
     fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.state.tabs.len() {
+            let closed_path = self.state.tabs[index].path.clone();
+            self.row_editors.retain(|(p, _), _| p != &closed_path);
+            self.pending_focus = None;
             self.state.tabs.remove(index);
             self.state.active_tab = match self.state.active_tab {
                 Some(active) if active == index => {
@@ -973,6 +1083,8 @@ impl AppView {
                     state.files.clear();
                     state.tabs.clear();
                     state.active_tab = None;
+                    view.row_editors.clear();
+                    view.pending_focus = None;
                     state.diff_cache.clear();
                     state.history.clear();
                     state.history_cache.clear();
@@ -1782,6 +1894,397 @@ impl AppView {
         );
     }
 
+    // -- Inline row editors ---------------------------------------------------
+    //
+    // The entity registry below mirrors DiffTab::row_contents: each
+    // visible editable row owns a TextFieldView entity (created and
+    // subscribed once, then persistent across re-renders). Typing syncs
+    // entity -> model via observe; structural transitions (split/
+    // merge/paste/revert/save) write the model first, then force-sync
+    // muster states back into the entities and move GPUI focus.
+
+    /// Ensure editor entities exist for every row of `path`'s tab and
+    /// prune stale ones. With `force`, entity states are overwritten
+    /// from the model mirrors (caret included); otherwise existing
+    /// entities keep their live caret/selection untouched.
+    fn sync_row_editors(&mut self, path: &Path, cx: &mut Context<Self>, force: bool) {
+        let keys: Vec<RowKey> = match self.state.find_tab(&path.to_path_buf()) {
+            Some(tab_index) => match self.state.tabs.get(tab_index) {
+                Some(tab) => tab.row_contents.keys().copied().collect(),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        for key_ref in &keys {
+            let key = *key_ref;
+            let seed = self
+                .state
+                .find_tab(&path.to_path_buf())
+                .and_then(|i| self.state.tabs.get(i))
+                .and_then(|tab| tab.row_contents.get(&key).cloned());
+            let Some(seed) = seed else { continue };
+            let map_key = (path.to_path_buf(), key);
+            let entity = match self.row_editors.get(&map_key) {
+                Some(existing) => {
+                    if force {
+                        existing.update(cx, |input, cx| input.replace_state(seed, cx));
+                    }
+                    existing.clone()
+                }
+                None => {
+                    let created = cx.new(TextFieldView::new_inline_row);
+                    created.update(cx, |input, cx| input.replace_state(seed, cx));
+                    let event_path = path.to_path_buf();
+                    cx.subscribe(&created, move |view, _emitter, event, cx| {
+                        view.on_row_editor_event(event_path.clone(), key, event, cx);
+                    })
+                    .detach();
+                    let obs_path = path.to_path_buf();
+                    let obs_key = key;
+                    cx.observe(&created, move |view, emitter, cx| {
+                        let text = emitter.read(cx).state().text().to_string();
+                        view.sync_row_from_entity(&obs_path, obs_key, text, emitter, cx);
+                    })
+                    .detach();
+                    self.row_editors.insert(map_key, created.clone());
+                    created
+                }
+            };
+            let _ = entity;
+        }
+        let valid: HashSet<RowKey> = keys.iter().copied().collect();
+        self.row_editors
+            .retain(|(p, k), _| p != path || valid.contains(k));
+    }
+
+    /// Entity edit -> model sync (observe handler). While busy, the
+    /// edit is rolled back to the mirror (master froze RowAction
+    /// during background tasks so a save snapshot cannot race typing).
+    fn sync_row_from_entity(
+        &mut self,
+        path: &Path,
+        key: RowKey,
+        text: String,
+        emitter: Entity<TextFieldView>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            let mirror = self
+                .state
+                .find_tab(&path.to_path_buf())
+                .and_then(|i| self.state.tabs.get(i))
+                .and_then(|tab| tab.row_contents.get(&key).cloned());
+            if let Some(mirror) = mirror {
+                emitter.update(cx, |input, cx| input.replace_state(mirror, cx));
+            }
+            return;
+        }
+        if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+            && let Some(tab) = self.state.tabs.get_mut(tab_index)
+            && tab.row_contents.contains_key(&key)
+        {
+            tab.set_row_text(key, &text);
+            tab.sync_row(key);
+        }
+        cx.notify();
+    }
+
+    fn request_row_focus(&mut self, path: &Path, key: RowKey) {
+        if let Some(entity) = self.row_editors.get(&(path.to_path_buf(), key)) {
+            self.pending_focus = Some(entity.clone());
+        }
+    }
+
+    /// Structural row events from a row editor (master RowAction
+    /// Enter/Backspace-at-start/Delete-at-end/paste branches, plus
+    /// Up/Down focus movement across rows).
+    fn on_row_editor_event(
+        &mut self,
+        path: PathBuf,
+        key: RowKey,
+        event: &TextFieldEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            return;
+        }
+        let Some(tab_index) = self.state.find_tab(&path) else {
+            return;
+        };
+        let editable = self
+            .state
+            .tabs
+            .get(tab_index)
+            .is_some_and(|tab| tab.can_edit_inline() && tab.row_contents.contains_key(&key));
+        if !editable {
+            return;
+        }
+        // Snapshot the live caret/column from the emitting entity.
+        let live = self
+            .row_editors
+            .get(&(path.clone(), key))
+            .map(|entity| entity.read(cx).state().clone());
+        let tab_path = path.clone();
+        match event {
+            TextFieldEvent::EnterPressed => {
+                let caret = live.as_ref().map_or(0, |s| s.cursor());
+                let result = self
+                    .state
+                    .tabs
+                    .get_mut(tab_index)
+                    .and_then(|tab| tab.split_row_at(key, caret).ok());
+                match result {
+                    Some(new_key) => {
+                        self.sync_row_editors(&tab_path, cx, true);
+                        self.request_row_focus(&tab_path, new_key);
+                    }
+                    None => self.rollback_row_break(&tab_path, cx),
+                }
+            }
+            TextFieldEvent::BackspaceAtStart => {
+                let next_before = self
+                    .state
+                    .tabs
+                    .get(tab_index)
+                    .and_then(|tab| tab.next_key(key));
+                let merged = self
+                    .state
+                    .tabs
+                    .get_mut(tab_index)
+                    .and_then(|tab| tab.merge_up(key));
+                match merged {
+                    Some(prev_key) => {
+                        self.sync_row_editors(&tab_path, cx, true);
+                        self.request_row_focus(&tab_path, prev_key);
+                    }
+                    None => {
+                        let removed = self
+                            .state
+                            .tabs
+                            .get_mut(tab_index)
+                            .is_some_and(|tab| tab.remove_first_row_if_empty(key));
+                        if removed {
+                            self.sync_row_editors(&tab_path, cx, false);
+                            if let Some(next) = next_before {
+                                self.request_row_focus(&tab_path, next);
+                            }
+                        }
+                    }
+                }
+            }
+            TextFieldEvent::DeleteAtEnd => {
+                let merged = self
+                    .state
+                    .tabs
+                    .get_mut(tab_index)
+                    .is_some_and(|tab| tab.merge_down(key));
+                if merged {
+                    self.sync_row_editors(&tab_path, cx, true);
+                    self.request_row_focus(&tab_path, key);
+                }
+            }
+            TextFieldEvent::MoveUp | TextFieldEvent::MoveDown => {
+                let down = matches!(event, TextFieldEvent::MoveDown);
+                let target = self.state.tabs.get(tab_index).and_then(|tab| {
+                    if down {
+                        tab.next_key(key)
+                    } else {
+                        tab.prev_key(key)
+                    }
+                });
+                if let Some(target) = target {
+                    let column = live.as_ref().map_or(0, |s| s.caret_grapheme_index());
+                    if let Some(entity) = self.row_editors.get(&(tab_path.clone(), target)).cloned()
+                    {
+                        let mirror = self
+                            .state
+                            .tabs
+                            .get(tab_index)
+                            .and_then(|tab| tab.row_contents.get(&target).cloned());
+                        if let Some(mut mirror) = mirror {
+                            let offset = mirror.offset_at_grapheme(column);
+                            mirror.move_to(offset);
+                            entity.update(cx, |input, cx| input.replace_state(mirror, cx));
+                        }
+                    }
+                    self.request_row_focus(&tab_path, target);
+                }
+            }
+            TextFieldEvent::Paste(text) => {
+                let selection = live.as_ref().map_or(0..0, |s| s.selection_range());
+                let result = self
+                    .state
+                    .tabs
+                    .get_mut(tab_index)
+                    .and_then(|tab| tab.paste_into_row(key, selection, text).ok());
+                match result {
+                    Some(focus_key) => {
+                        self.sync_row_editors(&tab_path, cx, true);
+                        // Caret lands at the end of the inserted text in
+                        // its row (master paste caret, approximated).
+                        if let Some(entity) = self
+                            .row_editors
+                            .get(&(tab_path.clone(), focus_key))
+                            .cloned()
+                        {
+                            entity.update(cx, |input, cx| {
+                                let end = input.state().text().len();
+                                let mut state = input.state().clone();
+                                state.move_to(end);
+                                input.replace_state(state, cx);
+                            });
+                        }
+                        self.request_row_focus(&tab_path, focus_key);
+                    }
+                    None => self.rollback_row_break(&tab_path, cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cap rollback after an over-limit split/paste (master
+    /// `build_contents` rollback + error toast).
+    fn rollback_row_break(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+            && let Some(tab) = self.state.tabs.get_mut(tab_index)
+        {
+            tab.build_contents();
+        }
+        self.sync_row_editors(path, cx, true);
+        self.show_error("Too many inserted lines.".to_string(), cx);
+    }
+
+    /// Toolbar "+ Add line" at the end of the file (master
+    /// `InlineAddLine(tab_index, base_lines.len())`).
+    fn add_line_pressed(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let (path, new_key) = {
+            let Some(tab) = self.state.tabs.get(tab_index) else {
+                return;
+            };
+            if !tab.can_edit_inline() {
+                return;
+            }
+            if tab.inserted_line_count() >= crate::git::diff::MAX_DIFF_LINES {
+                self.show_error("Too many inserted lines.".to_string(), cx);
+                return;
+            }
+            (tab.path.clone(), tab.base_lines.len())
+        };
+        let anchor = new_key;
+        let Some(tab) = self.state.tabs.get_mut(tab_index) else {
+            return;
+        };
+        let pos = tab.inserted_before.get(&anchor).map_or(0, Vec::len);
+        let id = tab.insert_extra_at(anchor, pos, String::new());
+        let new_key = RowKey::Extra { anchor, id };
+        self.sync_row_editors(&path, cx, false);
+        self.request_row_focus(&path, new_key);
+        cx.notify();
+    }
+
+    /// Revert unsaved inline edits (master `RevertTabEdits`).
+    fn revert_tab_edits(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        let path = match self.state.tabs.get_mut(tab_index) {
+            Some(tab) => {
+                tab.clear_edits();
+                tab.path.clone()
+            }
+            None => return,
+        };
+        self.sync_row_editors(&path, cx, true);
+        self.show_success("Inline edits reverted.".to_string(), cx);
+    }
+
+    /// Save the inline-edited tab (master `SaveTab`): renders the full
+    /// file through `git::render_inline_save` and writes it via
+    /// `git::save_file_content` on the background executor. Gated by
+    /// `can_edit_inline()` + dirty so an incomplete model can never
+    /// drop lines.
+    fn save_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let (path, content) = match self.state.tabs.get(tab_index) {
+            Some(tab) if tab.can_edit_inline() && tab.is_dirty() => {
+                let inserted: HashMap<usize, Vec<String>> = tab
+                    .inserted_before
+                    .iter()
+                    .map(|(anchor, extras)| {
+                        (*anchor, extras.iter().map(|e| e.text.clone()).collect())
+                    })
+                    .collect();
+                (
+                    tab.path.clone(),
+                    crate::git::render_inline_save(
+                        &tab.base_lines,
+                        &tab.line_overrides,
+                        &tab.deleted_lines,
+                        &inserted,
+                        tab.final_newline,
+                    ),
+                )
+            }
+            _ => return,
+        };
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_path = path.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                crate::git::save_file_content(&repo, &path, &content)
+                    .map(|()| content)
+                    .map_err(|e| format!("{e:#}"))
+            },
+            |view, result, cx| view.apply_save_finished(msg_path, result, cx),
+        );
+    }
+
+    fn apply_save_finished(
+        &mut self,
+        path: PathBuf,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(saved) => {
+                let tab_open = self.state.find_tab(&path).is_some();
+                let repo_path = self.state.repo_path.clone();
+                if let Some(tab_index) = self.state.find_tab(&path)
+                    && let Some(tab) = self.state.tabs.get_mut(tab_index)
+                {
+                    let (lines, final_newline) = crate::git::split_content_lines(&saved);
+                    tab.base_lines = lines;
+                    tab.final_newline = final_newline;
+                    tab.clear_edits();
+                    tab.snapshot_disk_state(&repo_path);
+                }
+                self.state.diff_cache.remove(&path);
+                self.sync_row_editors(&path, cx, true);
+                if tab_open {
+                    self.show_success("File saved.".to_string(), cx);
+                }
+                let old_path = self
+                    .state
+                    .files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .and_then(|file| file.old_path())
+                    .map(|p| p.to_path_buf());
+                self.refresh_status(cx, false);
+                self.load_diff(path, old_path, cx);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
     fn on_open_clicked(
         &mut self,
         _event: &MouseDownEvent,
@@ -2135,21 +2638,119 @@ where
 /// Status text for a read-only working-copy tab (master `status_line`,
 /// minus the Milestone 4 content/editing states).
 fn working_status_text(tab: &DiffTab) -> String {
+    // Master `status_line` branches (Milestone 4 restores the content
+    // states the read-only Milestone 2 version collapsed).
     if tab.stale_model {
-        "Diff outdated — reopen the file to refresh.".to_string()
+        "Diff outdated — save or discard to refresh.".to_string()
     } else if tab.is_dirty() {
         "Modified — unsaved.".to_string()
-    } else if !tab.diff_loaded {
-        "Loading diff...".to_string()
-    } else if tab.diff_lines.is_empty() {
-        "No textual diff for this file.".to_string()
-    } else if is_truncated_diff(&tab.diff_lines) {
-        "Diff too large — opened read-only to protect the file.".to_string()
-    } else if is_binary_diff(&tab.diff_lines) {
-        "Binary file — opened read-only.".to_string()
+    } else if !tab.content_loaded {
+        "Loading file...".to_string()
+    } else if let Some(err) = &tab.content_error {
+        err.clone()
+    } else if !tab.can_edit_inline() {
+        if tab.diff_lines.is_empty() {
+            "No textual diff for this file.".to_string()
+        } else if is_truncated_diff(&tab.diff_lines) {
+            "Diff too large — opened read-only to protect the file.".to_string()
+        } else if is_binary_diff(&tab.diff_lines) {
+            "Binary file — opened read-only.".to_string()
+        } else {
+            "Opened read-only.".to_string()
+        }
     } else {
-        format!("{} diff line(s).", tab.diff_lines.len())
+        format!("{} line(s).", tab.base_lines.len())
     }
+}
+
+/// Read-only hunk header anchor row (master `hunk_anchor_row`).
+fn hunk_anchor_row(line: &DiffLine) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(theme::RADIUS_DIFF_ROW))
+        .bg(theme::hunk_background())
+        .child(
+            div()
+                .w(px(34.))
+                .text_color(theme::text_muted())
+                .text_size(px(theme::TEXT_SIZE_BADGE))
+                .child("     ".to_string()),
+        )
+        .child(
+            div()
+                .w(px(34.))
+                .text_color(theme::text_muted())
+                .text_size(px(theme::TEXT_SIZE_BADGE))
+                .child("     ".to_string()),
+        )
+        .child(
+            div()
+                .w(px(14.))
+                .text_center()
+                .text_color(theme::status_color(crate::git::FileChangeKind::Renamed))
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child("═"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(theme::text_muted())
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child(line.content.clone()),
+        )
+        .into_any_element()
+}
+
+/// Read-only removed anchor row (master `removed_anchor_row`).
+fn removed_anchor_row(line: &DiffLine) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(theme::RADIUS_DIFF_ROW))
+        .bg(theme::removed_background())
+        .child(
+            div()
+                .w(px(34.))
+                .text_color(theme::text_muted())
+                .text_size(px(theme::TEXT_SIZE_BADGE))
+                .child(gutter_no(line.old_lineno)),
+        )
+        .child(
+            div()
+                .w(px(34.))
+                .text_color(theme::text_muted())
+                .text_size(px(theme::TEXT_SIZE_BADGE))
+                .child("    ".to_string()),
+        )
+        .child(
+            div()
+                .w(px(14.))
+                .text_center()
+                .text_color(theme::status_color(crate::git::FileChangeKind::Deleted))
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child("-"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(theme::text_primary())
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child(line.content.clone()),
+        )
+        .into_any_element()
 }
 
 impl AppView {
@@ -3097,6 +3698,123 @@ impl AppView {
         bar.into_any_element()
     }
 
+    /// Editable (or read-only fallback) base-file row.
+    fn render_file_row(&self, tab: &DiffTab, base_idx: usize) -> AnyElement {
+        let key = RowKey::Base(base_idx);
+        let added = tab.added_lines.contains(&base_idx);
+        let edited = tab.line_overrides.contains_key(&base_idx);
+        let sign_color = if edited {
+            theme::accent()
+        } else if added {
+            theme::status_color(crate::git::FileChangeKind::Added)
+        } else {
+            theme::text_muted()
+        };
+        let old_no = tab.old_linenos.get(base_idx).copied().flatten();
+        let new_no = u32::try_from(base_idx.saturating_add(1)).ok();
+        let editor_cell = match self.row_editors.get(&(tab.path.clone(), key)) {
+            Some(entity) => div()
+                .flex_1()
+                .min_w_0()
+                .child(entity.clone())
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .text_color(theme::text_primary())
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child(tab.row_text(key))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .px_2()
+            .py(px(2.))
+            .rounded(px(theme::RADIUS_DIFF_ROW))
+            .when(added, |this| this.bg(theme::added_background()))
+            .child(
+                div()
+                    .w(px(34.))
+                    .text_color(theme::text_muted())
+                    .text_size(px(theme::TEXT_SIZE_BADGE))
+                    .child(gutter_no(old_no)),
+            )
+            .child(
+                div()
+                    .w(px(34.))
+                    .text_color(theme::text_muted())
+                    .text_size(px(theme::TEXT_SIZE_BADGE))
+                    .child(gutter_no(new_no)),
+            )
+            .child(
+                div()
+                    .w(px(14.))
+                    .text_center()
+                    .text_color(sign_color)
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .child(if added { "+" } else { " " }.to_string()),
+            )
+            .child(editor_cell)
+            .into_any_element()
+    }
+
+    /// Editable (or read-only fallback) inserted row.
+    fn render_extra_row(&self, tab: &DiffTab, anchor: usize, id: u32) -> AnyElement {
+        let key = RowKey::Extra { anchor, id };
+        let editor_cell = match self.row_editors.get(&(tab.path.clone(), key)) {
+            Some(entity) => div()
+                .flex_1()
+                .min_w_0()
+                .child(entity.clone())
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .text_color(theme::text_primary())
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child(tab.row_text(key))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .px_2()
+            .py(px(2.))
+            .rounded(px(theme::RADIUS_DIFF_ROW))
+            .bg(theme::added_background())
+            .child(
+                div()
+                    .w(px(34.))
+                    .text_color(theme::text_muted())
+                    .text_size(px(theme::TEXT_SIZE_BADGE))
+                    .child("    ".to_string()),
+            )
+            .child(
+                div()
+                    .w(px(34.))
+                    .text_color(theme::text_muted())
+                    .text_size(px(theme::TEXT_SIZE_BADGE))
+                    .child(" +++".to_string()),
+            )
+            .child(
+                div()
+                    .w(px(14.))
+                    .text_center()
+                    .text_color(theme::status_color(crate::git::FileChangeKind::Added))
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .child("+"),
+            )
+            .child(editor_cell)
+            .into_any_element()
+    }
+
     fn render_working_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.state.active_tab;
         let tab = active.and_then(|i| self.state.tabs.get(i));
@@ -3131,11 +3849,18 @@ impl AppView {
         let staged = entry.is_some_and(|f| f.staged);
         let unstaged = entry.is_some_and(|f| f.unstaged);
         let discard_armed = self.state.pending_discard.as_ref() == Some(&tab.path);
-        let items = collapse_diff_lines(&tab.diff_lines, &tab.expanded_gaps);
-        let all_expanded = !items
+        let inline_items = build_inline_items(tab);
+        let all_expanded = !inline_items
             .iter()
-            .any(|item| matches!(item, DiffViewItem::Gap { .. }));
-        let collapsible_gaps = gap_count(&tab.diff_lines);
+            .any(|item| matches!(item, InlineItem::Gap { .. }));
+        // Collapsible total in the inline layout: gaps still collapsed
+        // in this layout plus the ones already expanded (their indexes
+        // stay in `expanded_gaps`), so Collapse all stays reachable.
+        let collapsible_gaps = inline_items
+            .iter()
+            .filter(|i| matches!(i, InlineItem::Gap { .. }))
+            .count()
+            + tab.expanded_gaps.len();
         let expand_enabled = !self.state.busy && collapsible_gaps > 0;
         let expand_label = if all_expanded {
             "Collapse all"
@@ -3233,17 +3958,89 @@ impl AppView {
             },
             cx,
         );
+        let save_enabled = tab.can_edit_inline() && dirty && !busy;
+        let save_tip = if !tab.can_edit_inline() {
+            "Saving unavailable for this file"
+        } else if dirty {
+            "Save"
+        } else {
+            "No unsaved edits"
+        };
         let save_btn = self.with_tooltip(
-            icon_btn("\u{2193}", theme::disabled_surface(), theme::text_muted()).into_any_element(),
-            "Saving unavailable for this file",
+            icon_btn(
+                "\u{2193}",
+                if save_enabled {
+                    theme::accent()
+                } else {
+                    theme::disabled_surface()
+                },
+                if save_enabled {
+                    theme::text_on_accent()
+                } else {
+                    theme::text_muted()
+                },
+            )
+            .when(save_enabled, |this| {
+                this.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                        view.save_tab(tab_index, cx);
+                    }),
+                )
+            })
+            .into_any_element(),
+            save_tip,
             cx,
         );
 
-        let rows = diff_row_elements(&tab.diff_lines, &tab.expanded_gaps, |gap_index| {
+        let loaded_both = tab.diff_loaded && tab.content_loaded;
+        let can_edit = tab.can_edit_inline();
+        let use_inline = loaded_both
+            && tab.content_error.is_none()
+            && !(tab.diff_lines.is_empty() && tab.base_lines.is_empty() && !can_edit);
+        let make_gap = |gap_index: usize| {
             entity_handler(entity_for_gap.clone(), move |view, _ev, _w, cx| {
                 view.toggle_diff_gap(tab_index, gap_index, cx);
             })
-        });
+        };
+        let rows: Vec<AnyElement> = if use_inline {
+            let mut inline_rows: Vec<AnyElement> = Vec::new();
+            for item in inline_items {
+                match item {
+                    InlineItem::Hunk { anchor, pos } => {
+                        if let Some(line) = tab.hunks_before.get(&anchor).and_then(|v| v.get(pos)) {
+                            inline_rows.push(hunk_anchor_row(line));
+                        }
+                    }
+                    InlineItem::Removed { anchor, pos } => {
+                        if let Some(line) = tab.removed_before.get(&anchor).and_then(|v| v.get(pos))
+                        {
+                            inline_rows.push(removed_anchor_row(line));
+                        }
+                    }
+                    InlineItem::File { base_idx } => {
+                        inline_rows.push(self.render_file_row(tab, base_idx));
+                    }
+                    InlineItem::Extra { anchor, id } => {
+                        inline_rows.push(self.render_extra_row(tab, anchor, id));
+                    }
+                    InlineItem::Gap { gap_index, hidden } => {
+                        let (os, oe, ns, ne) = inline_gap_range(tab, &hidden);
+                        inline_rows.push(gap_row_element(
+                            hidden.len(),
+                            os,
+                            oe,
+                            ns,
+                            ne,
+                            make_gap(gap_index),
+                        ));
+                    }
+                }
+            }
+            inline_rows
+        } else {
+            diff_row_elements(&tab.diff_lines, &tab.expanded_gaps, make_gap)
+        };
 
         let mut body = div()
             .flex()
@@ -3314,31 +4111,104 @@ impl AppView {
                     .child(discard_btn)
                     .child(save_btn),
             )
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_SIZE_BUTTON))
-                    .text_color(theme::text_muted())
-                    .child(working_status_text(tab)),
-            );
+            .child({
+                let mut status_row = div().flex().flex_row().items_center().gap_1().child(
+                    div()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::text_muted())
+                        .child(working_status_text(tab)),
+                );
+                if dirty && !busy {
+                    status_row = status_row.child(
+                        div()
+                            .id("revert-edits")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_BUTTON))
+                            .bg(theme::soft_button_color(false, false, false))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(theme::text_primary())
+                            .text_size(px(theme::TEXT_SIZE_BUTTON))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                    view.revert_tab_edits(tab_index, cx);
+                                }),
+                            )
+                            .child("Revert edits"),
+                    );
+                }
+                status_row
+            });
 
-        if !tab.diff_loaded {
+        if !loaded_both {
             body = body.child(
                 div()
                     .text_size(px(theme::TEXT_SIZE_BODY))
                     .text_color(theme::text_muted())
                     .child("Loading diff..."),
             );
+        } else if let Some(err) = &tab.content_error {
+            body = body
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SIZE_BODY))
+                        .text_color(theme::text_muted())
+                        .child(format!("Cannot edit: {err}")),
+                )
+                .child(
+                    div()
+                        .id("working-diff-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .children(rows),
+                );
+        } else if tab.diff_lines.is_empty() && tab.base_lines.is_empty() && !can_edit {
+            body = body.child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child("No textual diff for this file."),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .id("working-diff-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .children(rows),
+            );
+            if can_edit && !busy {
+                body = body.child(
+                    div()
+                        .id("inline-add-line")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::soft_button_color(false, false, false))
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(theme::text_primary())
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                view.add_line_pressed(tab_index, cx);
+                            }),
+                        )
+                        .child("+ Add line"),
+                );
+            }
         }
-        body = body.child(
-            div()
-                .id("working-diff-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_scroll()
-                .children(rows),
-        );
 
         div()
             .flex()
@@ -4185,11 +5055,14 @@ impl Render for AppView {
         }
         let stash_text = self.stash_message_input.read(cx).state().text().to_string();
         if self.state.stash_message != stash_text {
-            self.state.stash_message = stash_text;
+            self.state.set_stash_message(stash_text);
         }
         let branch_text = self.branch_name_input.read(cx).state().text().to_string();
         if self.state.new_branch_name != branch_text {
             self.state.new_branch_name = branch_text;
+        }
+        if let Some(entity) = self.pending_focus.take() {
+            window.focus(&entity.focus_handle(cx), cx);
         }
         let working = self.state.working_visible;
         let spinner = spinner_glyph(self.state.spinner_frame);
@@ -4450,6 +5323,7 @@ mod tests {
     fn loaded_tab(repo: &std::path::Path, name: &str) -> DiffTab {
         let mut tab = DiffTab::new(PathBuf::from(name));
         tab.diff_loaded = true;
+        tab.content_loaded = true;
         tab.base_lines = vec!["one".to_string()];
         tab.snapshot_disk_state(repo);
         tab
@@ -4472,7 +5346,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_clean_tab_reloads_diff() {
+    fn changed_clean_tab_reloads_diff_and_content() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         std::fs::write(dir.path().join("demo.txt"), "one\n").expect("write must work");
         let mut state = AppState::new(dir.path().to_path_buf());
@@ -4483,7 +5357,7 @@ mod tests {
         assert_eq!(refresh[0].path, PathBuf::from("demo.txt"));
         assert!(
             refresh[0].needs_content,
-            "clean tab keeps the master clean meaning for Milestone 4"
+            "clean tab reloads diff and content"
         );
     }
 

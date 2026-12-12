@@ -6,11 +6,6 @@
 //! text sizes collect the constants the views applied inline so styling
 //! stays in one place instead of being repeated at call sites.
 
-// A few tokens serve controls that land in Milestone 3 (split-button
-// toggle idle color, context-menu surface/divider, close-button hover);
-// they remain part of the ported token set meanwhile.
-#![allow(dead_code)]
-
 use crate::app::state::ToastKind;
 use crate::git::FileChangeKind;
 use gpui::Rgba;
@@ -232,6 +227,7 @@ pub fn tab_active_color() -> Rgba {
 }
 
 /// Small close-button tint while hovered or pressed.
+#[allow(dead_code)] // hover styling for tab-close lands with polish work
 pub fn close_button_hover() -> Rgba {
     rgb(1.0, 0.50, 0.52)
 }
@@ -287,12 +283,19 @@ pub const RADIUS_ICON_BUTTON: f32 = 6.0;
 /// Corner radius of diff rows.
 pub const RADIUS_DIFF_ROW: f32 = 4.0;
 
+// The spacing scale below mirrors GPUI's built-in spacing helpers
+// (gap_1/p_2/p_3...) that current views use; the tokens stay as the
+// canonical scale for explicit-pixel call sites.
+#[allow(dead_code)]
 /// Smallest padding/gap step.
 pub const SPACE_XS: f32 = 4.0;
+#[allow(dead_code)]
 /// Standard padding/gap step.
 pub const SPACE_SM: f32 = 8.0;
+#[allow(dead_code)]
 /// Large padding/gap step.
 pub const SPACE_MD: f32 = 12.0;
+#[allow(dead_code)]
 /// Panel padding step.
 pub const SPACE_LG: f32 = 16.0;
 /// Card content padding used by the commit/diff cards.

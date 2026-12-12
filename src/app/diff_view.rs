@@ -114,18 +114,137 @@ fn hidden_line_range(hidden: &[DiffLine]) -> (Option<u32>, Option<u32>, Option<u
     (old_start, old_end, new_start, new_end)
 }
 
-/// Number of collapsible gaps in `lines` when every gap is collapsed.
-pub fn gap_count(lines: &[DiffLine]) -> usize {
-    collapse_diff_lines(lines, &HashSet::new())
-        .iter()
-        .filter(|item| matches!(item, DiffViewItem::Gap { .. }))
-        .count()
+/// One rendered row of the inline working-copy editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineItem {
+    /// Read-only hunk header anchored before a base position.
+    Hunk { anchor: usize, pos: usize },
+    /// Read-only removed line anchored before a base position.
+    Removed { anchor: usize, pos: usize },
+    /// Editable base-file line.
+    File { base_idx: usize },
+    /// Editable inserted line anchored before a base position.
+    Extra { anchor: usize, id: u32 },
+    /// Collapsed run of unchanged context lines (hidden base indexes).
+    Gap {
+        gap_index: usize,
+        hidden: Vec<usize>,
+    },
+}
+
+/// Lay out the tab model into render rows with collapsible context gaps.
+///
+/// Context lines collapse exactly like the historic view; added, edited
+/// and inserted lines always stay visible, while absorbed (merged away)
+/// lines are hidden. Gaps are numbered in order so `expanded_gaps`
+/// toggles stay stable. (Master `build_inline_items`, verbatim logic.)
+pub fn build_inline_items(tab: &crate::app::state::DiffTab) -> Vec<InlineItem> {
+    let mut items = Vec::new();
+    let mut gap_index = 0usize;
+    let mut run: Vec<usize> = Vec::new();
+    let base_len = tab.base_lines.len();
+
+    let flush_run = |run: &mut Vec<usize>, items: &mut Vec<InlineItem>, gap_index: &mut usize| {
+        if run.len() <= COLLAPSE_THRESHOLD {
+            items.extend(run.drain(..).map(|base_idx| InlineItem::File { base_idx }));
+        } else if tab.expanded_gaps.contains(gap_index) {
+            items.extend(run.drain(..).map(|base_idx| InlineItem::File { base_idx }));
+            *gap_index += 1;
+        } else {
+            let edge = VISIBLE_EDGE_LINES.min(run.len());
+            items.extend(
+                run.drain(..edge)
+                    .map(|base_idx| InlineItem::File { base_idx }),
+            );
+            let hidden: Vec<usize> = run.drain(..run.len().saturating_sub(edge)).collect();
+            items.push(InlineItem::Gap {
+                gap_index: *gap_index,
+                hidden,
+            });
+            *gap_index += 1;
+            items.extend(run.drain(..).map(|base_idx| InlineItem::File { base_idx }));
+        }
+    };
+
+    // Whether a base line hides inside a collapsed gap.
+    let collapsible = |base_idx: usize| -> bool {
+        !tab.deleted_lines.contains(&base_idx)
+            && !tab.added_lines.contains(&base_idx)
+            && !tab.line_overrides.contains_key(&base_idx)
+            && !tab.inserted_before.contains_key(&base_idx)
+    };
+
+    for anchor in 0..=base_len {
+        let absorbed = anchor < base_len && tab.deleted_lines.contains(&anchor);
+        let has_anchors = tab.hunks_before.contains_key(&anchor)
+            || tab.removed_before.contains_key(&anchor)
+            || tab.inserted_before.contains_key(&anchor);
+        let file_breaks = anchor < base_len && !absorbed && !collapsible(anchor);
+        if has_anchors || file_breaks {
+            flush_run(&mut run, &mut items, &mut gap_index);
+            if let Some(hunks) = tab.hunks_before.get(&anchor) {
+                for (pos, _) in hunks.iter().enumerate() {
+                    items.push(InlineItem::Hunk { anchor, pos });
+                }
+            }
+            if let Some(removed) = tab.removed_before.get(&anchor) {
+                for (pos, _) in removed.iter().enumerate() {
+                    items.push(InlineItem::Removed { anchor, pos });
+                }
+            }
+            if let Some(extras) = tab.inserted_before.get(&anchor) {
+                for extra in extras {
+                    items.push(InlineItem::Extra {
+                        anchor,
+                        id: extra.id,
+                    });
+                }
+            }
+            if anchor < base_len && !absorbed {
+                items.push(InlineItem::File { base_idx: anchor });
+            }
+        } else if anchor < base_len && !absorbed {
+            run.push(anchor);
+        }
+    }
+    flush_run(&mut run, &mut items, &mut gap_index);
+    items
+}
+
+/// Old/new line numbers bounding hidden base lines (both ends inclusive).
+pub fn inline_gap_range(
+    tab: &crate::app::state::DiffTab,
+    hidden: &[usize],
+) -> (Option<u32>, Option<u32>, Option<u32>, Option<u32>) {
+    let mut old_start = None;
+    let mut old_end = None;
+    let mut new_start = None;
+    let mut new_end = None;
+    for base_idx in hidden {
+        let new_no = u32::try_from(base_idx.saturating_add(1)).ok();
+        if new_start.is_none() {
+            new_start = new_no;
+        }
+        new_end = new_no;
+        let old_no = tab.old_linenos.get(*base_idx).copied().flatten();
+        if old_start.is_none() {
+            old_start = old_no;
+        }
+        if old_no.is_some() {
+            old_end = old_no;
+        }
+    }
+    (old_start, old_end, new_start, new_end)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COLLAPSE_THRESHOLD, DiffViewItem, VISIBLE_EDGE_LINES, collapse_diff_lines};
-    use crate::git::{DiffLine, DiffLineKind};
+    use super::{
+        COLLAPSE_THRESHOLD, DiffViewItem, InlineItem, VISIBLE_EDGE_LINES, build_inline_items,
+        collapse_diff_lines,
+    };
+    use crate::app::state::DiffTab;
+    use crate::git::{DiffLine, DiffLineKind, build_inline_model};
     use std::collections::HashSet;
 
     fn context_line(n: u32) -> DiffLine {
@@ -192,6 +311,67 @@ mod tests {
             .count();
         assert_eq!(line_count, lines.len());
         assert!(items.iter().all(|i| matches!(i, DiffViewItem::Line(_))));
+    }
+
+    fn inline_tab(base_len: usize, diff: Vec<DiffLine>) -> DiffTab {
+        let mut tab = DiffTab::new(std::path::PathBuf::from("demo.txt"));
+        tab.base_lines = (1..=base_len).map(|n| format!("line {n}")).collect();
+        tab.final_newline = true;
+        tab.content_loaded = true;
+        tab.diff_lines = diff;
+        tab.diff_loaded = true;
+        let model = build_inline_model(&tab.diff_lines, base_len);
+        tab.added_lines = model.added_lines;
+        tab.old_linenos = model.old_linenos;
+        tab.removed_before = model.removed_before;
+        tab.hunks_before = model.hunks_before;
+        tab
+    }
+
+    #[test]
+    fn inline_long_context_collapses_with_edges() {
+        let base = 20usize;
+        let diff: Vec<DiffLine> = (1..=20).map(|n| context_line(n as u32)).collect();
+        let tab = inline_tab(base, diff);
+        let items = build_inline_items(&tab);
+        let gaps: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                InlineItem::Gap { gap_index, hidden } => Some((*gap_index, hidden.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].0, 0);
+        assert_eq!(gaps[0].1, base.saturating_sub(VISIBLE_EDGE_LINES * 2));
+    }
+
+    #[test]
+    fn inline_edited_line_breaks_collapse_and_stays_visible() {
+        let base = 20usize;
+        let diff: Vec<DiffLine> = (1..=20).map(|n| context_line(n as u32)).collect();
+        let mut tab = inline_tab(base, diff);
+        tab.line_overrides.insert(10, "edited".to_string());
+        let items = build_inline_items(&tab);
+        assert!(
+            items.contains(&InlineItem::File { base_idx: 10 }),
+            "edited line must stay visible"
+        );
+        let gaps = items
+            .iter()
+            .filter(|i| matches!(i, InlineItem::Gap { .. }))
+            .count();
+        assert_eq!(gaps, 2, "edit splits the run into two gaps");
+    }
+
+    #[test]
+    fn inline_absorbed_line_is_hidden() {
+        let diff: Vec<DiffLine> = (1..=5).map(|n| context_line(n as u32)).collect();
+        let mut tab = inline_tab(5, diff);
+        tab.deleted_lines.insert(2);
+        let items = build_inline_items(&tab);
+        assert!(!items.contains(&InlineItem::File { base_idx: 2 }));
+        assert!(items.contains(&InlineItem::File { base_idx: 1 }));
     }
 
     #[test]

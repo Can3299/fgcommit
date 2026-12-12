@@ -24,10 +24,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, Entity, EntityInputHandler,
-    FocusHandle, Focusable, GlobalElementId, InspectorElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px,
-    relative, rgba, size,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, KeyBinding,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
+    point, prelude::*, px, relative, rgba, size,
 };
 
 actions!(
@@ -50,11 +50,46 @@ actions!(
         End,
         SelectHome,
         SelectEnd,
+        Enter,
+        Up,
+        Down,
         Paste,
         Cut,
         Copy
     ]
 );
+
+/// Events a row-mode text field emits instead of applying the edit
+/// itself, so the owning diff view can split/merge rows and move focus
+/// (master `RowAction` semantics). Standalone fields ignore row mode
+/// and apply edits locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextFieldEvent {
+    /// Enter pressed: split the row at the caret.
+    EnterPressed,
+    /// Backspace at the very start: merge into the previous row.
+    BackspaceAtStart,
+    /// Delete at the very end: merge the next row into this one.
+    DeleteAtEnd,
+    /// Up pressed: focus the previous row.
+    MoveUp,
+    /// Down pressed: focus the next row.
+    MoveDown,
+    /// Multi-line paste: the owner splits it into rows.
+    Paste(String),
+}
+
+impl EventEmitter<TextFieldEvent> for TextFieldView {}
+
+/// Visual preset for a text field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFieldStyle {
+    /// Standalone bordered input (commit title, stash message, ...).
+    Standalone,
+    /// Borderless inline row editor for diff rows (master
+    /// `inline_editor`): transparent, no frame, compact height.
+    InlineRow,
+}
 
 /// Register the text-field keybindings on the app. Call once at startup.
 pub fn init(cx: &mut App) {
@@ -71,6 +106,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, None),
         KeyBinding::new("shift-ctrl-left", SelectWordLeft, None),
         KeyBinding::new("shift-ctrl-right", SelectWordRight, None),
+        KeyBinding::new("enter", Enter, None),
+        KeyBinding::new("up", Up, None),
+        KeyBinding::new("down", Down, None),
         KeyBinding::new("home", Home, None),
         KeyBinding::new("end", End, None),
         KeyBinding::new("shift-home", SelectHome, None),
@@ -199,6 +237,14 @@ impl TextState {
             .grapheme_indices(true)
             .filter(|(idx, _)| *idx < self.cursor)
             .count()
+    }
+
+    /// Byte offset of grapheme `col` (clamped to the text end).
+    pub fn offset_at_grapheme(&self, col: usize) -> usize {
+        match self.text.grapheme_indices(true).nth(col) {
+            Some((idx, _)) => idx,
+            None => self.text.len(),
+        }
     }
 
     /// Byte offset of the first visible grapheme.
@@ -525,6 +571,10 @@ pub struct TextFieldView {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// Row-editor mode: Enter/edge keys/paste are emitted as
+    /// [`TextFieldEvent`]s for the owner to split/merge rows.
+    row_mode: bool,
+    style: TextFieldStyle,
 }
 
 impl TextFieldView {
@@ -537,7 +587,32 @@ impl TextFieldView {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            row_mode: false,
+            style: TextFieldStyle::Standalone,
         }
+    }
+
+    /// Borderless row editor for inline diff rows (row mode on).
+    pub fn new_inline_row(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            state: TextState::new(""),
+            placeholder: "".into(),
+            marked_range: None,
+            last_layout: None,
+            last_bounds: None,
+            is_selecting: false,
+            row_mode: true,
+            style: TextFieldStyle::InlineRow,
+        }
+    }
+
+    /// Replace the editing state wholesale (owner resync after a
+    /// structural transition such as split/merge/revert).
+    pub fn replace_state(&mut self, state: TextState, cx: &mut Context<Self>) {
+        self.state = state;
+        self.marked_range = None;
+        cx.notify();
     }
 
     /// Current editing state (for the owning view to read the text).
@@ -565,15 +640,50 @@ impl TextFieldView {
     }
 
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_mode && self.state.cursor() == 0 && !self.state.has_selection() {
+            cx.emit(TextFieldEvent::BackspaceAtStart);
+            return;
+        }
         self.marked_range = None;
         self.state.backspace();
         self.changed(window, cx);
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_mode
+            && self.state.cursor() >= self.state.text().len()
+            && !self.state.has_selection()
+        {
+            cx.emit(TextFieldEvent::DeleteAtEnd);
+            return;
+        }
         self.marked_range = None;
         self.state.delete_forward();
         self.changed(window, cx);
+    }
+
+    fn on_enter(&mut self, _: &Enter, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_mode {
+            cx.emit(TextFieldEvent::EnterPressed);
+        }
+    }
+
+    fn on_up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_mode {
+            cx.emit(TextFieldEvent::MoveUp);
+        } else {
+            self.state.home();
+            self.selection_changed(window, cx);
+        }
+    }
+
+    fn on_down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_mode {
+            cx.emit(TextFieldEvent::MoveDown);
+        } else {
+            self.state.end();
+            self.selection_changed(window, cx);
+        }
     }
 
     fn on_delete_word_back(
@@ -677,8 +787,13 @@ impl TextFieldView {
         match cx.read_from_clipboard() {
             Some(item) => match item.text() {
                 Some(text) => {
-                    self.state.paste(&text);
-                    self.changed(window, cx);
+                    if self.row_mode {
+                        // The owner splits multi-line pastes into rows.
+                        cx.emit(TextFieldEvent::Paste(text));
+                    } else {
+                        self.state.paste(&text);
+                        self.changed(window, cx);
+                    }
                 }
                 None => log::warn!("clipboard item has no text payload; paste ignored"),
             },
@@ -1235,22 +1350,36 @@ impl Render for TextFieldView {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_enter))
+            .on_action(cx.listener(Self::on_up))
+            .on_action(cx.listener(Self::on_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(theme::input_background())
-            .border_1()
-            .border_color(theme::border_color())
-            .rounded(px(theme::RADIUS_INPUT))
+            .when(self.style == TextFieldStyle::Standalone, |this| {
+                this.bg(theme::input_background())
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .rounded(px(theme::RADIUS_INPUT))
+                    .line_height(px(24.))
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+            })
+            .when(self.style == TextFieldStyle::InlineRow, |this| {
+                this.bg(rgba(0x00000000))
+                    .line_height(px(20.))
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+            })
             .text_color(theme::text_primary())
-            .line_height(px(24.))
-            .text_size(px(theme::TEXT_SIZE_BODY))
             .child(
                 div()
-                    .h(px(24. + 4. * 2.))
+                    .when(self.style == TextFieldStyle::Standalone, |this| {
+                        this.h(px(24. + 4. * 2.)).p(px(4.))
+                    })
+                    .when(self.style == TextFieldStyle::InlineRow, |this| {
+                        this.h(px(20.)).p(px(2.))
+                    })
                     .w_full()
-                    .p(px(4.))
                     .overflow_hidden()
                     .child(TextElement { input: cx.entity() }),
             )

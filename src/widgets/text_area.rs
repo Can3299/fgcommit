@@ -102,7 +102,7 @@ fn is_word_char(ch: char) -> bool {
 
 /// Normalize line endings to `\n` (keeping multi-line paste intact) and
 /// drop C0 control characters except tab and newline.
-fn sanitize_multi_line(input: &str) -> String {
+pub(crate) fn sanitize_multi_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
