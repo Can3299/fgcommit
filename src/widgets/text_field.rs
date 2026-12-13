@@ -1266,7 +1266,7 @@ impl gpui::Element for TextElement {
                                 bounds.bottom(),
                             ),
                         ),
-                        rgba(0x3311ff30),
+                        theme::selection_color(),
                     ));
                 }
                 let origin = point(bounds.origin.x - scroll_x, bounds.origin.y);

@@ -26,7 +26,7 @@ use gpui::{
     FocusHandle, Focusable, GlobalElementId, InspectorElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, rgba, size,
+    point, prelude::*, px, relative, size,
 };
 
 actions!(
@@ -1142,7 +1142,7 @@ impl gpui::Element for TextAreaElement {
                                     top + line_height,
                                 ),
                             ),
-                            rgba(0x3311ff30),
+                            theme::selection_color(),
                         ));
                     }
                 }

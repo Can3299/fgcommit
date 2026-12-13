@@ -1,17 +1,17 @@
 //! Design tokens for the GPUI interface.
 //!
-//! Ported from the former `src/app/styles.rs` (iced): every color below
-//! keeps the exact float components the iced theme used, now expressed as
-//! `gpui::Rgba` values with public float channels. Radii, spacing and
-//! text sizes collect the constants the views applied inline so styling
-//! stays in one place instead of being repeated at call sites.
+//! Built on the core palette `#101215` (editor canvas), `#131418`
+//! (sidebar/chrome surfaces), `#fdfdfd` (primary text) and `#9dbcfa`
+//! (accent). The remaining tokens are tints/shades derived from
+//! those four, plus the semantic diff/status hues the git views
+//! need to stay distinguishable. Radii stay small and mostly flat;
+//! spacing and text sizes are unchanged layout constants.
 
 use crate::app::state::ToastKind;
 use crate::git::FileChangeKind;
 use gpui::Rgba;
 
-/// Build a color from float channels in `0.0..=1.0` (the same values the
-/// iced theme passed to `Color::from_rgb`/`from_rgba`).
+/// Build a color from float channels in `0.0..=1.0`.
 const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Rgba {
     Rgba { r, g, b, a }
 }
@@ -22,84 +22,101 @@ const fn rgb(r: f32, g: f32, b: f32) -> Rgba {
 }
 
 // ---------------------------------------------------------------------------
-// Palette (ported from styles.rs)
+// Palette
 // ---------------------------------------------------------------------------
 
-/// Window background: darker than every card surface.
+/// Window/editor background: `#101215`, the darkest canvas tone;
+/// the right diff pane sits directly on it.
 pub fn background() -> Rgba {
-    rgb(0.055, 0.055, 0.075)
+    rgb(0.063, 0.071, 0.082)
 }
 
-/// Card / panel surface on near-black backgrounds.
+/// Sidebar surface: `#131418`, one step above the canvas. The left
+/// pane sits on it.
 pub fn surface() -> Rgba {
-    rgb(0.105, 0.105, 0.135)
+    rgb(0.075, 0.078, 0.094)
 }
 
-/// Slightly lifted surface for rows, tabs and hover states.
+/// Slightly lifted surface for cards and the header chrome bar:
+/// `#131418` lightened toward `#fdfdfd` so cards stay legible
+/// inside the sidebar.
 pub fn surface_raised() -> Rgba {
-    rgb(0.145, 0.145, 0.185)
+    rgb(0.102, 0.106, 0.125)
 }
 
-/// Soft 1px border used by cards and inputs.
+/// Hairline divider/border used by cards and inputs: `#fdfdfd` at
+/// low alpha over dark surfaces.
 pub fn border_color() -> Rgba {
-    rgb(0.245, 0.245, 0.305)
+    rgba(0.992, 0.992, 0.992, 0.08)
 }
 
-/// Primary indigo accent.
+/// Primary accent: `#9dbcfa`.
 pub fn accent() -> Rgba {
-    rgb(0.45, 0.50, 0.96)
+    rgb(0.616, 0.737, 0.980)
 }
 
-/// Accent on hover.
+/// Accent on hover: `#9dbcfa` lightened toward `#fdfdfd`.
 pub fn accent_hover() -> Rgba {
-    rgb(0.55, 0.60, 1.0)
+    rgb(0.710, 0.800, 0.984)
 }
 
-/// Accent while pressed.
+/// Accent while pressed: `#9dbcfa` darkened toward `#101215`.
 pub fn accent_pressed() -> Rgba {
-    rgb(0.35, 0.39, 0.84)
+    rgb(0.518, 0.616, 0.820)
 }
 
 /// Idle background of the split-button toggle half (slightly darker than
 /// the main half so a hairline separation reads between them).
 pub fn accent_split_idle() -> Rgba {
-    rgb(0.40, 0.45, 0.88)
+    rgb(0.573, 0.682, 0.910)
 }
 
 /// Disabled button background.
 pub fn disabled_surface() -> Rgba {
-    rgb(0.28, 0.28, 0.34)
+    rgb(0.149, 0.153, 0.173)
 }
 
-/// Primary text on dark surfaces.
+/// Primary text on dark surfaces: `#fdfdfd`.
 pub fn text_primary() -> Rgba {
-    rgb(0.93, 0.93, 0.96)
+    rgb(0.992, 0.992, 0.992)
 }
 
-/// Dimmed secondary text.
+/// Dimmed secondary text: `#fdfdfd` blended halfway toward the
+/// canvas tone.
 pub fn text_muted() -> Rgba {
-    rgb(0.60, 0.62, 0.70)
+    rgb(0.545, 0.549, 0.557)
 }
 
 /// Placeholder text in editors (muted tone at reduced alpha, readable on
 /// the near-black input background).
 pub fn placeholder_color() -> Rgba {
-    rgba(0.62, 0.64, 0.72, 0.65)
+    rgba(0.545, 0.549, 0.557, 0.55)
 }
 
-/// Text on accent/danger solid backgrounds.
+/// Text on dark solid backgrounds (toasts, danger buttons): `#fdfdfd`.
 pub fn text_on_accent() -> Rgba {
-    rgb(1.0, 1.0, 1.0)
+    rgb(0.992, 0.992, 0.992)
 }
 
-/// Soft black input background (30% black over the card surface).
+/// Text on the light `#9dbcfa` accent fills (primary buttons): the
+/// `#101215` canvas tone, for contrast on the light blue.
+pub fn text_on_light_accent() -> Rgba {
+    background()
+}
+
+/// Editor inset background: the `#101215` canvas tone over the card.
 pub fn input_background() -> Rgba {
-    rgba(0.0, 0.0, 0.0, 0.30)
+    rgba(0.063, 0.071, 0.082, 0.90)
+}
+
+/// Text-selection highlight in the editors (accent `#9dbcfa` at low alpha).
+pub fn selection_color() -> Rgba {
+    rgba(0.616, 0.737, 0.980, 0.22)
 }
 
 /// Floating context-menu surface, lifted above `surface`.
 pub fn context_menu_surface() -> Rgba {
-    rgb(0.13, 0.13, 0.17)
+    rgb(0.129, 0.133, 0.157)
 }
 
 /// Hairline divider between context-menu sections.
@@ -107,74 +124,74 @@ pub fn menu_divider() -> Rgba {
     rgba(1.0, 1.0, 1.0, 0.08)
 }
 
-/// Dark tooltip bubble background.
+/// Dark tooltip bubble background (the editor canvas tone).
 pub fn tooltip_background() -> Rgba {
-    rgb(0.05, 0.05, 0.08)
+    background()
 }
 
 /// Status badge text colors (bright enough for dark backgrounds).
 pub fn status_color(kind: FileChangeKind) -> Rgba {
     match kind {
-        FileChangeKind::Modified => rgb(1.0, 0.80, 0.30),
-        FileChangeKind::Added => rgb(0.35, 0.90, 0.50),
-        FileChangeKind::Deleted => rgb(1.0, 0.42, 0.42),
-        FileChangeKind::Renamed => rgb(0.42, 0.70, 1.0),
-        FileChangeKind::TypeChanged => rgb(0.78, 0.60, 1.0),
-        FileChangeKind::Untracked => rgb(0.60, 0.85, 0.60),
+        FileChangeKind::Modified => rgb(0.92, 0.75, 0.36),
+        FileChangeKind::Added => rgb(0.42, 0.82, 0.55),
+        FileChangeKind::Deleted => rgb(0.92, 0.50, 0.50),
+        FileChangeKind::Renamed => rgb(0.45, 0.68, 0.88),
+        FileChangeKind::TypeChanged => rgb(0.72, 0.62, 0.90),
+        FileChangeKind::Untracked => rgb(0.58, 0.78, 0.62),
     }
 }
 
 /// Soft tinted background behind a status badge (same hue, low alpha).
 pub fn status_tint(kind: FileChangeKind) -> Rgba {
     match kind {
-        FileChangeKind::Modified => rgba(1.0, 0.80, 0.30, 0.14),
-        FileChangeKind::Added => rgba(0.35, 0.90, 0.50, 0.14),
-        FileChangeKind::Deleted => rgba(1.0, 0.42, 0.42, 0.14),
-        FileChangeKind::Renamed => rgba(0.42, 0.70, 1.0, 0.14),
-        FileChangeKind::TypeChanged => rgba(0.78, 0.60, 1.0, 0.16),
-        FileChangeKind::Untracked => rgba(0.60, 0.85, 0.60, 0.14),
+        FileChangeKind::Modified => rgba(0.92, 0.75, 0.36, 0.14),
+        FileChangeKind::Added => rgba(0.42, 0.82, 0.55, 0.14),
+        FileChangeKind::Deleted => rgba(0.92, 0.50, 0.50, 0.14),
+        FileChangeKind::Renamed => rgba(0.45, 0.68, 0.88, 0.14),
+        FileChangeKind::TypeChanged => rgba(0.72, 0.62, 0.90, 0.15),
+        FileChangeKind::Untracked => rgba(0.58, 0.78, 0.62, 0.14),
     }
 }
 
-/// Background for an added diff line (tuned for black theme).
+/// Background for an added diff line (tuned for the dark canvas).
 pub fn added_background() -> Rgba {
-    rgba(0.15, 0.45, 0.26, 0.50)
+    rgba(0.20, 0.50, 0.32, 0.35)
 }
 
-/// Background for a removed diff line (tuned for black theme).
+/// Background for a removed diff line (tuned for the dark canvas).
 pub fn removed_background() -> Rgba {
-    rgba(0.52, 0.18, 0.20, 0.50)
+    rgba(0.55, 0.24, 0.25, 0.35)
 }
 
-/// Background for a hunk header line.
+/// Background for a hunk header line (accent `#9dbcfa` at low alpha).
 pub fn hunk_background() -> Rgba {
-    rgba(0.32, 0.38, 0.62, 0.38)
+    rgba(0.616, 0.737, 0.980, 0.14)
 }
 
-/// Accent badge text for commit short ids in the history list.
+/// Accent badge text for commit short ids in the history list: `#9dbcfa`.
 pub fn accent_badge_text() -> Rgba {
-    rgb(0.78, 0.80, 1.0)
+    rgb(0.616, 0.737, 0.980)
 }
 
 /// Accent badge tint behind commit short ids.
 pub fn accent_badge_tint() -> Rgba {
-    rgba(0.45, 0.50, 0.96, 0.18)
+    rgba(0.616, 0.737, 0.980, 0.16)
 }
 
 /// (background, border) for the floating toast pill, by severity.
 pub fn toast_colors(kind: ToastKind) -> (Rgba, Rgba) {
     match kind {
-        ToastKind::Success => (rgba(0.10, 0.30, 0.18, 0.96), rgb(0.32, 0.72, 0.42)),
-        ToastKind::Error => (rgba(0.38, 0.12, 0.14, 0.96), rgb(0.90, 0.35, 0.38)),
-        ToastKind::Info => (rgba(0.09, 0.09, 0.13, 0.96), border_color()),
+        ToastKind::Success => (rgba(0.08, 0.22, 0.14, 0.96), rgb(0.35, 0.65, 0.45)),
+        ToastKind::Error => (rgba(0.30, 0.11, 0.12, 0.96), rgb(0.85, 0.38, 0.40)),
+        ToastKind::Info => (rgba(0.10, 0.11, 0.14, 0.96), border_color()),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Button state colors (ported from the iced button styles)
+// Button state colors
 // ---------------------------------------------------------------------------
 
-/// Primary indigo button background for the given interaction state.
+/// Primary accent button background for the given interaction state.
 pub fn primary_button_color(hovered: bool, pressed: bool, disabled: bool) -> Rgba {
     if disabled {
         disabled_surface()
@@ -187,83 +204,85 @@ pub fn primary_button_color(hovered: bool, pressed: bool, disabled: bool) -> Rgb
     }
 }
 
-/// Soft neutral button background for the given interaction state.
+/// Soft neutral (ghost) button background for the given interaction
+/// state: translucent white over any surface, as in the reference.
 pub fn soft_button_color(hovered: bool, pressed: bool, disabled: bool) -> Rgba {
     if disabled {
-        rgba(1.0, 1.0, 1.0, 0.03)
+        rgba(1.0, 1.0, 1.0, 0.02)
     } else if pressed {
-        surface()
+        rgba(1.0, 1.0, 1.0, 0.12)
     } else if hovered {
-        surface_raised()
+        rgba(1.0, 1.0, 1.0, 0.09)
     } else {
-        rgba(1.0, 1.0, 1.0, 0.06)
+        rgba(1.0, 1.0, 1.0, 0.04)
     }
 }
 
 /// Danger button background for the given interaction state.
 pub fn danger_button_color(hovered: bool, pressed: bool, disabled: bool) -> Rgba {
     if disabled {
-        rgba(1.0, 1.0, 1.0, 0.03)
+        rgba(1.0, 1.0, 1.0, 0.02)
     } else if hovered || pressed {
-        rgb(0.68, 0.22, 0.24)
+        rgb(0.62, 0.24, 0.26)
     } else {
-        rgba(0.85, 0.30, 0.33, 0.16)
+        rgba(0.85, 0.32, 0.34, 0.14)
     }
 }
 
 /// Danger button text color for the given interaction state.
 pub fn danger_button_text(hovered: bool, pressed: bool, disabled: bool) -> Rgba {
     if disabled {
-        rgb(0.50, 0.50, 0.55)
+        rgb(0.48, 0.49, 0.53)
     } else if hovered || pressed {
         text_on_accent()
     } else {
-        rgb(1.0, 0.55, 0.57)
+        rgb(0.95, 0.58, 0.60)
     }
 }
 
 /// Danger button border color.
 pub fn danger_button_border() -> Rgba {
-    rgba(0.90, 0.35, 0.38, 0.45)
+    rgba(0.88, 0.36, 0.38, 0.40)
 }
 
-/// Active (selected) tab background.
+/// Active (selected) tab background: the editor canvas tone, so the
+/// active tab merges into the pane below it (reference behavior).
 pub fn tab_active_color() -> Rgba {
-    rgba(0.45, 0.50, 0.96, 0.25)
+    background()
 }
 
 /// Small close-button tint while hovered or pressed.
 #[allow(dead_code)] // hover styling for tab-close lands with polish work
 pub fn close_button_hover() -> Rgba {
-    rgb(1.0, 0.50, 0.52)
+    rgb(0.95, 0.55, 0.57)
 }
 
 /// Collapsed diff-gap button background for the given interaction state.
 pub fn hunk_gap_color(hovered: bool, pressed: bool, disabled: bool) -> Rgba {
     if disabled {
-        rgba(0.32, 0.38, 0.62, 0.25)
+        rgba(0.616, 0.737, 0.980, 0.14)
     } else if hovered {
-        rgba(0.38, 0.45, 0.75, 0.55)
+        rgba(0.616, 0.737, 0.980, 0.35)
     } else if pressed {
-        rgba(0.26, 0.31, 0.52, 0.55)
+        rgba(0.518, 0.616, 0.820, 0.35)
     } else {
-        rgba(0.32, 0.38, 0.62, 0.38)
+        rgba(0.616, 0.737, 0.980, 0.20)
     }
 }
 
 /// Collapsed diff-gap button border color.
 pub fn hunk_gap_border() -> Rgba {
-    rgba(0.42, 0.70, 1.0, 0.45)
+    rgba(0.616, 0.737, 0.980, 0.40)
 }
 
 /// Row background for file entries.
 pub fn row_background() -> Rgba {
-    rgba(1.0, 1.0, 1.0, 0.025)
+    rgba(1.0, 1.0, 1.0, 0.03)
 }
 
 /// Faint border around file-entry rows.
 pub fn row_border() -> Rgba {
-    rgba(1.0, 1.0, 1.0, 0.05)
+    rgba(1.0, 1.0, 1.0, 0.06)
 }
 
 // ---------------------------------------------------------------------------
@@ -271,23 +290,23 @@ pub fn row_border() -> Rgba {
 // ---------------------------------------------------------------------------
 
 /// Corner radius of large cards (panels, commit box, diff view).
-pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_CARD: f32 = 6.0;
 /// Corner radius of context-menu cards.
-pub const RADIUS_MENU: f32 = 12.0;
+pub const RADIUS_MENU: f32 = 8.0;
 /// Corner radius of the floating toast pill.
-pub const RADIUS_TOAST: f32 = 18.0;
+pub const RADIUS_TOAST: f32 = 10.0;
 /// Corner radius of buttons and input fields.
-pub const RADIUS_BUTTON: f32 = 8.0;
+pub const RADIUS_BUTTON: f32 = 6.0;
 /// Corner radius of text inputs/editors.
-pub const RADIUS_INPUT: f32 = 8.0;
+pub const RADIUS_INPUT: f32 = 6.0;
 /// Corner radius of file-list rows.
-pub const RADIUS_ROW: f32 = 8.0;
+pub const RADIUS_ROW: f32 = 6.0;
 /// Corner radius of status badges.
-pub const RADIUS_BADGE: f32 = 10.0;
+pub const RADIUS_BADGE: f32 = 6.0;
 /// Corner radius of compact icon buttons.
-pub const RADIUS_ICON_BUTTON: f32 = 6.0;
+pub const RADIUS_ICON_BUTTON: f32 = 4.0;
 /// Corner radius of diff rows.
-pub const RADIUS_DIFF_ROW: f32 = 4.0;
+pub const RADIUS_DIFF_ROW: f32 = 3.0;
 
 // The spacing scale below mirrors GPUI's built-in spacing helpers
 // (gap_1/p_2/p_3...) that current views use; the tokens stay as the

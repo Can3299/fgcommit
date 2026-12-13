@@ -2975,7 +2975,7 @@ fn open_button() -> gpui::Stateful<gpui::Div> {
         .py_1()
         .rounded(px(theme::RADIUS_BUTTON))
         .bg(theme::accent())
-        .text_color(theme::text_on_accent())
+        .text_color(theme::text_on_light_accent())
         .text_size(px(theme::TEXT_SIZE_BUTTON))
         .child("Open repo...")
 }
@@ -3522,7 +3522,7 @@ impl AppView {
             .gap_2()
             .p(px(theme::SPACE_CARD))
             .rounded(px(theme::RADIUS_CARD))
-            .bg(theme::surface())
+            .bg(theme::surface_raised())
             .border_1()
             .border_color(theme::border_color())
             .child(
@@ -3549,7 +3549,7 @@ impl AppView {
                             .rounded(px(theme::RADIUS_BUTTON))
                             .bg(commit_bg)
                             .text_color(if can_commit {
-                                theme::text_on_accent()
+                                theme::text_on_light_accent()
                             } else {
                                 theme::text_muted()
                             })
@@ -3573,7 +3573,7 @@ impl AppView {
                             } else {
                                 theme::accent_split_idle()
                             })
-                            .text_color(theme::text_on_accent())
+                            .text_color(theme::text_on_light_accent())
                             .text_size(px(theme::TEXT_SIZE_TITLE))
                             .child(chevron),
                         false,
@@ -3955,7 +3955,7 @@ impl AppView {
             .flex_col()
             .p_3()
             .rounded(px(theme::RADIUS_CARD))
-            .bg(theme::surface())
+            .bg(theme::surface_raised())
             .border_1()
             .border_color(theme::border_color())
             .child(column)
@@ -4120,7 +4120,7 @@ impl AppView {
             .flex_col()
             .p_3()
             .rounded(px(theme::RADIUS_CARD))
-            .bg(theme::surface())
+            .bg(theme::surface_raised())
             .border_1()
             .border_color(theme::border_color())
             .child(column)
@@ -4181,7 +4181,11 @@ impl AppView {
                             } else {
                                 theme::soft_button_color(false, false, false)
                             })
-                            .text_color(theme::text_primary())
+                            .text_color(if is_active {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
                             .text_size(px(theme::TEXT_SIZE_BUTTON))
                             .child(label),
                         false,
@@ -4255,7 +4259,11 @@ impl AppView {
                             } else {
                                 theme::soft_button_color(false, false, false)
                             })
-                            .text_color(theme::text_primary())
+                            .text_color(if is_active {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
                             .text_size(px(theme::TEXT_SIZE_BUTTON))
                             .child(label),
                         false,
@@ -4428,7 +4436,7 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::surface())
+                .bg(theme::surface_raised())
                 .border_1()
                 .border_color(theme::border_color())
                 .child(
@@ -4588,7 +4596,7 @@ impl AppView {
                         theme::disabled_surface()
                     },
                     if save_enabled {
-                        theme::text_on_accent()
+                        theme::text_on_light_accent()
                     } else {
                         theme::text_muted()
                     },
@@ -4829,7 +4837,7 @@ impl AppView {
             .min_h_0()
             .p(px(theme::SPACE_CARD))
             .rounded(px(theme::RADIUS_CARD))
-            .bg(theme::surface())
+            .bg(theme::surface_raised())
             .border_1()
             .border_color(theme::border_color())
             .child(body)
@@ -5054,7 +5062,7 @@ impl AppView {
             .min_h_0()
             .p(px(theme::SPACE_CARD))
             .rounded(px(theme::RADIUS_CARD))
-            .bg(theme::surface())
+            .bg(theme::surface_raised())
             .border_1()
             .border_color(theme::border_color())
             .child(
@@ -5347,7 +5355,7 @@ impl AppView {
                             .text_color(if busy {
                                 theme::text_muted()
                             } else {
-                                theme::text_on_accent()
+                                theme::text_on_light_accent()
                             })
                             .text_size(px(theme::TEXT_SIZE_BODY))
                             .child("Stash changes"),
@@ -5729,7 +5737,7 @@ impl Render for AppView {
                     .p_2()
                     .border_b_1()
                     .border_color(theme::border_color())
-                    .bg(theme::surface())
+                    .bg(theme::surface_raised())
                     .child(
                         div()
                             .text_size(px(theme::TEXT_SIZE_TITLE))
