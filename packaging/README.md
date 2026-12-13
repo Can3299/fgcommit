@@ -50,8 +50,11 @@ sudo apt install ./target/debian-package/fgcommit_0.1.0_amd64.deb
 The build needs Debian (or a Debian container) with `dpkg-buildpackage`,
 debhelper and the X11/Wayland development headers. `packaging/debian/debian/control`
 lists the build dependencies; CI builds the release package in a
-`debian:trixie` container with a rustup-managed Rust toolchain, because iced
-0.14 needs Rust 1.88+ while trixie ships an older compiler.
+`debian:trixie` container with a rustup-managed Rust toolchain, because the
+crate requires Rust 1.100+ (`rust-version` in `Cargo.toml`; gpui-macros 0.3.0
+needs the `str::trim_prefix` stabilization from 1.100) while trixie ships an
+older compiler. Local Debian builds with an older system rustc need the same
+rustup route; Arch's rolling cargo already satisfies the requirement.
 
 ## Releasing
 

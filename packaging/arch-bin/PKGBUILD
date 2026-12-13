@@ -17,11 +17,11 @@
 pkgname=fgcommit-bin
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="VS Code style Git commit GUI written in Rust with Iced and libgit2 (prebuilt binary)"
+pkgdesc="VS Code style Git commit GUI written in Rust with GPUI and libgit2 (prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/YOUR-USER/fgcommit"
 license=('Apache-2.0')
-depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libx11' 'libxkbcommon' 'wayland' 'zlib')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon' 'libglvnd' 'vulkan-icd-loader' 'wayland' 'zlib')
 provides=('fgcommit')
 conflicts=('fgcommit')
 _upstream="https://github.com/YOUR-USER/fgcommit"

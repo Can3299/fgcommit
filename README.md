@@ -1,8 +1,21 @@
 # FGCommit — Git Commit GUI
 
-A VS Code Source Control style Git commit GUI written in pure Rust + Iced.
+A VS Code Source Control style Git commit GUI written in pure Rust + GPUI
+(raw `gpui`/`gpui_platform`, no component library).
 All Git operations go through `git2` (libgit2); the system `git` binary is
 never invoked.
+
+## Build requirements
+
+- Rust 1.100 or newer (see `rust-version` in `Cargo.toml`; gpui-macros 0.3.0
+  needs the `str::trim_prefix` stabilization from 1.100). Arch's rolling
+  cargo satisfies this; on Debian, use a rustup-managed stable toolchain if
+  the distro compiler is older.
+- Linux system libraries for building GPUI: `libxcb`, `libxkbcommon` and
+  `libxkbcommon-x11` (headers/`pkg-config`), Wayland and zlib development
+  packages. At runtime the binary links `libxcb`/`libxkbcommon`/`zlib`
+  directly and dlopens `libvulkan.so.1`, `libwayland-client`/`-egl` and
+  `libEGL` (see `packaging/` for the exact package dependencies).
 
 ## Run
 

@@ -56,8 +56,10 @@ pub fn compute_changes_stats(repo_path: &Path) -> Result<ChangesStats> {
     // their line counts are a lower bound. Report that as truncation instead
     // of silently showing zero lines for a huge untracked file.
     let mut truncated = files.iter().any(|file| {
-        std::fs::metadata(repo_path.join(&file.path))
-            .is_ok_and(|meta| meta.len() > MAX_DIFF_FILE_BYTES)
+        crate::git::resolve_inside_repo(repo_path, &file.path)
+            .ok()
+            .and_then(|resolved| std::fs::metadata(resolved).ok())
+            .is_some_and(|meta| meta.len() > MAX_DIFF_FILE_BYTES)
     });
 
     let mut opts = DiffOptions::new();

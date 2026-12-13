@@ -7,8 +7,9 @@ Build-Depends: debhelper-compat (= 13),
                rustc,
                pkg-config,
                desktop-file-utils,
-               libx11-dev,
+               libxcb1-dev,
                libxkbcommon-dev,
+               libxkbcommon-x11-dev,
                libwayland-dev,
                wayland-protocols,
                zlib1g-dev
@@ -19,14 +20,17 @@ Package: fgcommit
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends},
          hicolor-icon-theme,
-         libx11-6,
+         libxcb1,
+         libxcb-xkb1,
          libxkbcommon0,
-         libwayland-client0
+         libxkbcommon-x11-0,
+         libwayland-client0,
+         libvulkan1
 Recommends: xdg-desktop-portal,
-            libgl1,
-            libvulkan1
+            libegl1,
+            libgl1
 Description: VS Code style Git commit GUI
- FGCommit is a Git commit GUI written in Rust with Iced and libgit2.
+ FGCommit is a Git commit GUI written in Rust with GPUI and libgit2.
  It provides a Source Control style commit panel with per-file staging,
  commit history browsing, diff tabs and an inline file editor, and never
  invokes the system git binary.

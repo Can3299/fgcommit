@@ -187,7 +187,14 @@ fn discard_paths(repo_path: &Path, head_path: &Path, paths: &[&Path]) -> Result<
 }
 
 fn delete_workdir_path(repo_path: &Path, rel_path: &Path) -> Result<()> {
-    let absolute = repo_path.join(rel_path);
+    crate::git::validate_rel_path(rel_path)?;
+    let joined = repo_path.join(rel_path);
+    // Resolve with containment when the parent exists; a missing
+    // parent means the path is already gone (handled as NotFound below).
+    let absolute = match joined.parent() {
+        Some(parent) if parent.exists() => crate::git::resolve_inside_repo(repo_path, rel_path)?,
+        _ => joined,
+    };
     if absolute.is_dir() && !absolute.is_symlink() {
         match std::fs::remove_dir_all(&absolute) {
             Ok(()) => Ok(()),

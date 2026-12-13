@@ -50,7 +50,15 @@ fn stage_paths(repo_path: &Path, old_path: &Path, new_path: &Path) -> Result<()>
             .with_context(|| format!("failed to stage {}", old_path.display()))?;
     }
 
-    let absolute = repo_path.join(new_path);
+    crate::git::validate_rel_path(new_path)?;
+    let joined = repo_path.join(new_path);
+    // Containment-checked resolution when the parent exists (a
+    // symlinked parent escaping the repo is rejected); a missing
+    // parent means the file was deleted with its directory.
+    let absolute = match joined.parent() {
+        Some(parent) if parent.exists() => crate::git::resolve_inside_repo(repo_path, new_path)?,
+        _ => joined,
+    };
     if absolute.is_symlink() || absolute.is_file() {
         index
             .add_path(new_path)

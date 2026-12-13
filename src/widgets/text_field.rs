@@ -77,6 +77,8 @@ pub enum TextFieldEvent {
     MoveDown,
     /// Multi-line paste: the owner splits it into rows.
     Paste(String),
+    /// Enter pressed in a standalone field (master title `on_submit`).
+    Submitted,
 }
 
 impl EventEmitter<TextFieldEvent> for TextFieldView {}
@@ -665,6 +667,8 @@ impl TextFieldView {
     fn on_enter(&mut self, _: &Enter, _window: &mut Window, cx: &mut Context<Self>) {
         if self.row_mode {
             cx.emit(TextFieldEvent::EnterPressed);
+        } else {
+            cx.emit(TextFieldEvent::Submitted);
         }
     }
 

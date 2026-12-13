@@ -301,7 +301,7 @@ pub fn diff_lines_from(diff: &git2::Diff) -> Result<(Vec<DiffLine>, bool)> {
 ///
 /// Files larger than [`MAX_FILE_BYTES`] are rejected to avoid memory spikes.
 pub fn load_file_content(repo_path: &Path, rel_path: &Path) -> Result<String> {
-    let absolute = repo_path.join(rel_path);
+    let absolute = crate::git::resolve_inside_repo(repo_path, rel_path)?;
     let metadata = std::fs::metadata(&absolute)
         .with_context(|| format!("cannot read {}", rel_path.display()))?;
     if !metadata.is_file() {
@@ -325,7 +325,7 @@ pub fn load_file_content(repo_path: &Path, rel_path: &Path) -> Result<String> {
 /// this rejects non-UTF8 files: saving a lossy round-trip would permanently
 /// corrupt binary content, so such files stay read-only in the UI.
 pub fn load_text_content(repo_path: &Path, rel_path: &Path) -> Result<String> {
-    let absolute = repo_path.join(rel_path);
+    let absolute = crate::git::resolve_inside_repo(repo_path, rel_path)?;
     let metadata = std::fs::metadata(&absolute)
         .with_context(|| format!("cannot read {}", rel_path.display()))?;
     if !metadata.is_file() {
@@ -564,13 +564,9 @@ pub fn render_inline_save(
 
 /// Persist edited content back to the workdir file.
 pub fn save_file_content(repo_path: &Path, rel_path: &Path, content: &str) -> Result<()> {
-    let absolute = repo_path.join(rel_path);
-    if let Some(parent) = absolute.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create directory {}", parent.display()))?;
-    }
+    // Creates parent directories only after proving the deepest
+    // existing ancestor stays inside the repository.
+    let absolute = crate::git::resolve_inside_repo_for_save(repo_path, rel_path)?;
     std::fs::write(&absolute, content)
         .with_context(|| format!("cannot write {}", rel_path.display()))?;
     Ok(())

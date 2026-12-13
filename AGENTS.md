@@ -19,7 +19,8 @@ The GUI needs a display server; verify logic via tests, do not try to launch the
 - `src/app/mod.rs` — GPUI root entity (`AppView`): window setup, header/repo bar, polling loop, background git tasks. `src/app/state.rs` — `AppState`, `DiffTab`, `HistoricCommitView` (framework-agnostic model; no GPUI types beyond `Point<Pixels>` cursors).
 - `src/theme.rs` — entire dark-theme design system (colors, radii, spacing, text sizes as GPUI-typed tokens); add new widget styles here, not inline.
 - `src/git/` — one file per operation (`status`, `stage`, `commit`, `diff`, `history`, `repository`). Every function returns `anyhow::Result`; typed errors live in `GitError` (`git/mod.rs`).
-- `src/widgets/text_field.rs` — production single-line text field: pure `TextState` logic (grapheme-aware caret/selection/scroll) plus the GPUI entity/element wiring keyboard, clipboard, focus and IME.
+- `src/widgets/text_field.rs` — production single-line text field: pure `TextState` logic (grapheme-aware caret/selection/scroll) plus the GPUI entity/element wiring keyboard, clipboard, focus and IME; also used as the inline diff row editors. `src/widgets/text_area.rs` — multi-line commit-body editor (`MultiLineState` + GPUI entity).
+- `src/app/diff_view.rs` — read-only/inline diff layout logic (`collapse_diff_lines`, `build_inline_items`) shared by working-copy tabs and the historic view.
 
 ## Language & production quality
 

@@ -79,11 +79,12 @@ jobs:
             build-essential ca-certificates curl git \
             debhelper devscripts dpkg-dev fakeroot desktop-file-utils \
             pkg-config cargo rustc \
-            libx11-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev wayland-protocols \
             zlib1g-dev
 
-      # Cargo.toml uses edition 2024 and iced 0.14 requires Rust 1.88+, which
-      # is newer than the toolchain shipped in trixie, so use stable rustup.
+      # Cargo.toml requires Rust 1.100+ (see rust-version; gpui-macros 0.3.0
+      # needs the str::trim_prefix stabilization from 1.100), which is newer
+      # than the toolchain shipped in trixie, so use stable rustup.
       # The distro cargo/rustc packages above only satisfy dpkg-checkbuilddeps;
       # the rustup toolchain in ~/.cargo/bin takes precedence for the build.
       - name: Install Rust

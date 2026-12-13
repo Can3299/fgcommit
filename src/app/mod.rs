@@ -261,6 +261,13 @@ impl AppView {
             cx.notify();
         })
         .detach();
+        // Master title input submitted on Enter when committable.
+        cx.subscribe(&title_input, |view, _emitter, event, cx| {
+            if matches!(event, TextFieldEvent::Submitted) {
+                view.commit_pressed(cx);
+            }
+        })
+        .detach();
         cx.observe(&body_input, |view, emitter, cx| {
             let text = emitter.read(cx).state().text().to_string();
             view.state.commit_body = text;
@@ -2026,6 +2033,8 @@ impl AppView {
             .map(|entity| entity.read(cx).state().clone());
         let tab_path = path.clone();
         match event {
+            // Row editors never emit Submitted (Enter is EnterPressed).
+            TextFieldEvent::Submitted => {}
             TextFieldEvent::EnterPressed => {
                 let caret = live.as_ref().map_or(0, |s| s.cursor());
                 let result = self
@@ -5267,6 +5276,23 @@ impl Render for AppView {
     }
 }
 
+/// Embedded taskbar/window icon, rasterized from
+/// `packaging/common/fgcommit.svg` into `assets/fgcommit.png`.
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../assets/fgcommit.png");
+
+/// Decode the embedded PNG into the window icon (X11; Wayland uses the
+/// `fgcommit` app_id + desktop file). `None` (with a warning log) when
+/// undecodable, so the app still starts without an icon.
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    match image::load_from_memory(WINDOW_ICON_PNG) {
+        Ok(img) => Some(std::sync::Arc::new(img.to_rgba8())),
+        Err(err) => {
+            log::warn!("window icon unavailable: {err}");
+            None
+        }
+    }
+}
+
 /// Build and run the GPUI application.
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
@@ -5292,6 +5318,7 @@ pub fn run() {
                     ..Default::default()
                 }),
                 app_id: Some("fgcommit".to_string()),
+                icon: window_icon(),
                 ..Default::default()
             },
             |_, cx| cx.new(AppView::new),
@@ -5327,6 +5354,17 @@ mod tests {
         tab.base_lines = vec!["one".to_string()];
         tab.snapshot_disk_state(repo);
         tab
+    }
+
+    #[test]
+    fn embedded_icon_is_a_png_asset() {
+        assert!(super::WINDOW_ICON_PNG.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(!super::WINDOW_ICON_PNG.is_empty());
+    }
+
+    #[test]
+    fn window_icon_decodes_for_taskbar() {
+        assert!(super::window_icon().is_some());
     }
 
     #[test]

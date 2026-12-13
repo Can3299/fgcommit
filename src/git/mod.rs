@@ -35,6 +35,8 @@ pub use stash::{StashEntry, drop_stash, list_stashes, pop_stash, stash_push};
 pub use stats::{ChangesStats, compute_changes_stats};
 pub use status::{FileChangeKind, FileStatus, load_status};
 
+use anyhow::{Context, Result};
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 /// Typed errors for the git layer. They are converted into `anyhow::Error`
@@ -52,5 +54,161 @@ pub enum GitError {
 impl From<git2::Error> for GitError {
     fn from(err: git2::Error) -> Self {
         GitError::Git(err.message().to_string())
+    }
+}
+
+/// Lexically reject a repository-relative path that could escape the
+/// worktree: absolute paths and any `..`, root, or prefix component.
+pub(crate) fn validate_rel_path(rel_path: &Path) -> Result<()> {
+    if rel_path.is_absolute() {
+        return Err(anyhow::anyhow!(
+            "path {} escapes the repository",
+            rel_path.display()
+        ));
+    }
+    for component in rel_path.components() {
+        if matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(anyhow::anyhow!(
+                "path {} escapes the repository",
+                rel_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `rel_path` inside `repo_path`, requiring containment after
+/// canonicalization: the canonical parent directory must stay within
+/// the canonical repository root, so symlinked parents escaping the
+/// worktree are rejected. The parent directory must already exist;
+/// callers that create directories use [`resolve_inside_repo_for_save`].
+pub(crate) fn resolve_inside_repo(repo_path: &Path, rel_path: &Path) -> Result<PathBuf> {
+    validate_rel_path(rel_path)?;
+    let file_name = rel_path
+        .file_name()
+        .with_context(|| format!("invalid repository-relative path {}", rel_path.display()))?;
+    let repo_root = std::fs::canonicalize(repo_path)
+        .with_context(|| format!("cannot resolve repository path {}", repo_path.display()))?;
+    let joined = repo_path.join(rel_path);
+    let parent = joined.parent().unwrap_or(repo_path);
+    let parent = if parent.as_os_str().is_empty() {
+        repo_path
+    } else {
+        parent
+    };
+    let parent_canonical = std::fs::canonicalize(parent)
+        .with_context(|| format!("cannot read {}", rel_path.display()))?;
+    if !parent_canonical.starts_with(&repo_root) {
+        return Err(anyhow::anyhow!(
+            "path {} escapes the repository",
+            rel_path.display()
+        ));
+    }
+    Ok(parent_canonical.join(file_name))
+}
+
+/// Resolve `rel_path` for writing: verify the deepest existing
+/// ancestor stays inside the repository *before* creating missing
+///parent directories, then create them and resolve with
+/// [`resolve_inside_repo`]. Returns the contained absolute target.
+pub(crate) fn resolve_inside_repo_for_save(repo_path: &Path, rel_path: &Path) -> Result<PathBuf> {
+    validate_rel_path(rel_path)?;
+    let repo_root = std::fs::canonicalize(repo_path)
+        .with_context(|| format!("cannot resolve repository path {}", repo_path.display()))?;
+    let joined = repo_path.join(rel_path);
+    let parent = joined.parent().unwrap_or(repo_path);
+    // Deepest existing ancestor must be contained before we create
+    // anything through it (a symlinked ancestor may point outside).
+    let mut ancestor: &Path = parent;
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(next) if !next.as_os_str().is_empty() => ancestor = next,
+            _ => break,
+        }
+    }
+    let ancestor_canonical = std::fs::canonicalize(ancestor)
+        .with_context(|| format!("cannot resolve parent of {}", rel_path.display()))?;
+    if !ancestor_canonical.starts_with(&repo_root) {
+        return Err(anyhow::anyhow!(
+            "path {} escapes the repository",
+            rel_path.display()
+        ));
+    }
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create directory {}", parent.display()))?;
+    }
+    resolve_inside_repo(repo_path, rel_path)
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::{resolve_inside_repo, resolve_inside_repo_for_save, validate_rel_path};
+    use crate::git::{load_text_content, save_file_content};
+    use std::path::Path;
+
+    #[test]
+    fn traversal_and_absolute_paths_are_rejected() {
+        assert!(validate_rel_path(Path::new("../evil.txt")).is_err());
+        assert!(validate_rel_path(Path::new("a/../../evil.txt")).is_err());
+        assert!(validate_rel_path(Path::new("/etc/passwd")).is_err());
+        assert!(validate_rel_path(Path::new("a/b.txt")).is_ok());
+        assert!(validate_rel_path(Path::new("a/./b.txt")).is_ok());
+    }
+
+    #[test]
+    fn resolve_rejects_parent_traversal() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        assert!(resolve_inside_repo(dir.path(), Path::new("../evil.txt")).is_err());
+        assert!(resolve_inside_repo(dir.path(), Path::new("/abs/evil.txt")).is_err());
+    }
+
+    #[test]
+    fn symlinked_parent_escape_is_rejected() {
+        let repo = tempfile::tempdir().expect("test tempdir must be creatable");
+        let outside = tempfile::tempdir().expect("test tempdir must be creatable");
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").expect("write must work");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("link"))
+            .expect("symlink must work");
+        #[cfg(unix)]
+        {
+            assert!(
+                resolve_inside_repo(repo.path(), Path::new("link/secret.txt")).is_err(),
+                "load through a symlinked parent escaping the repo must be rejected"
+            );
+            assert!(
+                resolve_inside_repo_for_save(repo.path(), Path::new("link/new.txt")).is_err(),
+                "save through a symlinked parent escaping the repo must be rejected"
+            );
+            assert!(
+                load_text_content(repo.path(), Path::new("link/secret.txt")).is_err(),
+                "load_text_content must not read outside the repo"
+            );
+            assert!(
+                save_file_content(repo.path(), Path::new("link/new.txt"), "x\n").is_err(),
+                "save_file_content must not write outside the repo"
+            );
+            assert!(
+                !outside.path().join("new.txt").exists(),
+                "rejected save must not create the outside file"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_save_and_load_round_trip_is_unaffected() {
+        let repo = tempfile::tempdir().expect("test tempdir must be creatable");
+        save_file_content(repo.path(), Path::new("a/b/c.txt"), "hello\n")
+            .expect("nested save must work");
+        let loaded =
+            load_text_content(repo.path(), Path::new("a/b/c.txt")).expect("nested load must work");
+        assert_eq!(loaded, "hello\n");
+        // Traversal through the public entry points is rejected too.
+        assert!(save_file_content(repo.path(), Path::new("../evil.txt"), "x\n").is_err());
+        assert!(load_text_content(repo.path(), Path::new("/etc/hostname")).is_err());
     }
 }
