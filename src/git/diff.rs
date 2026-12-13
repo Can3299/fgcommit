@@ -75,6 +75,9 @@ pub fn load_diff_with_context(
     opts.context_lines(context_lines)
         .interhunk_lines(context_lines)
         .minimal(true)
+        // Pathspecs are repository paths from the status list, not patterns:
+        // a file named e.g. `a[1].txt` must match literally, not as fnmatch.
+        .disable_pathspec_match(true)
         .pathspec(rel_path)
         .include_untracked(is_rename)
         .recurse_untracked_dirs(is_rename)
@@ -372,9 +375,12 @@ pub fn split_content_lines(content: &str) -> (Vec<String>, bool) {
 /// Inline editing is disabled for truncated diffs: the model would not cover
 /// the whole file and saving could drop unseen lines.
 pub fn is_truncated_diff(lines: &[DiffLine]) -> bool {
+    // Only the synthetic footer is a hunk header with this text; matching on
+    // content alone would misclassify file content that happens to contain
+    // the same phrase.
     lines
         .iter()
-        .any(|l| l.content.contains("diff truncated at"))
+        .any(|l| l.kind == DiffLineKind::HunkHeader && l.content.contains("diff truncated at"))
 }
 
 /// Whether the diff contains binary content (not line-editable).

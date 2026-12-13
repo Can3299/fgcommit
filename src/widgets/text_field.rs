@@ -19,6 +19,7 @@
 //! container.
 
 use crate::theme;
+use crate::widgets::text_core;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -96,44 +97,44 @@ pub enum TextFieldStyle {
 /// Register the text-field keybindings on the app. Call once at startup.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, None),
-        KeyBinding::new("delete", Delete, None),
-        KeyBinding::new("ctrl-backspace", DeleteWordBack, None),
-        KeyBinding::new("ctrl-delete", DeleteWordForward, None),
-        KeyBinding::new("left", Left, None),
-        KeyBinding::new("right", Right, None),
-        KeyBinding::new("ctrl-left", WordLeft, None),
-        KeyBinding::new("ctrl-right", WordRight, None),
-        KeyBinding::new("shift-left", SelectLeft, None),
-        KeyBinding::new("shift-right", SelectRight, None),
-        KeyBinding::new("shift-ctrl-left", SelectWordLeft, None),
-        KeyBinding::new("shift-ctrl-right", SelectWordRight, None),
-        KeyBinding::new("enter", Enter, None),
-        KeyBinding::new("up", Up, None),
-        KeyBinding::new("down", Down, None),
-        KeyBinding::new("home", Home, None),
-        KeyBinding::new("end", End, None),
-        KeyBinding::new("shift-home", SelectHome, None),
-        KeyBinding::new("shift-end", SelectEnd, None),
+        KeyBinding::new("backspace", Backspace, Some("TextField")),
+        KeyBinding::new("delete", Delete, Some("TextField")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBack, Some("TextField")),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("TextField")),
+        KeyBinding::new("left", Left, Some("TextField")),
+        KeyBinding::new("right", Right, Some("TextField")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("TextField")),
+        KeyBinding::new("ctrl-right", WordRight, Some("TextField")),
+        KeyBinding::new("shift-left", SelectLeft, Some("TextField")),
+        KeyBinding::new("shift-right", SelectRight, Some("TextField")),
+        KeyBinding::new("shift-ctrl-left", SelectWordLeft, Some("TextField")),
+        KeyBinding::new("shift-ctrl-right", SelectWordRight, Some("TextField")),
+        KeyBinding::new("enter", Enter, Some("TextField")),
+        KeyBinding::new("up", Up, Some("TextField")),
+        KeyBinding::new("down", Down, Some("TextField")),
+        KeyBinding::new("home", Home, Some("TextField")),
+        KeyBinding::new("end", End, Some("TextField")),
+        KeyBinding::new("shift-home", SelectHome, Some("TextField")),
+        KeyBinding::new("shift-end", SelectEnd, Some("TextField")),
         // GPUI's static Keystroke::parse rejects the secondary modifier
         // alias (it needs parse_with_os); use platform literals instead:
         // Ctrl elsewhere, Cmd on macOS.
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("ctrl-a", SelectAll, Some("TextField")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new("cmd-a", SelectAll, Some("TextField")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-c", Copy, None),
+        KeyBinding::new("ctrl-c", Copy, Some("TextField")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-c", Copy, None),
+        KeyBinding::new("cmd-c", Copy, Some("TextField")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("ctrl-v", Paste, Some("TextField")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-v", Paste, Some("TextField")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("ctrl-x", Cut, Some("TextField")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new("cmd-x", Cut, Some("TextField")),
     ]);
 }
 
@@ -141,10 +142,10 @@ pub fn init(cx: &mut App) {
 // Pure single-line text logic
 // ---------------------------------------------------------------------------
 
-/// Whether `ch` counts as a word character for word movement.
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
+/// Hard cap on editor content (bytes). Paste/IME inserts beyond the cap
+/// are truncated so a huge clipboard payload cannot freeze the UI thread
+/// with whole-text grapheme scans and line shaping.
+pub const MAX_EDITOR_BYTES: usize = 512 * 1024;
 
 /// Collapse every run of line breaks (`\n`, `\r\n`, `\r`) into a single
 /// space and drop other C0 control characters except tab. This is the
@@ -312,88 +313,28 @@ impl TextState {
 
     /// Clamp an offset into bounds and snap it to a char boundary.
     fn clamp_boundary(&self, offset: usize) -> usize {
-        let mut offset = offset.min(self.text.len());
-        while offset > 0 && !self.text.is_char_boundary(offset) {
-            offset -= 1;
-        }
-        offset
+        text_core::clamp_boundary(&self.text, offset)
     }
 
     /// Previous grapheme boundary strictly below `offset` (0 at start).
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+        text_core::previous_boundary(&self.text, offset)
     }
 
     /// Next grapheme boundary strictly above `offset` (`len` at end).
     fn next_boundary(&self, offset: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .find(|(idx, _)| *idx > offset)
-            .map(|(idx, _)| idx)
-            .unwrap_or_else(|| self.text.len())
-    }
-
-    /// Grapheme starts plus a trailing `len` sentinel.
-    fn grapheme_starts(&self) -> Vec<usize> {
-        let mut starts: Vec<usize> = self.text.grapheme_indices(true).map(|(i, _)| i).collect();
-        starts.push(self.text.len());
-        starts
-    }
-
-    /// First char of each grapheme cluster, in order.
-    fn grapheme_first_chars(&self) -> Vec<char> {
-        self.text
-            .graphemes(true)
-            .filter_map(|g| g.chars().next())
-            .collect()
+        text_core::next_boundary(&self.text, offset)
     }
 
     /// Start of the previous word: skip separators backwards, then skip
     /// word graphemes backwards.
     fn previous_word_boundary(&self, offset: usize) -> usize {
-        let starts = self.grapheme_starts();
-        let chars = self.grapheme_first_chars();
-        let mut pos = starts.iter().filter(|&&s| s < offset).count();
-        while pos > 0 {
-            match chars.get(pos - 1) {
-                Some(ch) if is_word_char(*ch) => break,
-                Some(_) => pos -= 1,
-                None => break,
-            }
-        }
-        while pos > 0 {
-            match chars.get(pos - 1) {
-                Some(ch) if is_word_char(*ch) => pos -= 1,
-                _ => break,
-            }
-        }
-        starts.get(pos).copied().unwrap_or(0)
+        text_core::previous_word_boundary(&self.text, offset)
     }
 
     /// End of the next word: skip separators, then word graphemes.
     fn next_word_boundary(&self, offset: usize) -> usize {
-        let starts = self.grapheme_starts();
-        let chars = self.grapheme_first_chars();
-        let total = chars.len();
-        let mut pos = starts.iter().filter(|&&s| s < offset).count().min(total);
-        while pos < total {
-            match chars.get(pos) {
-                Some(ch) if is_word_char(*ch) => break,
-                Some(_) => pos += 1,
-                None => break,
-            }
-        }
-        while pos < total {
-            match chars.get(pos) {
-                Some(ch) if is_word_char(*ch) => pos += 1,
-                _ => break,
-            }
-        }
-        starts.get(pos).copied().unwrap_or(self.text.len())
+        text_core::next_word_boundary(&self.text, offset)
     }
 
     /// Move the caret to `offset`, collapsing any selection.
@@ -492,7 +433,17 @@ impl TextState {
         next.push_str(&replacement);
         next.push_str(&self.text[end..]);
         self.text = next;
-        self.cursor = start + replacement.len();
+        if self.text.len() > MAX_EDITOR_BYTES {
+            let mut cut = MAX_EDITOR_BYTES;
+            while cut > 0 && !self.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.text.truncate(cut);
+        }
+        self.cursor = (start + replacement.len()).min(self.text.len());
+        while self.cursor > 0 && !self.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
         self.anchor = self.cursor;
         // Keep the scroll offset inside the (possibly shorter) text; the
         // element refines it against the real field width each frame.
@@ -623,6 +574,17 @@ impl TextFieldView {
     /// Replace the editing state wholesale (owner resync after a
     /// structural transition such as split/merge/revert).
     pub fn replace_state(&mut self, state: TextState, cx: &mut Context<Self>) {
+        // Skip no-op replacements: owners resync from observe callbacks,
+        // and an unconditional notify here could re-enter that observer
+        // forever (busy rollback loop). Compare the full editing state.
+        if self.state.text == state.text
+            && self.state.cursor == state.cursor
+            && self.state.anchor == state.anchor
+            && self.state.scroll_grapheme == state.scroll_grapheme
+            && self.marked_range.is_none()
+        {
+            return;
+        }
         self.state = state;
         self.marked_range = None;
         cx.notify();
@@ -1165,7 +1127,7 @@ impl gpui::Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), gpui::hsla(0., 0., 0., 0.35))
+            (input.placeholder.clone(), theme::placeholder_color().into())
         } else {
             (content, style.color)
         };
@@ -1226,11 +1188,12 @@ impl gpui::Element for TextElement {
         let scroll_update = if input.state.text().is_empty() {
             None
         } else {
-            let scroll_x = line.x_for_index(input.state.scroll_byte_offset());
+            let scroll_offset = input.state.scroll_byte_offset();
+            let scroll_x = line.x_for_index(scroll_offset);
             let width = bounds.size.width;
             let mut visible = 0usize;
             for (byte, _) in input.state.text().grapheme_indices(true) {
-                if byte < input.state.scroll_byte_offset() {
+                if byte < scroll_offset {
                     continue;
                 }
                 if line.x_for_index(byte) - scroll_x <= width {
@@ -1379,6 +1342,7 @@ impl Render for TextFieldView {
                     .rounded(px(theme::RADIUS_INPUT))
                     .line_height(px(24.))
                     .text_size(px(theme::TEXT_SIZE_BODY))
+                    .focus(|this| this.border_color(theme::accent()))
             })
             .when(self.style == TextFieldStyle::InlineRow, |this| {
                 this.bg(rgba(0x00000000))

@@ -45,15 +45,18 @@ pub fn checkout_commit(repo_path: &Path, oid_hex: &str) -> Result<String> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
     let oid = parse_oid(repo_path, oid_hex)?;
-    repo.find_commit(oid)
+    let commit = repo
+        .find_commit(oid)
         .with_context(|| format!("failed to resolve commit {oid_hex}"))?;
     ensure_clean(&repo)?;
-    repo.set_head_detached(oid)
-        .with_context(|| format!("failed to detach HEAD at {}", short_of(oid_hex)))?;
+    // Check the tree out first and detach HEAD only on success, so a failed
+    // checkout never strands HEAD detached over the old working copy.
     let mut builder = CheckoutBuilder::new();
     builder.force();
-    repo.checkout_head(Some(&mut builder))
+    repo.checkout_tree(commit.as_object(), Some(&mut builder))
         .context("failed to check out commit into working copy")?;
+    repo.set_head_detached(oid)
+        .with_context(|| format!("failed to detach HEAD at {}", short_of(oid_hex)))?;
     Ok(format!(
         "Checked out {} (detached HEAD).",
         short_of(oid_hex)

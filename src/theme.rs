@@ -81,6 +81,12 @@ pub fn text_muted() -> Rgba {
     rgb(0.60, 0.62, 0.70)
 }
 
+/// Placeholder text in editors (muted tone at reduced alpha, readable on
+/// the near-black input background).
+pub fn placeholder_color() -> Rgba {
+    rgba(0.62, 0.64, 0.72, 0.65)
+}
+
 /// Text on accent/danger solid backgrounds.
 pub fn text_on_accent() -> Rgba {
     rgb(1.0, 1.0, 1.0)

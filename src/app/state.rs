@@ -387,7 +387,12 @@ impl DiffTab {
         };
         let start = snap(selection.start);
         let end = snap(selection.end.max(start));
-        let inserted = crate::widgets::text_area::sanitize_multi_line(clipboard);
+        // Bound the payload before splitting: a huge clipboard must not
+        // allocate an unbounded line vector on the UI thread. Over-cap
+        // pastes are truncated here and still subject to the inserted-line
+        // cap in `break_row_lines`.
+        let capped: String = clipboard.chars().take(128 * 1024).collect();
+        let inserted = crate::widgets::text_area::sanitize_multi_line(&capped);
         let caret_byte = start + inserted.len();
         let full = format!("{}{}{}", &text[..start], inserted, &text[end..]);
         let focus_line = full[..caret_byte].matches('\n').count();
@@ -528,7 +533,9 @@ pub struct HistoricCommitView {
     pub details: CommitDetails,
     pub open_file: Option<PathBuf>,
     pub file_diffs: HashMap<PathBuf, Vec<DiffLine>>,
-    pub loading_diff: bool,
+    /// Path whose diff is currently loading, if any. Per-path (not a bool)
+    /// so a fast-arriving diff for file A cannot clear file B's spinner.
+    pub loading_diff_path: Option<PathBuf>,
     /// Per-file expanded per-hunk gap indexes.
     pub expanded_gaps: HashMap<PathBuf, HashSet<usize>>,
 }
@@ -539,7 +546,7 @@ impl HistoricCommitView {
             details,
             open_file: None,
             file_diffs: HashMap::new(),
-            loading_diff: false,
+            loading_diff_path: None,
             expanded_gaps: HashMap::new(),
         }
     }
@@ -608,6 +615,10 @@ pub struct Toast {
 pub struct AppState {
     /// Absolute path of the repository workdir.
     pub repo_path: PathBuf,
+    /// Last repository load failure (not a repo, bare repo, unreadable).
+    /// Shown as an empty state instead of repeated error toasts; cleared
+    /// by the next successful status load.
+    pub repo_error: Option<String>,
     /// Commit title (single line, required).
     pub commit_title: String,
     /// Commit body text (optional, multi-line). Kept as a plain string
@@ -651,14 +662,9 @@ pub struct AppState {
     pub working_visible: bool,
     /// Current animation frame of the working indicator spinner.
     pub spinner_frame: usize,
-    /// Two-step discard confirmation flag.
-    pub confirm_discard: bool,
     /// Whether the commit options menu (secondary actions under the
     /// split Commit button) is expanded.
     pub commit_options_open: bool,
-    /// Repository-relative path awaiting per-file discard confirmation.
-    /// `None` means no per-file discard is armed.
-    pub pending_discard: Option<PathBuf>,
     /// Open state of the history right-click context menu. `None` hides it.
     pub history_context_menu: Option<HistoryContextMenu>,
     /// Last cursor position seen over a history row. Used to place the
@@ -670,8 +676,6 @@ pub struct AppState {
     /// Every hover enter/leave bumps it so stale timers cannot close a
     /// re-hovered menu.
     pub menu_close_seq: u64,
-    /// Commit id awaiting hard-reset confirmation (two-step, like discard).
-    pub pending_history_reset: Option<String>,
     /// Branch name typed into the history context menu.
     pub new_branch_name: String,
     /// Manual refresh forces open tabs to reload even when their on-disk
@@ -701,14 +705,13 @@ pub struct AppState {
     pub stash_list_loading: bool,
     /// Cached stash entries shown in the stash list overlay.
     pub stash_list: Vec<StashEntry>,
-    /// Stash index awaiting drop confirmation (two-step, like discard).
-    pub pending_stash_drop: Option<usize>,
 }
 
 impl AppState {
     pub fn new(repo_path: PathBuf) -> Self {
         Self {
             repo_path,
+            repo_error: None,
             commit_title: String::new(),
             commit_body: String::new(),
             files: Vec::new(),
@@ -726,14 +729,11 @@ impl AppState {
             busy_seq: 0,
             working_visible: false,
             spinner_frame: 0,
-            confirm_discard: false,
             commit_options_open: false,
-            pending_discard: None,
             history_context_menu: None,
             last_cursor: None,
             menu_hovered: false,
             menu_close_seq: 0,
-            pending_history_reset: None,
             new_branch_name: String::new(),
             force_tab_refresh: false,
             changes_stats: None,
@@ -745,7 +745,6 @@ impl AppState {
             stash_list_open: false,
             stash_list_loading: false,
             stash_list: Vec::new(),
-            pending_stash_drop: None,
         }
     }
 
@@ -915,7 +914,6 @@ impl AppState {
     pub fn open_stash_editor(&mut self) {
         self.commit_options_open = false;
         self.stash_editor_open = true;
-        self.pending_stash_drop = None;
     }
 
     /// Close the stash message editor.
@@ -936,7 +934,6 @@ impl AppState {
         self.commit_options_open = false;
         self.stash_list_open = true;
         self.stash_list_loading = true;
-        self.pending_stash_drop = None;
         self.clear_toast();
     }
 
@@ -944,7 +941,6 @@ impl AppState {
     pub fn close_stash_list(&mut self) {
         self.stash_list_open = false;
         self.stash_list_loading = false;
-        self.pending_stash_drop = None;
         self.clear_toast();
     }
 
@@ -964,90 +960,12 @@ impl AppState {
         }
     }
 
-    /// Two-step drop confirmation for one stash entry. First call arms
-    /// the confirmation (with a persistent prompt toast) and returns
-    /// `false`; a second call for the same entry disarms and returns
-    /// `true` (the caller executes the drop).
-    pub fn arm_drop_stash(&mut self, index: usize) -> bool {
-        if self.pending_stash_drop == Some(index) {
-            self.pending_stash_drop = None;
-            true
-        } else {
-            self.pending_stash_drop = Some(index);
-            self.set_toast(
-                format!("Click Drop again to permanently delete stash #{index}."),
-                ToastKind::Info,
-            );
-            false
-        }
-    }
-
-    /// Two-step discard confirmation for one file. See [`Self::arm_drop_stash`].
-    pub fn arm_discard_file(&mut self, path: PathBuf) -> bool {
-        let armed = self.pending_discard.as_ref() == Some(&path);
-        if armed {
-            self.pending_discard = None;
-            true
-        } else {
-            self.pending_discard = Some(path.clone());
-            self.set_toast(
-                format!(
-                    "Press discard again to confirm discarding {}.",
-                    path.display()
-                ),
-                ToastKind::Info,
-            );
-            false
-        }
-    }
-
-    /// Two-step discard-all confirmation. See [`Self::arm_drop_stash`].
-    pub fn arm_discard_all(&mut self) -> bool {
-        if self.confirm_discard {
-            self.confirm_discard = false;
-            true
-        } else {
-            self.confirm_discard = true;
-            self.set_toast(
-                "Press Discard again to confirm, or Cancel.".to_string(),
-                ToastKind::Info,
-            );
-            false
-        }
-    }
-
-    /// Arm the hard-reset confirmation for `oid` (persistent prompt toast).
-    pub fn arm_history_reset(&mut self, oid: String) {
-        let short: String = oid.chars().take(8).collect();
-        self.pending_history_reset = Some(oid);
-        self.set_toast(
-            format!("Reset current branch to {short}? Press Reset again to confirm, or Cancel."),
-            ToastKind::Info,
-        );
-    }
-
-    /// Take the armed hard-reset target, if any.
-    pub fn take_history_reset(&mut self) -> Option<String> {
-        self.pending_history_reset.take()
-    }
-
-    /// Cancel every pending confirmation and hide the toast. This is
-    /// both the master's Cancel and Dismiss semantics (identical there).
-    pub fn cancel_discard(&mut self) {
-        self.confirm_discard = false;
-        self.pending_discard = None;
-        self.pending_history_reset = None;
-        self.pending_stash_drop = None;
-        self.clear_toast();
-    }
-
     /// Open the history context menu at `position`.
     pub fn open_history_menu(&mut self, oid: String, position: Point<Pixels>) {
         self.history_context_menu = Some(HistoryContextMenu { oid, position });
         self.menu_hovered = false;
         // Invalidate any pending delayed-close timer.
         self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
-        self.pending_history_reset = None;
     }
 
     /// Close the history context menu (action-style close).
@@ -1055,7 +973,6 @@ impl AppState {
         self.history_context_menu = None;
         self.menu_hovered = false;
         self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
-        self.pending_history_reset = None;
     }
 
     /// Close every overlay (Escape / menu backdrop semantics, master
@@ -1065,12 +982,10 @@ impl AppState {
         self.history_context_menu = None;
         self.menu_hovered = false;
         self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
-        self.pending_history_reset = None;
         self.new_branch_name.clear();
         self.stash_editor_open = false;
         self.stash_list_open = false;
         self.stash_list_loading = false;
-        self.pending_stash_drop = None;
         self.clear_toast();
     }
 
@@ -1091,7 +1006,6 @@ impl AppState {
     /// checks the seq guard with `should_close_menu` first).
     pub fn expire_history_menu(&mut self) {
         self.history_context_menu = None;
-        self.pending_history_reset = None;
         self.new_branch_name.clear();
         self.clear_toast();
     }

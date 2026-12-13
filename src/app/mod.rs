@@ -29,15 +29,18 @@ use crate::theme;
 use crate::widgets::text_area::TextAreaView;
 use crate::widgets::text_field::{TextFieldEvent, TextFieldView};
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Size, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, PromptLevel,
+    PromptResponse, ScrollHandle, Size, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, size,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 actions!(fgcommit_app, [QuitApp, CloseOverlays]);
+
+actions!(fgcommit_prompt, [PromptCancel]);
 
 /// Default window size: a landscape rectangle sized for the two-pane
 /// layout (400px left pane plus the right-hand viewer).
@@ -65,6 +68,10 @@ const TOOLTIP_DELAY: Duration = Duration::from_millis(400);
 /// Braille spinner frames for the working indicator.
 const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
+/// Background content-load outcome plus the disk fingerprint captured
+/// inside the job before reading (mtime, size).
+type ContentLoadResult = Result<(Result<String, String>, Option<(SystemTime, u64)>), String>;
+
 /// Current spinner glyph for the working indicator.
 fn spinner_glyph(frame: usize) -> char {
     SPINNER_FRAMES
@@ -88,7 +95,7 @@ fn should_close_menu(timer_seq: u64, current_seq: u64, hovered: bool) -> bool {
 /// generalized from the fixed 1280x800 default to the live window size).
 fn menu_offset(position: Point<Pixels>, window_size: Size<Pixels>) -> (f32, f32) {
     const MENU_WIDTH: f32 = 300.0;
-    const MENU_HEIGHT: f32 = 480.0;
+    const MENU_HEIGHT: f32 = 360.0;
     const MARGIN: f32 = 8.0;
     let max_x = (f32::from(window_size.width) - MENU_WIDTH).max(MARGIN);
     let max_y = (f32::from(window_size.height) - MENU_HEIGHT).max(MARGIN);
@@ -104,14 +111,6 @@ enum HistoryOp {
     Reset(String),
     Revert(String),
     Branch(String, String),
-}
-
-/// Pending tooltip: text and anchor captured from the hovered widget.
-#[derive(Debug, Clone)]
-struct TooltipData {
-    text: String,
-    pos: Point<Pixels>,
-    since: Instant,
 }
 
 /// Human friendly relative time ("5m ago", "3h ago", "4d ago").
@@ -230,9 +229,6 @@ pub struct AppView {
     root_focus: FocusHandle,
     /// Whether the Changes statistics card is expanded.
     stats_open: bool,
-    /// Pending/visible tooltip (raw GPUI has no tooltip element).
-    tooltip: Option<TooltipData>,
-    tooltip_shown: bool,
     /// Per-row inline editors keyed by (tab path, row key). Entities
     /// persist across re-renders so caret/focus/selection survive;
     /// `DiffTab::row_contents` mirrors their text into the model.
@@ -242,6 +238,31 @@ pub struct AppView {
     pending_focus: Option<Entity<TextFieldView>>,
     /// The 2-second polling loop; held so dropping it cannot cancel it.
     _poll_task: Option<Task<()>>,
+    /// Repository generation, bumped on every repo switch. Background
+    /// results stamped with an older generation are dropped on arrival so
+    /// a slow load from the previous repository can never be applied to
+    /// the new one.
+    repo_gen: u64,
+    /// Monotonic sequence source for load generations (see `repo_gen`).
+    next_load_seq: u64,
+    /// Latest issued load sequence per diff path / content path / commit
+    /// details oid / historic file diff, so out-of-order completions of
+    /// the same load cannot overwrite fresher results.
+    diff_loads: HashMap<PathBuf, u64>,
+    content_loads: HashMap<PathBuf, u64>,
+    details_loads: HashMap<String, u64>,
+    history_diff_loads: HashMap<(String, PathBuf), u64>,
+    /// Latest issued sequence for the singleton loads (status/history/stats/stash list).
+    status_load_seq: u64,
+    history_load_seq: u64,
+    stats_load_seq: u64,
+    stash_list_load_seq: u64,
+    /// Scroll handles, replaced with a fresh handle whenever the visible
+    /// document changes (tab switch, commit switch, repo switch) so scroll
+    /// positions never leak across documents that share a container id.
+    left_scroll: ScrollHandle,
+    working_scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
 }
 
 impl AppView {
@@ -292,11 +313,22 @@ impl AppView {
             branch_name_input,
             root_focus: cx.focus_handle(),
             stats_open: false,
-            tooltip: None,
-            tooltip_shown: false,
             row_editors: HashMap::new(),
             pending_focus: None,
             _poll_task: None,
+            repo_gen: 0,
+            next_load_seq: 0,
+            diff_loads: HashMap::new(),
+            content_loads: HashMap::new(),
+            details_loads: HashMap::new(),
+            history_diff_loads: HashMap::new(),
+            status_load_seq: 0,
+            history_load_seq: 0,
+            stats_load_seq: 0,
+            stash_list_load_seq: 0,
+            left_scroll: ScrollHandle::new(),
+            working_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
         };
         view.refresh_status(cx, true);
         view.load_history(cx, false);
@@ -310,16 +342,101 @@ impl AppView {
         let seq = self.state.mark_busy();
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(WORKING_DELAY).await;
-            match view.update(cx, |view, cx| {
+            let shown = match view.update(cx, |view, cx| {
                 if view.state.show_working_if_current(seq) {
                     cx.notify();
+                    true
+                } else {
+                    false
                 }
             }) {
-                Ok(()) => {}
-                Err(err) => log::error!("view gone while showing working indicator: {err:#}"),
+                Ok(shown) => shown,
+                Err(err) => {
+                    log::error!("view gone while showing working indicator: {err:#}");
+                    false
+                }
+            };
+            if !shown {
+                return;
+            }
+            // Tick only while the indicator is visible for this operation;
+            // the idle app no longer wakes up 8x/sec for the spinner.
+            loop {
+                cx.background_executor().timer(SPINNER_INTERVAL).await;
+                match view.update(cx, |view, cx| {
+                    if view.state.busy && view.state.busy_seq == seq && view.state.working_visible {
+                        view.state.advance_spinner();
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => {
+                        log::error!("view gone while advancing spinner: {err:#}");
+                        break;
+                    }
+                }
             }
         })
         .detach();
+    }
+
+    /// Next load-generation sequence number (wrapping, like toast seqs).
+    fn next_seq(&mut self) -> u64 {
+        self.next_load_seq = self.next_load_seq.wrapping_add(1);
+        self.next_load_seq
+    }
+
+    /// Claim a new diff-load generation for `path`; returns (repo_gen, seq).
+    fn claim_diff_load(&mut self, path: &Path) -> (u64, u64) {
+        let seq = self.next_seq();
+        self.diff_loads.insert(path.to_path_buf(), seq);
+        (self.repo_gen, seq)
+    }
+
+    fn diff_load_current(&self, path: &Path, generation: u64, seq: u64) -> bool {
+        generation == self.repo_gen && self.diff_loads.get(path) == Some(&seq)
+    }
+
+    /// Claim a new content-load generation for `path`; returns (repo_gen, seq).
+    fn claim_content_load(&mut self, path: &Path) -> (u64, u64) {
+        let seq = self.next_seq();
+        self.content_loads.insert(path.to_path_buf(), seq);
+        (self.repo_gen, seq)
+    }
+
+    fn content_load_current(&self, path: &Path, generation: u64, seq: u64) -> bool {
+        generation == self.repo_gen && self.content_loads.get(path) == Some(&seq)
+    }
+
+    /// Claim a new commit-details generation for `oid`; returns (repo_gen, seq).
+    fn claim_details_load(&mut self, oid: &str) -> (u64, u64) {
+        let seq = self.next_seq();
+        self.details_loads.insert(oid.to_string(), seq);
+        (self.repo_gen, seq)
+    }
+
+    fn details_load_current(&self, oid: &str, generation: u64, seq: u64) -> bool {
+        generation == self.repo_gen && self.details_loads.get(oid) == Some(&seq)
+    }
+
+    /// Claim a new historic-diff generation; returns (repo_gen, seq).
+    fn claim_history_diff_load(&mut self, oid: &str, path: &Path) -> (u64, u64) {
+        let seq = self.next_seq();
+        self.history_diff_loads
+            .insert((oid.to_string(), path.to_path_buf()), seq);
+        (self.repo_gen, seq)
+    }
+
+    fn history_diff_load_current(&self, oid: &str, path: &Path, generation: u64, seq: u64) -> bool {
+        generation == self.repo_gen
+            && self
+                .history_diff_loads
+                .get(&(oid.to_string(), path.to_path_buf()))
+                == Some(&seq)
     }
 
     fn show_toast(
@@ -359,6 +476,40 @@ impl AppView {
         self.show_toast(text, ToastKind::Info, INFO_TOAST_DURATION, cx);
     }
 
+    /// Ask a modal confirmation via GPUI's native prompt machinery and
+    /// run `on_answer` with the chosen button index on the foreground
+    /// thread. The first answer is always "Cancel" (index 0), which the
+    /// themed prompt builder also maps Escape to.
+    #[allow(clippy::too_many_arguments)] // mirrors Window::prompt's own parameter list
+    fn prompt_confirm<F>(
+        &mut self,
+        window: &mut Window,
+        level: PromptLevel,
+        message: &str,
+        detail: Option<&str>,
+        answers: &[&str],
+        cx: &mut Context<Self>,
+        on_answer: F,
+    ) where
+        F: FnOnce(&mut Self, usize, &mut Context<Self>) + 'static,
+    {
+        let receiver = window.prompt(level, message, detail, answers, cx);
+        cx.spawn(async move |view, cx| {
+            let answer = match receiver.await {
+                Ok(index) => index,
+                Err(_) => {
+                    log::debug!("confirmation prompt closed without an answer");
+                    return;
+                }
+            };
+            match view.update(cx, |view, cx| on_answer(view, answer, cx)) {
+                Ok(()) => {}
+                Err(err) => log::error!("view gone while applying prompt answer: {err:#}"),
+            }
+        })
+        .detach();
+    }
+
     /// Run a blocking git job on the background executor and apply its
     /// result on the foreground thread. The job returns `Err(String)`
     /// already formatted for display; the apply closure matches the
@@ -395,36 +546,6 @@ impl AppView {
         self.state.stash_message.clear();
     }
 
-    /// Tooltip hover tracking: remember text/position, restarting the
-    /// delay only when the hovered widget changes.
-    fn tooltip_hover(&mut self, text: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        match self.tooltip.as_mut() {
-            Some(current) if current.text == text => {
-                current.pos = pos;
-                if self.tooltip_shown {
-                    cx.notify();
-                }
-            }
-            _ => {
-                self.tooltip = Some(TooltipData {
-                    text,
-                    pos,
-                    since: Instant::now(),
-                });
-                self.tooltip_shown = false;
-            }
-        }
-    }
-
-    fn tooltip_exit(&mut self, cx: &mut Context<Self>) {
-        if self.tooltip.take().is_some() && self.tooltip_shown {
-            self.tooltip_shown = false;
-            cx.notify();
-        } else {
-            self.tooltip_shown = false;
-        }
-    }
-
     // -- Status ------------------------------------------------------------
 
     /// Load working-copy status on the background executor. Manual
@@ -441,6 +562,9 @@ impl AppView {
             self.begin_busy(cx);
         }
         let repo_path = self.state.repo_path.clone();
+        let generation = self.repo_gen;
+        let seq = self.next_seq();
+        self.status_load_seq = seq;
         let background = cx.background_spawn(async move {
             match crate::git::load_status(&repo_path) {
                 Ok(files) => Ok(files),
@@ -449,46 +573,55 @@ impl AppView {
         });
         cx.spawn(async move |view, cx| {
             let result = background.await;
-            match view.update(cx, |view, cx| match result {
-                Ok(files) => {
-                    if manual {
-                        view.state.clear_busy();
-                    }
-                    if files != view.state.files {
-                        view.state.invalidate_changes_stats();
-                    }
-                    view.state.files = files;
-                    view.state.prune_cache();
-                    view.state.prune_tabs();
-                    if let Some(pending) = view.state.pending_discard.as_ref()
-                        && !view.state.files.iter().any(|f| &f.path == pending)
-                    {
-                        view.state.pending_discard = None;
-                    }
-                    let refresh = open_tab_refresh_paths(&view.state);
-                    view.state.force_tab_refresh = false;
-                    for tab in &refresh {
-                        view.state.diff_cache.remove(&tab.path);
-                        log::debug!("queueing diff refresh for {}", tab.path.display());
-                    }
-                    let refreshes: Vec<(PathBuf, Option<PathBuf>, bool)> = refresh
-                        .into_iter()
-                        .map(|tab| (tab.path, tab.old_path, tab.needs_content))
-                        .collect();
-                    for (path, old_path, needs_content) in refreshes {
-                        view.load_diff(path.clone(), old_path, cx);
-                        if needs_content {
-                            view.load_content(path, cx);
-                        }
-                    }
-                    cx.notify();
+            match view.update(cx, |view, cx| {
+                // Drop superseded loads (a newer poll/manual refresh or a
+                // repo switch happened while this one was in flight).
+                if generation != view.repo_gen || seq != view.status_load_seq {
+                    return;
                 }
-                Err(message) => {
-                    view.state.force_tab_refresh = false;
-                    if manual {
-                        view.state.clear_busy();
+                match result {
+                    Ok(files) => {
+                        view.state.repo_error = None;
+                        if manual {
+                            view.state.clear_busy();
+                        }
+                        if files != view.state.files {
+                            view.state.invalidate_changes_stats();
+                        }
+                        view.state.files = files;
+                        view.state.prune_cache();
+                        view.state.prune_tabs();
+                        let refresh = open_tab_refresh_paths(&view.state);
+                        view.state.force_tab_refresh = false;
+                        for tab in &refresh {
+                            view.state.diff_cache.remove(&tab.path);
+                            log::debug!("queueing diff refresh for {}", tab.path.display());
+                        }
+                        let refreshes: Vec<(PathBuf, Option<PathBuf>, bool)> = refresh
+                            .into_iter()
+                            .map(|tab| (tab.path, tab.old_path, tab.needs_content))
+                            .collect();
+                        for (path, old_path, needs_content) in refreshes {
+                            view.load_diff(path.clone(), old_path, cx);
+                            if needs_content {
+                                view.load_content(path, cx);
+                            }
+                        }
+                        cx.notify();
                     }
-                    view.show_error(message, cx);
+                    Err(message) => {
+                        view.state.force_tab_refresh = false;
+                        if manual {
+                            view.state.clear_busy();
+                            view.show_error(message.clone(), cx);
+                        } else {
+                            // Silent polls must never toast: a missing/broken
+                            // repository would otherwise spam an error every
+                            // poll interval. The empty state shows repo_error.
+                            log::debug!("status poll failed: {message}");
+                        }
+                        view.state.repo_error = Some(message);
+                    }
                 }
             }) {
                 Ok(()) => {}
@@ -498,34 +631,15 @@ impl AppView {
         .detach();
     }
 
-    /// Poll the repository every 2 seconds (cheap `git status`) and
-    /// advance the working spinner while it is visible.
+    /// Poll the repository every 2 seconds (cheap `git status`). Spinner
+    /// animation and tooltips no longer ride this loop: the spinner ticks
+    /// only while visible (see `begin_busy`) and tooltips are native GPUI.
     fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
         self._poll_task = Some(cx.spawn(async move |view, cx| {
-            let mut last_poll = Instant::now();
             loop {
-                cx.background_executor().timer(SPINNER_INTERVAL).await;
-                let due = last_poll.elapsed() >= POLL_INTERVAL;
-                if due {
-                    last_poll = Instant::now();
-                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
                 match view.update(cx, |view, cx| {
-                    if view.state.working_visible {
-                        view.state.advance_spinner();
-                        cx.notify();
-                    }
-                    if !view.tooltip_shown
-                        && view
-                            .tooltip
-                            .as_ref()
-                            .is_some_and(|tip| tip.since.elapsed() >= TOOLTIP_DELAY)
-                    {
-                        view.tooltip_shown = true;
-                        cx.notify();
-                    }
-                    if due {
-                        view.refresh_status(cx, false);
-                    }
+                    view.refresh_status(cx, false);
                 }) {
                     Ok(()) => {}
                     Err(err) => {
@@ -543,6 +657,7 @@ impl AppView {
     fn load_diff(&mut self, path: PathBuf, old_path: Option<PathBuf>, cx: &mut Context<Self>) {
         let repo_path = self.state.repo_path.clone();
         let msg_path = path.clone();
+        let (generation, seq) = self.claim_diff_load(&path);
         let background = cx.background_spawn(async move {
             match crate::git::load_diff(&repo_path, old_path.as_deref(), &path) {
                 Ok(lines) => Ok(lines),
@@ -552,7 +667,7 @@ impl AppView {
         cx.spawn(async move |view, cx| {
             let result = background.await;
             match view.update(cx, |view, cx| {
-                view.apply_diff_loaded(&msg_path, result, cx);
+                view.apply_diff_loaded(&msg_path, generation, seq, result, cx);
             }) {
                 Ok(()) => {}
                 Err(err) => log::error!("view gone while applying diff: {err:#}"),
@@ -564,9 +679,15 @@ impl AppView {
     fn apply_diff_loaded(
         &mut self,
         path: &Path,
+        generation: u64,
+        seq: u64,
         result: Result<Vec<DiffLine>, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.diff_load_current(path, generation, seq) {
+            log::debug!("dropping stale diff load for {}", path.display());
+            return;
+        }
         match result {
             Ok(lines) => {
                 self.state
@@ -610,22 +731,46 @@ impl AppView {
     fn load_content(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let repo_path = self.state.repo_path.clone();
         let msg_path = path.clone();
+        let (generation, seq) = self.claim_content_load(&path);
         self.spawn_bg(
             cx,
-            move || crate::git::load_text_content(&repo_path, &path).map_err(|e| format!("{e:#}")),
-            move |view, result, cx| view.apply_content_loaded(&msg_path, result, cx),
+            move || {
+                // Fingerprint captured before the read, inside the job: if
+                // the file changes during the read, the fingerprint is the
+                // older one and the next poll reloads (safe direction).
+                // Snapshotting at apply time could mask a missed edit.
+                let fingerprint = std::fs::metadata(repo_path.join(&path))
+                    .ok()
+                    .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+                let loaded =
+                    crate::git::load_text_content(&repo_path, &path).map_err(|e| format!("{e:#}"));
+                Ok((loaded, fingerprint))
+            },
+            move |view, result, cx| {
+                view.apply_content_loaded(&msg_path, generation, seq, result, cx)
+            },
         );
     }
 
     fn apply_content_loaded(
         &mut self,
         path: &Path,
-        result: Result<String, String>,
+        generation: u64,
+        seq: u64,
+        result: ContentLoadResult,
         cx: &mut Context<Self>,
     ) {
+        if !self.content_load_current(path, generation, seq) {
+            log::debug!("dropping stale content load for {}", path.display());
+            return;
+        }
         // Path-based lookup: tab indexes may have shifted while loading.
         let tab_index = self.state.find_tab(&path.to_path_buf());
         let repo_path = self.state.repo_path.clone();
+        let (result, fingerprint) = match result {
+            Ok(pair) => pair,
+            Err(message) => (Err(message), None),
+        };
         match result {
             Ok(content) => {
                 if let Some(tab) = tab_index.and_then(|i| self.state.tabs.get_mut(i)) {
@@ -642,7 +787,13 @@ impl AppView {
                         tab.final_newline = final_newline;
                         tab.content_loaded = true;
                         tab.content_error = None;
-                        tab.snapshot_disk_state(&repo_path);
+                        match fingerprint {
+                            Some((mtime, size)) => {
+                                tab.disk_mtime = Some(mtime);
+                                tab.disk_size = size;
+                            }
+                            None => tab.snapshot_disk_state(&repo_path),
+                        }
                         if tab.diff_loaded {
                             tab.rebuild_model();
                         }
@@ -662,7 +813,13 @@ impl AppView {
                     } else {
                         tab.content_loaded = true;
                         tab.content_error = Some(message);
-                        tab.snapshot_disk_state(&repo_path);
+                        match fingerprint {
+                            Some((mtime, size)) => {
+                                tab.disk_mtime = Some(mtime);
+                                tab.disk_size = size;
+                            }
+                            None => tab.snapshot_disk_state(&repo_path),
+                        }
                     }
                 }
             }
@@ -672,19 +829,19 @@ impl AppView {
     }
 
     /// Open (or activate) the diff tab for a changed file.
-    fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn open_file(&mut self, file: FileStatus, cx: &mut Context<Self>) {
         self.state.show_working_copy();
-        let file = match self.state.files.get(index) {
-            Some(file) => file.clone(),
-            None => return,
-        };
+        // Capture identity, not a list index: a poll landing between
+        // render and click dispatch must never open the wrong file.
         let path = file.path.clone();
         let old_path = file.old_path().map(|p| p.to_path_buf());
         if let Some(tab_index) = self.state.find_tab(&path) {
             self.state.active_tab = Some(tab_index);
+            self.working_scroll = ScrollHandle::new();
             cx.notify();
             return;
         }
+        self.working_scroll = ScrollHandle::new();
         let mut tab = DiffTab::new(path.clone());
         if let Some(cached) = self.state.diff_cache.get(&path) {
             tab.diff_lines = cached.clone();
@@ -701,17 +858,20 @@ impl AppView {
         cx.notify();
     }
 
-    fn toggle_diff_gap(&mut self, tab_index: usize, gap_index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.state.tabs.get_mut(tab_index)
+    fn toggle_diff_gap(&mut self, path: &Path, gap_index: usize, cx: &mut Context<Self>) {
+        let tab_index = self.state.find_tab(&path.to_path_buf());
+        if let Some(tab) = tab_index.and_then(|i| self.state.tabs.get_mut(i))
             && !tab.expanded_gaps.remove(&gap_index)
         {
             tab.expanded_gaps.insert(gap_index);
         }
+        self.sync_row_editors(path, cx, false);
         cx.notify();
     }
 
-    fn expand_all_gaps(&mut self, tab_index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.state.tabs.get_mut(tab_index) {
+    fn expand_all_gaps(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let tab_index = self.state.find_tab(&path.to_path_buf());
+        if let Some(tab) = tab_index.and_then(|i| self.state.tabs.get_mut(i)) {
             // Count gaps against a fully collapsed layout so already
             // expanded gaps are included in the total (master counts
             // inline-editor gaps).
@@ -722,25 +882,35 @@ impl AppView {
                 .count();
             tab.expanded_gaps = (0..count).collect();
         }
+        self.sync_row_editors(path, cx, false);
         cx.notify();
     }
 
-    fn collapse_all_gaps(&mut self, tab_index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.state.tabs.get_mut(tab_index) {
+    fn collapse_all_gaps(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let tab_index = self.state.find_tab(&path.to_path_buf());
+        if let Some(tab) = tab_index.and_then(|i| self.state.tabs.get_mut(i)) {
             tab.expanded_gaps.clear();
         }
+        self.sync_row_editors(path, cx, false);
         cx.notify();
     }
 
-    fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.state.tabs.len() {
+    fn select_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(index) = self.state.find_tab(&path.to_path_buf()) {
+            if self.state.active_tab != Some(index) {
+                self.working_scroll = ScrollHandle::new();
+            }
             self.state.show_working_copy();
             self.state.active_tab = Some(index);
             cx.notify();
         }
     }
 
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let index = match self.state.find_tab(&path.to_path_buf()) {
+            Some(index) => index,
+            None => return,
+        };
         if index < self.state.tabs.len() {
             let closed_path = self.state.tabs[index].path.clone();
             self.row_editors.retain(|(p, _), _| p != &closed_path);
@@ -773,6 +943,9 @@ impl AppView {
         }
         let repo_path = self.state.repo_path.clone();
         let limit = self.state.history_limit;
+        let generation = self.repo_gen;
+        let seq = self.next_seq();
+        self.history_load_seq = seq;
         let background = cx.background_spawn(async move {
             match crate::git::load_history(&repo_path, limit) {
                 Ok(commits) => Ok(commits),
@@ -781,19 +954,24 @@ impl AppView {
         });
         cx.spawn(async move |view, cx| {
             let result = background.await;
-            match view.update(cx, |view, cx| match result {
-                Ok(commits) => {
-                    if mark_busy {
-                        view.state.clear_busy();
-                    }
-                    view.state.history = commits;
-                    cx.notify();
+            match view.update(cx, |view, cx| {
+                if generation != view.repo_gen || seq != view.history_load_seq {
+                    return;
                 }
-                Err(message) => {
-                    if mark_busy {
-                        view.state.clear_busy();
+                match result {
+                    Ok(commits) => {
+                        if mark_busy {
+                            view.state.clear_busy();
+                        }
+                        view.state.history = commits;
+                        cx.notify();
                     }
-                    view.show_error(message, cx);
+                    Err(message) => {
+                        if mark_busy {
+                            view.state.clear_busy();
+                        }
+                        view.show_error(message, cx);
+                    }
                 }
             }) {
                 Ok(()) => {}
@@ -818,7 +996,10 @@ impl AppView {
         self.state.history_limit = self
             .state
             .history_limit
-            .saturating_add(crate::git::history::HISTORY_PAGE_SIZE);
+            .saturating_add(crate::git::history::HISTORY_PAGE_SIZE)
+            // Reloading from scratch per click is O(n^2); cap the list so
+            // unbounded "Load more" clicks cannot grow it without limit.
+            .min(500);
         self.state.clear_toast();
         self.load_history(cx, true);
     }
@@ -826,6 +1007,7 @@ impl AppView {
     fn history_clicked(&mut self, oid: String, cx: &mut Context<Self>) {
         if let Some(index) = self.state.find_history_tab(&oid) {
             self.state.active_history_tab = Some(index);
+            self.detail_scroll = ScrollHandle::new();
             cx.notify();
             return;
         }
@@ -834,11 +1016,12 @@ impl AppView {
                 details: cached.details.clone(),
                 open_file: cached.open_file.clone(),
                 file_diffs: cached.file_diffs.clone(),
-                loading_diff: false,
+                loading_diff_path: None,
                 expanded_gaps: cached.expanded_gaps.clone(),
             };
             self.state.history_tabs.push(view);
             self.state.active_history_tab = Some(self.state.history_tabs.len().saturating_sub(1));
+            self.detail_scroll = ScrollHandle::new();
             cx.notify();
             return;
         }
@@ -849,6 +1032,7 @@ impl AppView {
         self.begin_busy(cx);
         let repo_path = self.state.repo_path.clone();
         let msg_oid = oid.clone();
+        let (generation, seq) = self.claim_details_load(&oid);
         let background = cx.background_spawn(async move {
             match crate::git::load_commit_details(&repo_path, &oid) {
                 Ok(details) => Ok(details),
@@ -858,7 +1042,7 @@ impl AppView {
         cx.spawn(async move |view, cx| {
             let result = background.await;
             match view.update(cx, |view, cx| {
-                view.apply_commit_details(&msg_oid, result, cx);
+                view.apply_commit_details(&msg_oid, generation, seq, result, cx);
             }) {
                 Ok(()) => {}
                 Err(err) => log::error!("view gone while applying commit details: {err:#}"),
@@ -870,9 +1054,16 @@ impl AppView {
     fn apply_commit_details(
         &mut self,
         oid: &str,
+        generation: u64,
+        seq: u64,
         result: Result<CommitDetails, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.details_load_current(oid, generation, seq) {
+            log::debug!("dropping stale commit-details load for {oid}");
+            return;
+        }
+        self.detail_scroll = ScrollHandle::new();
         self.state.clear_busy();
         match result {
             Ok(details) => {
@@ -912,14 +1103,22 @@ impl AppView {
             .active_history()
             .and_then(|selected| selected.file_diffs.get(&path))
             .is_some();
+        let switched_file = self
+            .state
+            .active_history()
+            .is_some_and(|selected| selected.open_file.as_deref() != Some(path.as_path()));
+        if switched_file {
+            self.detail_scroll = ScrollHandle::new();
+        }
         if let Some(selected) = self.state.active_history_mut() {
             selected.open_file = Some(path.clone());
-            selected.loading_diff = !cached;
+            selected.loading_diff_path = if cached { None } else { Some(path.clone()) };
         }
         if !cached {
             let repo_path = self.state.repo_path.clone();
             let msg_oid = oid.clone();
             let msg_path = path.clone();
+            let (generation, seq) = self.claim_history_diff_load(&oid, &path);
             let background = cx.background_spawn(async move {
                 match crate::git::load_commit_file_diff(
                     &repo_path,
@@ -934,7 +1133,7 @@ impl AppView {
             cx.spawn(async move |view, cx| {
                 let result = background.await;
                 match view.update(cx, |view, cx| {
-                    view.apply_history_diff(&msg_oid, &msg_path, result, cx);
+                    view.apply_history_diff(&msg_oid, &msg_path, generation, seq, result, cx);
                 }) {
                     Ok(()) => {}
                     Err(err) => log::error!("view gone while applying historic diff: {err:#}"),
@@ -949,9 +1148,15 @@ impl AppView {
         &mut self,
         oid: &str,
         path: &Path,
+        generation: u64,
+        seq: u64,
         result: Result<Vec<DiffLine>, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.history_diff_load_current(oid, path, generation, seq) {
+            log::debug!("dropping stale historic diff load for {}", path.display());
+            return;
+        }
         let tab_index = match self.state.find_history_tab(oid) {
             Some(index) => index,
             None => return,
@@ -960,7 +1165,9 @@ impl AppView {
             Ok(lines) => {
                 if let Some(tab) = self.state.history_tabs.get_mut(tab_index) {
                     tab.file_diffs.insert(path.to_path_buf(), lines);
-                    tab.loading_diff = false;
+                    if tab.loading_diff_path.as_deref() == Some(path) {
+                        tab.loading_diff_path = None;
+                    }
                     tab.expanded_gaps.remove(path);
                 }
                 if let Some(cached) = self.state.history_cache.get_mut(oid)
@@ -972,8 +1179,10 @@ impl AppView {
                 }
             }
             Err(message) => {
-                if let Some(tab) = self.state.history_tabs.get_mut(tab_index) {
-                    tab.loading_diff = false;
+                if let Some(tab) = self.state.history_tabs.get_mut(tab_index)
+                    && tab.loading_diff_path.as_deref() == Some(path)
+                {
+                    tab.loading_diff_path = None;
                 }
                 self.show_error(format!("diff failed: {message}"), cx);
                 return;
@@ -1002,16 +1211,21 @@ impl AppView {
         cx.notify();
     }
 
-    fn select_history_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.state.history_tabs.len() {
+    fn select_history_tab(&mut self, oid: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self.state.find_history_tab(oid) {
+            if self.state.active_history_tab != Some(index) {
+                self.detail_scroll = ScrollHandle::new();
+            }
             self.state.active_history_tab = Some(index);
             cx.notify();
         }
     }
 
-    fn close_history_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.state.close_history_tab(index);
-        cx.notify();
+    fn close_history_tab(&mut self, oid: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self.state.find_history_tab(oid) {
+            self.state.close_history_tab(index);
+            cx.notify();
+        }
     }
 
     fn back_to_working_copy(&mut self, cx: &mut Context<Self>) {
@@ -1037,6 +1251,9 @@ impl AppView {
         }
         self.state.changes_stats_loading = true;
         let repo_path = self.state.repo_path.clone();
+        let generation = self.repo_gen;
+        let seq = self.next_seq();
+        self.stats_load_seq = seq;
         let background = cx.background_spawn(async move {
             match crate::git::compute_changes_stats(&repo_path) {
                 Ok(stats) => Ok(stats),
@@ -1046,6 +1263,9 @@ impl AppView {
         cx.spawn(async move |view, cx| {
             let result = background.await;
             match view.update(cx, |view, cx| {
+                if generation != view.repo_gen || seq != view.stats_load_seq {
+                    return;
+                }
                 view.state.changes_stats_loading = false;
                 match result {
                     Ok(stats) => {
@@ -1067,61 +1287,100 @@ impl AppView {
 
     // -- Folder picker ---------------------------------------------------------
 
-    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dialog = rfd::FileDialog::new()
-            .set_title("Open git repository")
-            .set_parent(window);
-        let background = cx.background_spawn(async move {
-            match dialog.pick_folder() {
-                Some(picked) => match crate::git::discover_repo(&picked) {
-                    Ok(workdir) => Ok(Some(workdir)),
-                    Err(err) => Err(format!("{err:#}")),
-                },
-                None => Ok(None),
-            }
+    fn pick_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // Switching repositories while a git operation is running would
+        // let the operation's result land in the new repository's state.
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before switching repositories."
+                    .to_string(),
+                cx,
+            );
+            return;
+        }
+        let generation = self.repo_gen;
+        // Native GPUI directory prompt (xdg-desktop-portal via ashpd on
+        // Linux, the same backend the previous rfd dependency used).
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open git repository".into()),
         });
         cx.spawn(async move |view, cx| {
-            let result = background.await;
-            match view.update(cx, |view, cx| match result {
-                Ok(Some(workdir)) => {
-                    log::info!("switching repository to {}", workdir.display());
-                    let state = &mut view.state;
-                    state.repo_path = workdir;
-                    state.files.clear();
-                    state.tabs.clear();
-                    state.active_tab = None;
-                    view.row_editors.clear();
-                    view.pending_focus = None;
-                    state.diff_cache.clear();
-                    state.history.clear();
-                    state.history_cache.clear();
-                    state.history_tabs.clear();
-                    state.show_working_copy();
-                    state.clear_toast();
-                    state.confirm_discard = false;
-                    state.commit_options_open = false;
-                    state.pending_discard = None;
-                    state.history_context_menu = None;
-                    state.pending_history_reset = None;
-                    state.new_branch_name.clear();
-                    state.stash_editor_open = false;
-                    state.stash_message.clear();
-                    state.stash_list_open = false;
-                    state.stash_list_loading = false;
-                    state.stash_list.clear();
-                    state.pending_stash_drop = None;
-                    state.force_tab_refresh = false;
-                    state.invalidate_changes_stats();
-                    state.changes_stats_loading = false;
-                    view.stats_open = false;
-                    cx.notify();
-                    view.refresh_status(cx, true);
-                    view.load_history(cx, false);
+            let picked = match receiver.await {
+                Ok(result) => result,
+                Err(_) => {
+                    log::error!("repository picker channel closed unexpectedly");
+                    return;
                 }
-                Ok(None) => log::info!("folder picker cancelled by user"),
-                Err(message) => {
-                    log::error!("opening repository failed: {message}");
-                    view.show_error(format!("Open failed: {message}"), cx);
+            };
+            match view.update(cx, |view, cx| {
+                if generation != view.repo_gen {
+                    return;
+                }
+                match picked {
+                    Ok(Some(paths)) => {
+                        let Some(picked) = paths.into_iter().next() else {
+                            log::info!("folder picker cancelled by user");
+                            return;
+                        };
+                        match crate::git::discover_repo(&picked) {
+                            Ok(workdir) => {
+                                log::info!("switching repository to {}", workdir.display());
+                                // Invalidate every in-flight load from the old
+                                // repository and reset scroll positions.
+                                view.repo_gen = view.repo_gen.wrapping_add(1);
+                                view.diff_loads.clear();
+                                view.content_loads.clear();
+                                view.details_loads.clear();
+                                view.history_diff_loads.clear();
+                                view.left_scroll = ScrollHandle::new();
+                                view.working_scroll = ScrollHandle::new();
+                                view.detail_scroll = ScrollHandle::new();
+                                let state = &mut view.state;
+                                state.repo_path = workdir;
+                                state.repo_error = None;
+                                state.clear_busy();
+                                state.files.clear();
+                                state.tabs.clear();
+                                state.active_tab = None;
+                                view.row_editors.clear();
+                                view.pending_focus = None;
+                                state.diff_cache.clear();
+                                state.history.clear();
+                                state.history_cache.clear();
+                                state.history_tabs.clear();
+                                state.show_working_copy();
+                                state.clear_toast();
+                                state.commit_options_open = false;
+                                state.history_context_menu = None;
+                                state.new_branch_name.clear();
+                                state.stash_editor_open = false;
+                                state.stash_message.clear();
+                                state.stash_list_open = false;
+                                state.stash_list_loading = false;
+                                state.stash_list.clear();
+                                state.force_tab_refresh = false;
+                                state.invalidate_changes_stats();
+                                state.changes_stats_loading = false;
+                                view.stats_open = false;
+                                cx.notify();
+                                view.refresh_status(cx, true);
+                                view.load_history(cx, false);
+                            }
+                            Err(err) => {
+                                let message = format!("{err:#}");
+                                log::error!("opening repository failed: {message}");
+                                view.show_error(format!("Open failed: {message}"), cx);
+                            }
+                        }
+                    }
+                    Ok(None) => log::info!("folder picker cancelled by user"),
+                    Err(err) => {
+                        log::error!("opening repository failed: {err:#}");
+                        view.show_error(format!("Open failed: {err:#}"), cx);
+                    }
                 }
             }) {
                 Ok(()) => {}
@@ -1142,7 +1401,6 @@ impl AppView {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         if !self.state.can_commit() {
             self.show_error(
                 "Add a commit title and stage at least one file.".to_string(),
@@ -1190,15 +1448,12 @@ impl AppView {
 
     // -- Stage / unstage / discard --------------------------------------------
 
-    fn stage_file_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn stage_file_at(&mut self, file: &FileStatus, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
-        let Some(file) = self.state.files.get(index).cloned() else {
-            return;
-        };
+        let file = file.clone();
         self.state.clear_toast();
         self.begin_busy(cx);
         let repo = self.state.repo_path.clone();
@@ -1210,15 +1465,12 @@ impl AppView {
         );
     }
 
-    fn unstage_file_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn unstage_file_at(&mut self, file: &FileStatus, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
-        let Some(file) = self.state.files.get(index).cloned() else {
-            return;
-        };
+        let file = file.clone();
         self.state.clear_toast();
         self.begin_busy(cx);
         let repo = self.state.repo_path.clone();
@@ -1256,7 +1508,6 @@ impl AppView {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         self.state.clear_toast();
         self.begin_busy(cx);
         let repo = self.state.repo_path.clone();
@@ -1317,27 +1568,34 @@ impl AppView {
         cx.notify();
     }
 
-    fn discard_file_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn discard_file_at(&mut self, file: &FileStatus, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
         self.state.show_working_copy();
-        let Some(file) = self.state.files.get(index).cloned() else {
-            return;
-        };
+        let file = file.clone();
         let path = file.path.clone();
-        if !self.state.arm_discard_file(path) {
-            cx.notify();
-            return;
-        }
-        self.state.clear_toast();
-        self.begin_busy(cx);
-        let repo = self.state.repo_path.clone();
-        let msg_file = file.clone();
-        self.spawn_bg(
+        self.prompt_confirm(
+            window,
+            PromptLevel::Warning,
+            &format!("Discard changes to {}?", path.display()),
+            Some("This permanently discards staged and unstaged changes to this file."),
+            &["Cancel", "Discard changes"],
             cx,
-            move || crate::git::discard_status(&repo, &file).map_err(|e| format!("{e:#}")),
-            |view, result, cx| view.apply_discard_file_finished(msg_file, result, cx),
+            move |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                let repo = view.state.repo_path.clone();
+                let msg_file = file.clone();
+                view.spawn_bg(
+                    cx,
+                    move || crate::git::discard_status(&repo, &file).map_err(|e| format!("{e:#}")),
+                    move |view, result, cx| view.apply_discard_file_finished(msg_file, result, cx),
+                );
+            },
         );
     }
 
@@ -1348,7 +1606,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.state.clear_busy();
-        self.state.pending_discard = None;
         let path = file.path.clone();
         match result {
             Ok(()) => {
@@ -1376,30 +1633,40 @@ impl AppView {
         cx.notify();
     }
 
-    fn discard_all_pressed(&mut self, cx: &mut Context<Self>) {
+    fn discard_all_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The menu item owns this click: the root click-outside handler
-        // must not close the menu before the two-step arm applies.
+        // must not close the menu before the prompt opens.
         cx.stop_propagation();
         if self.state.busy {
             return;
         }
-        if !self.state.arm_discard_all() {
-            cx.notify();
-            return;
-        }
-        self.state.clear_toast();
-        self.begin_busy(cx);
-        let repo = self.state.repo_path.clone();
-        self.spawn_bg(
+        self.prompt_confirm(
+            window,
+            PromptLevel::Critical,
+            "Discard all changes?",
+            Some(
+                "This permanently discards every staged and unstaged change, including untracked files.",
+            ),
+            &["Cancel", "Discard all"],
             cx,
-            move || crate::git::discard_all_changes(&repo).map_err(|e| format!("{e:#}")),
-            |view, result, cx| view.apply_discard_all_finished(result, cx),
+            |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                let repo = view.state.repo_path.clone();
+                view.spawn_bg(
+                    cx,
+                    move || crate::git::discard_all_changes(&repo).map_err(|e| format!("{e:#}")),
+                    |view, result, cx| view.apply_discard_all_finished(result, cx),
+                );
+            },
         );
     }
 
     fn apply_discard_all_finished(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         self.state.clear_busy();
-        self.state.pending_discard = None;
         match result {
             Ok(()) => {
                 log::warn!(
@@ -1423,7 +1690,6 @@ impl AppView {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         self.state.commit_options_open = false;
         self.state.stash_editor_open = false;
         self.state.clear_toast();
@@ -1437,7 +1703,6 @@ impl AppView {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         self.state.commit_options_open = false;
         self.state.clear_toast();
         let message = if self.state.stash_message.trim().is_empty() {
@@ -1493,7 +1758,6 @@ impl AppView {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         self.state.commit_options_open = false;
         self.state.stash_list_open = false;
         self.state.clear_toast();
@@ -1506,24 +1770,31 @@ impl AppView {
             return;
         }
         self.state.show_working_copy();
-        self.state.pending_discard = None;
-        self.state.pending_stash_drop = None;
         self.state.clear_toast();
         self.begin_busy(cx);
         self.spawn_stash_entry(cx, index, false);
     }
 
-    fn drop_stash_requested(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn drop_stash_requested(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
-        if !self.state.arm_drop_stash(index) {
-            cx.notify();
-            return;
-        }
-        self.state.clear_toast();
-        self.begin_busy(cx);
-        self.spawn_stash_entry(cx, index, true);
+        self.prompt_confirm(
+            window,
+            PromptLevel::Warning,
+            &format!("Delete stash #{index}?"),
+            Some("This permanently deletes the stash without applying it."),
+            &["Cancel", "Delete stash"],
+            cx,
+            move |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                view.spawn_stash_entry(cx, index, true);
+            },
+        );
     }
 
     fn spawn_stash_entry(&mut self, cx: &mut Context<Self>, index: usize, drop: bool) {
@@ -1548,7 +1819,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.state.clear_busy();
-        self.state.pending_stash_drop = None;
         match result {
             Ok(info) => {
                 log::info!("stash action: {info}");
@@ -1570,10 +1840,16 @@ impl AppView {
 
     fn load_stash_list(&mut self, cx: &mut Context<Self>) {
         let repo = self.state.repo_path.clone();
+        let generation = self.repo_gen;
+        let seq = self.next_seq();
+        self.stash_list_load_seq = seq;
         self.spawn_bg(
             cx,
             move || crate::git::list_stashes(&repo).map_err(|e| format!("{e:#}")),
-            |view, result, cx| {
+            move |view, result, cx| {
+                if generation != view.repo_gen || seq != view.stash_list_load_seq {
+                    return;
+                }
                 match view.state.apply_stash_list_loaded(result) {
                     Ok(()) => {}
                     Err(message) => view.show_error(message, cx),
@@ -1599,6 +1875,9 @@ impl AppView {
 
     fn open_stash_editor_pressed(&mut self, cx: &mut Context<Self>) {
         self.state.open_stash_editor();
+        // Focus the message field so typing goes to the editor, not to
+        // whatever field was focused before the overlay opened.
+        self.pending_focus = Some(self.stash_message_input.clone());
         cx.notify();
     }
 
@@ -1623,22 +1902,17 @@ impl AppView {
         cx.notify();
     }
 
-    fn cancel_discard_pressed(&mut self, cx: &mut Context<Self>) {
-        self.state.cancel_discard();
-        cx.notify();
-    }
-
     fn dismiss_toast_pressed(&mut self, cx: &mut Context<Self>) {
-        self.state.cancel_discard();
+        self.state.clear_toast();
         cx.notify();
     }
 
     /// Click-outside close for the commit-options menu (root handler):
     /// any left click that reaches the root closes it. Menu item clicks
     /// stop propagation and close it through their own semantics.
-    fn root_mouse_down_pressed(
+    fn root_click_pressed(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1646,6 +1920,17 @@ impl AppView {
             self.state.close_commit_options();
             cx.notify();
         }
+    }
+
+    fn on_quit_pressed(&mut self, _: &QuitApp, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before quitting.".to_string(),
+                cx,
+            );
+            return;
+        }
+        cx.quit();
     }
 
     fn on_escape_pressed(
@@ -1689,25 +1974,30 @@ impl AppView {
         self.spawn_history_action(cx, HistoryOp::Revert(oid));
     }
 
-    fn reset_requested(&mut self, oid: String, cx: &mut Context<Self>) {
+    fn reset_requested(&mut self, oid: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
-        self.state.arm_history_reset(oid);
-        cx.notify();
-    }
-
-    fn reset_confirmed_pressed(&mut self, cx: &mut Context<Self>) {
-        if self.state.busy {
-            return;
-        }
-        let Some(oid) = self.state.take_history_reset() else {
-            return;
-        };
-        self.state.close_history_menu();
-        self.state.clear_toast();
-        self.begin_busy(cx);
-        self.spawn_history_action(cx, HistoryOp::Reset(oid));
+        let short: String = oid.chars().take(8).collect();
+        self.prompt_confirm(
+            window,
+            PromptLevel::Critical,
+            &format!("Reset current branch to {short}?"),
+            Some(
+                "Hard reset discards commits after this point from the branch and loses uncommitted changes. Discarded commits stay reachable via reflog.",
+            ),
+            &["Cancel", "Reset"],
+            cx,
+            move |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.close_history_menu();
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                view.spawn_history_action(cx, HistoryOp::Reset(oid.clone()));
+            },
+        );
     }
 
     fn branch_requested(&mut self, oid: String, cx: &mut Context<Self>) {
@@ -1751,7 +2041,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.state.clear_busy();
-        self.state.pending_history_reset = None;
         match result {
             Ok(info) => {
                 log::info!("history action: {info}");
@@ -1772,6 +2061,7 @@ impl AppView {
     fn open_history_menu_at(&mut self, oid: String, pos: Point<Pixels>, cx: &mut Context<Self>) {
         self.state.last_cursor = Some(pos);
         self.state.open_history_menu(oid, pos);
+        self.pending_focus = Some(self.branch_name_input.clone());
         cx.notify();
     }
 
@@ -1807,14 +2097,16 @@ impl AppView {
 
     // -- Diff toolbar tab actions -------------------------------------------------------
 
-    fn stage_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+    fn stage_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
-        let Some(path) = self.state.tabs.get(tab_index).map(|t| t.path.clone()) else {
-            return;
-        };
-        if self.state.tabs.get(tab_index).is_some_and(|t| t.is_dirty()) {
+        let path = path.to_path_buf();
+        let tab_index = self.state.find_tab(&path);
+        if tab_index
+            .and_then(|i| self.state.tabs.get(i))
+            .is_some_and(|t| t.is_dirty())
+        {
             self.show_info("Save changes before staging.".to_string(), cx);
             return;
         }
@@ -1828,7 +2120,6 @@ impl AppView {
             return;
         };
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         self.state.clear_toast();
         self.begin_busy(cx);
         let repo = self.state.repo_path.clone();
@@ -1840,13 +2131,11 @@ impl AppView {
         );
     }
 
-    fn unstage_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+    fn unstage_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
-        let Some(path) = self.state.tabs.get(tab_index).map(|t| t.path.clone()) else {
-            return;
-        };
+        let path = path.to_path_buf();
         let Some(file) = self
             .state
             .files
@@ -1857,7 +2146,6 @@ impl AppView {
             return;
         };
         self.state.show_working_copy();
-        self.state.pending_discard = None;
         self.state.clear_toast();
         self.begin_busy(cx);
         let repo = self.state.repo_path.clone();
@@ -1869,14 +2157,12 @@ impl AppView {
         );
     }
 
-    fn discard_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+    fn discard_tab(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
         self.state.show_working_copy();
-        let Some(path) = self.state.tabs.get(tab_index).map(|t| t.path.clone()) else {
-            return;
-        };
+        let path = path.to_path_buf();
         let Some(file) = self
             .state
             .files
@@ -1886,18 +2172,27 @@ impl AppView {
         else {
             return;
         };
-        if !self.state.arm_discard_file(path) {
-            cx.notify();
-            return;
-        }
-        self.state.clear_toast();
-        self.begin_busy(cx);
-        let repo = self.state.repo_path.clone();
-        let msg_file = file.clone();
-        self.spawn_bg(
+        self.prompt_confirm(
+            window,
+            PromptLevel::Warning,
+            &format!("Discard changes to {}?", path.display()),
+            Some("This permanently discards staged and unstaged changes to this file."),
+            &["Cancel", "Discard changes"],
             cx,
-            move || crate::git::discard_status(&repo, &file).map_err(|e| format!("{e:#}")),
-            |view, result, cx| view.apply_discard_file_finished(msg_file, result, cx),
+            move |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                let repo = view.state.repo_path.clone();
+                let msg_file = file.clone();
+                view.spawn_bg(
+                    cx,
+                    move || crate::git::discard_status(&repo, &file).map_err(|e| format!("{e:#}")),
+                    move |view, result, cx| view.apply_discard_file_finished(msg_file, result, cx),
+                );
+            },
         );
     }
 
@@ -1917,7 +2212,27 @@ impl AppView {
     fn sync_row_editors(&mut self, path: &Path, cx: &mut Context<Self>, force: bool) {
         let keys: Vec<RowKey> = match self.state.find_tab(&path.to_path_buf()) {
             Some(tab_index) => match self.state.tabs.get(tab_index) {
-                Some(tab) => tab.row_contents.keys().copied().collect(),
+                // Only rows visible in the current inline layout get an
+                // editor entity; rows hidden inside collapsed gaps stay
+                // model-only until the gap expands (toggle syncs then).
+                Some(tab) => {
+                    let visible: HashSet<RowKey> = build_inline_items(tab)
+                        .iter()
+                        .filter_map(|item| match item {
+                            InlineItem::File { base_idx } => Some(RowKey::Base(*base_idx)),
+                            InlineItem::Extra { anchor, id } => Some(RowKey::Extra {
+                                anchor: *anchor,
+                                id: *id,
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                    tab.row_contents
+                        .keys()
+                        .copied()
+                        .filter(|key| visible.contains(key))
+                        .collect()
+                }
                 None => Vec::new(),
             },
             None => Vec::new(),
@@ -2117,6 +2432,21 @@ impl AppView {
                         }
                     }
                     self.request_row_focus(&tab_path, target);
+                    if let Some(tab) = self.state.tabs.get(tab_index) {
+                        let items = build_inline_items(tab);
+                        if let Some(pos) = items.iter().position(|item| match item {
+                            InlineItem::File { base_idx } => RowKey::Base(*base_idx) == target,
+                            InlineItem::Extra { anchor, id } => {
+                                RowKey::Extra {
+                                    anchor: *anchor,
+                                    id: *id,
+                                } == target
+                            }
+                            _ => false,
+                        }) {
+                            self.working_scroll.scroll_to_item(pos);
+                        }
+                    }
                 }
             }
             TextFieldEvent::Paste(text) => {
@@ -2166,10 +2496,13 @@ impl AppView {
 
     /// Toolbar "+ Add line" at the end of the file (master
     /// `InlineAddLine(tab_index, base_lines.len())`).
-    fn add_line_pressed(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+    fn add_line_pressed(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
+        let Some(tab_index) = self.state.find_tab(&path.to_path_buf()) else {
+            return;
+        };
         let (path, new_key) = {
             let Some(tab) = self.state.tabs.get(tab_index) else {
                 return;
@@ -2196,7 +2529,11 @@ impl AppView {
     }
 
     /// Revert unsaved inline edits (master `RevertTabEdits`).
-    fn revert_tab_edits(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+    fn revert_tab_edits(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let tab_index = match self.state.find_tab(&path.to_path_buf()) {
+            Some(index) => index,
+            None => return,
+        };
         let path = match self.state.tabs.get_mut(tab_index) {
             Some(tab) => {
                 tab.clear_edits();
@@ -2213,8 +2550,27 @@ impl AppView {
     /// `git::save_file_content` on the background executor. Gated by
     /// `can_edit_inline()` + dirty so an incomplete model can never
     /// drop lines.
-    fn save_tab(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+    fn save_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.state.busy {
+            return;
+        }
+        let Some(tab_index) = self.state.find_tab(&path.to_path_buf()) else {
+            return;
+        };
+        // A reload raced these edits: the base on disk no longer matches
+        // the editing model, so saving would silently overwrite the
+        // external change. Make the user revert or reopen explicitly.
+        if self
+            .state
+            .tabs
+            .get(tab_index)
+            .is_some_and(|t| t.stale_model)
+        {
+            self.show_error(
+                "This file changed on disk while you were editing. Revert the edits or close and reopen the tab before saving."
+                    .to_string(),
+                cx,
+            );
             return;
         }
         let (path, content) = match self.state.tabs.get(tab_index) {
@@ -2296,7 +2652,7 @@ impl AppView {
 
     fn on_open_clicked(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2305,7 +2661,7 @@ impl AppView {
 
     fn on_refresh_status_clicked(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2314,7 +2670,7 @@ impl AppView {
 
     fn on_refresh_history_clicked(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2326,6 +2682,214 @@ impl AppView {
 // Shared little elements
 // ---------------------------------------------------------------------------
 
+/// Finish a stateful button element: pointer cursor, hover/pressed theme
+/// colors, keyboard focusability (Tab reach + Enter/Space activation via
+/// GPUI's click mapping) and a click (mouse-up) handler. Disabled buttons
+/// get none of that — no handler, no pointer cursor, not tabbable.
+fn finish_button<H>(
+    element: gpui::Stateful<gpui::Div>,
+    disabled: bool,
+    hover_bg: gpui::Rgba,
+    pressed_bg: gpui::Rgba,
+    handler: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+{
+    if disabled {
+        element
+    } else {
+        element
+            .cursor_pointer()
+            .hover(|this| this.bg(hover_bg))
+            .active(|this| this.bg(pressed_bg))
+            .focus(|this| this.border_color(theme::accent()))
+            .focusable()
+            .tab_stop(true)
+            .on_click(handler)
+    }
+}
+
+/// Idle/hover/pressed backgrounds for a button kind from the theme tokens.
+fn button_bg(kind: ButtonKind, hovered: bool, pressed: bool, disabled: bool) -> gpui::Rgba {
+    match kind {
+        ButtonKind::Soft => theme::soft_button_color(hovered, pressed, disabled),
+        ButtonKind::Danger => theme::danger_button_color(hovered, pressed, disabled),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Soft,
+    Danger,
+}
+
+/// Themed modal prompt rendered by GPUI's prompt machinery (registered
+/// via `App::set_prompt_builder` in `run()`). Replaces the hand-rolled
+/// two-step "arm then confirm" toast flow for destructive actions:
+/// GPUI owns modality, focus trapping/restore and answer delivery.
+struct ThemePromptView {
+    message: String,
+    detail: Option<String>,
+    actions: Vec<gpui::SharedString>,
+    focus: FocusHandle,
+}
+
+impl ThemePromptView {
+    fn on_cancel(&mut self, _: &PromptCancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PromptResponse(0));
+        cx.stop_propagation();
+    }
+}
+
+impl EventEmitter<PromptResponse> for ThemePromptView {}
+
+impl Focusable for ThemePromptView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for ThemePromptView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let total = self.actions.len();
+        let buttons: Vec<AnyElement> = self
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(ix, label)| {
+                let emphasized = total > 1 && ix + 1 == total;
+                let bg = if emphasized {
+                    theme::danger_button_color(false, false, false)
+                } else {
+                    theme::soft_button_color(false, false, false)
+                };
+                div()
+                    .id(("prompt-answer", ix))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .text_color(if emphasized {
+                        theme::danger_button_text(true, false, false)
+                    } else {
+                        theme::text_primary()
+                    })
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .cursor_pointer()
+                    .hover(|this| {
+                        this.bg(if emphasized {
+                            theme::danger_button_color(true, false, false)
+                        } else {
+                            theme::soft_button_color(true, false, false)
+                        })
+                    })
+                    .on_click(cx.listener(move |_view, _ev, _w, cx| {
+                        cx.emit(PromptResponse(ix));
+                        cx.stop_propagation();
+                    }))
+                    .child(label.clone())
+                    .into_any_element()
+            })
+            .collect();
+        let card = div()
+            .w(px(360.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded(px(theme::RADIUS_MENU))
+            .bg(theme::context_menu_surface())
+            .border_1()
+            .border_color(theme::border_color())
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_primary())
+                    .child(self.message.clone()),
+            )
+            .children(self.detail.clone().map(|detail| {
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .text_color(theme::text_muted())
+                    .child(detail)
+                    .into_any_element()
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .children(buttons),
+            );
+        div()
+            .key_context("FgPrompt")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::on_cancel))
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(gpui::rgba(0x000000aa)),
+            )
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
+    }
+}
+
+/// Native GPUI tooltip content: a small dark pill. Rendered by GPUI's
+/// tooltip machinery (delay, edge flipping/clipping) instead of the
+/// previous hand-tracked absolute layer.
+struct TooltipView {
+    text: String,
+}
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(theme::RADIUS_INPUT))
+            .bg(theme::tooltip_background())
+            .border_1()
+            .border_color(theme::border_color())
+            .text_color(theme::text_primary())
+            .text_size(px(theme::TEXT_SIZE_BUTTON))
+            .child(self.text.clone())
+    }
+}
+
+/// Attach the native delayed tooltip to a stateful button element.
+fn with_button_tooltip(
+    element: gpui::Stateful<gpui::Div>,
+    text: &str,
+) -> gpui::Stateful<gpui::Div> {
+    let owned = text.to_string();
+    element
+        .tooltip(move |_window, cx| {
+            cx.new(|_| TooltipView {
+                text: owned.clone(),
+            })
+            .into()
+        })
+        .tooltip_show_delay(TOOLTIP_DELAY)
+}
+
 /// Full-width context-menu entry button (soft, or danger for destructive
 /// actions); dimmed while `disabled`.
 fn menu_button<H>(
@@ -2336,41 +2900,44 @@ fn menu_button<H>(
     handler: H,
 ) -> gpui::Stateful<gpui::Div>
 where
-    H: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let (bg, fg, border) = if danger {
-        (
-            theme::danger_button_color(false, false, disabled),
-            theme::danger_button_text(false, false, disabled),
-            Some(theme::danger_button_border()),
-        )
+    let kind = if danger {
+        ButtonKind::Danger
     } else {
-        (
-            theme::soft_button_color(false, false, disabled),
-            if disabled {
-                theme::text_muted()
-            } else {
-                theme::text_primary()
-            },
-            Some(theme::border_color()),
-        )
+        ButtonKind::Soft
     };
-    let mut button = div()
+    let fg = if danger {
+        theme::danger_button_text(false, false, disabled)
+    } else if disabled {
+        theme::text_muted()
+    } else {
+        theme::text_primary()
+    };
+    let border = if danger {
+        theme::danger_button_border()
+    } else {
+        theme::border_color()
+    };
+    let button = div()
         .id(id)
         .w_full()
         .px_3()
         .py_1()
         .rounded(px(theme::RADIUS_BUTTON))
-        .bg(bg)
+        .bg(button_bg(kind, false, false, disabled))
         .text_color(fg)
         .text_size(px(theme::TEXT_SIZE_BODY))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
+        .border_1()
+        .border_color(border)
         .child(label);
-    if let Some(border_color) = border {
-        button = button.border_1().border_color(border_color);
-    }
-    button
+    finish_button(
+        button,
+        disabled,
+        button_bg(kind, true, false, disabled),
+        button_bg(kind, false, true, disabled),
+        handler,
+    )
 }
 
 /// Invisible full-screen backdrop that dismisses overlays on click
@@ -2410,7 +2977,6 @@ fn open_button() -> gpui::Stateful<gpui::Div> {
         .bg(theme::accent())
         .text_color(theme::text_on_accent())
         .text_size(px(theme::TEXT_SIZE_BUTTON))
-        .cursor_pointer()
         .child("Open repo...")
 }
 
@@ -2430,7 +2996,6 @@ fn refresh_icon_button(id: &'static str, busy: bool) -> gpui::Stateful<gpui::Div
             theme::text_primary()
         })
         .text_size(px(theme::TEXT_SIZE_TITLE))
-        .cursor_pointer()
         .child("\u{21bb}")
 }
 
@@ -2456,6 +3021,24 @@ fn soft_labeled_button(
         })
         .text_size(px(theme::TEXT_SIZE_BUTTON))
         .child(label)
+}
+
+/// Attach click + hover/pressed/focus behavior to a soft labeled button.
+fn finish_soft_button<H>(
+    element: gpui::Stateful<gpui::Div>,
+    disabled: bool,
+    handler: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+{
+    finish_button(
+        element,
+        disabled,
+        theme::soft_button_color(true, false, disabled),
+        theme::soft_button_color(false, true, disabled),
+        handler,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2546,6 +3129,9 @@ fn diff_line_element(line: &DiffLine) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(code_color)
                 .text_size(px(theme::TEXT_SIZE_BUTTON))
                 .child(line.content.clone()),
@@ -2559,6 +3145,7 @@ fn diff_line_element(line: &DiffLine) -> AnyElement {
 /// Clickable gap row showing how many unchanged lines are hidden;
 /// `make_gap(gap_index)` provides the mouse handler for the whole row.
 fn gap_row_element<H>(
+    gap_index: usize,
     hidden_count: usize,
     old_start: Option<u32>,
     old_end: Option<u32>,
@@ -2567,7 +3154,7 @@ fn gap_row_element<H>(
     handler: H,
 ) -> AnyElement
 where
-    H: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let range = match (old_start, old_end, new_start, new_end) {
         (Some(old_a), Some(old_b), Some(new_a), Some(new_b)) => {
@@ -2576,7 +3163,8 @@ where
         _ => String::new(),
     };
     let label = format!("Show {hidden_count} hidden lines{range}");
-    div()
+    let row = div()
+        .id(("diff-gap", gap_index))
         .flex()
         .flex_row()
         .items_center()
@@ -2588,8 +3176,6 @@ where
         .bg(theme::hunk_gap_color(false, false, false))
         .border_1()
         .border_color(theme::hunk_gap_border())
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, handler)
         .child(
             div()
                 .w(px(14.))
@@ -2603,8 +3189,15 @@ where
                 .text_color(theme::text_primary())
                 .text_size(px(theme::TEXT_SIZE_BUTTON))
                 .child(label),
-        )
-        .into_any_element()
+        );
+    finish_button(
+        row,
+        false,
+        theme::hunk_gap_color(true, false, false),
+        theme::hunk_gap_color(false, true, false),
+        handler,
+    )
+    .into_any_element()
 }
 
 /// Build read-only diff rows for `lines`, delegating gap clicks to
@@ -2616,7 +3209,7 @@ fn diff_row_elements<G, H>(
 ) -> Vec<AnyElement>
 where
     G: Fn(usize) -> H,
-    H: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let mut rows = Vec::new();
     for item in collapse_diff_lines(lines, expanded) {
@@ -2631,6 +3224,7 @@ where
                 new_end,
             } => {
                 rows.push(gap_row_element(
+                    gap_index,
                     hidden_count,
                     old_start,
                     old_end,
@@ -2710,6 +3304,9 @@ fn hunk_anchor_row(line: &DiffLine) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(theme::text_muted())
                 .text_size(px(theme::TEXT_SIZE_BUTTON))
                 .child(line.content.clone()),
@@ -2755,6 +3352,9 @@ fn removed_anchor_row(line: &DiffLine) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(theme::text_primary())
                 .text_size(px(theme::TEXT_SIZE_BUTTON))
                 .child(line.content.clone()),
@@ -2763,26 +3363,6 @@ fn removed_anchor_row(line: &DiffLine) -> AnyElement {
 }
 
 impl AppView {
-    /// Wrap an icon/button element with the owned delayed tooltip
-    /// (master hover texts): tracks hover position, shows after
-    /// `TOOLTIP_DELAY`, clears on exit.
-    fn with_tooltip(&self, element: AnyElement, text: &str, cx: &Context<Self>) -> AnyElement {
-        let entity = cx.entity();
-        let tip = text.to_string();
-        div()
-            .child(element)
-            .on_mouse_move(entity_handler(
-                entity.clone(),
-                move |view, ev: &MouseMoveEvent, _w, cx| {
-                    view.tooltip_hover(tip.clone(), ev.position, cx);
-                },
-            ))
-            .on_mouse_exit(entity_handler(entity, |view, _ev, _w, cx| {
-                view.tooltip_exit(cx);
-            }))
-            .into_any_element()
-    }
-
     fn render_commit_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let staged = self.state.staged_count();
         let can_commit = self.state.can_commit();
@@ -2811,11 +3391,7 @@ impl AppView {
             } else {
                 theme::text_primary()
             };
-            let discard_label = if self.state.confirm_discard {
-                "Click again to confirm discard"
-            } else {
-                "Discard all changes"
-            };
+            let discard_label = "Discard all changes";
             div()
                 .flex()
                 .flex_col()
@@ -2832,7 +3408,7 @@ impl AppView {
                         .flex_row()
                         .gap_1()
                         .w_full()
-                        .child(
+                        .child(finish_button(
                             div()
                                 .id("stash-changes-menu")
                                 .flex_1()
@@ -2842,16 +3418,15 @@ impl AppView {
                                 .bg(item_bg)
                                 .text_color(item_text)
                                 .text_size(px(theme::TEXT_SIZE_BODY))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                        view.stash_pressed(cx);
-                                    }),
-                                )
                                 .child("Stash changes"),
-                        )
-                        .child(
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.stash_pressed(cx);
+                            }),
+                        ))
+                        .child(finish_button(
                             div()
                                 .id("stash-editor-open")
                                 .px_3()
@@ -2860,15 +3435,14 @@ impl AppView {
                                 .bg(item_bg)
                                 .text_color(item_text)
                                 .text_size(px(theme::TEXT_SIZE_TITLE))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                        view.open_stash_editor_pressed(cx);
-                                    }),
-                                )
                                 .child("›"),
-                        ),
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.open_stash_editor_pressed(cx);
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -2876,7 +3450,7 @@ impl AppView {
                         .flex_row()
                         .gap_1()
                         .w_full()
-                        .child(
+                        .child(finish_button(
                             div()
                                 .id("pop-stash-menu")
                                 .flex_1()
@@ -2886,16 +3460,15 @@ impl AppView {
                                 .bg(item_bg)
                                 .text_color(item_text)
                                 .text_size(px(theme::TEXT_SIZE_BODY))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                        view.pop_stash_pressed(cx);
-                                    }),
-                                )
                                 .child("Pop stash"),
-                        )
-                        .child(
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.pop_stash_pressed(cx);
+                            }),
+                        ))
+                        .child(finish_button(
                             div()
                                 .id("stash-list-open")
                                 .px_3()
@@ -2904,17 +3477,16 @@ impl AppView {
                                 .bg(item_bg)
                                 .text_color(item_text)
                                 .text_size(px(theme::TEXT_SIZE_TITLE))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                        view.open_stash_list_pressed(cx);
-                                    }),
-                                )
                                 .child("›"),
-                        ),
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                                view.open_stash_list_pressed(cx);
+                            }),
+                        )),
                 )
-                .child(
+                .child(finish_button(
                     div()
                         .id("discard-all-menu")
                         .w_full()
@@ -2926,15 +3498,14 @@ impl AppView {
                         .border_color(theme::danger_button_border())
                         .text_color(theme::danger_button_text(false, false, busy))
                         .text_size(px(theme::TEXT_SIZE_BODY))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                view.discard_all_pressed(cx);
-                            }),
-                        )
                         .child(discard_label),
-                )
+                    busy,
+                    theme::danger_button_color(true, false, busy),
+                    theme::danger_button_color(false, true, busy),
+                    entity_handler(entity.clone(), |view, _ev, w, cx| {
+                        view.discard_all_pressed(w, cx);
+                    }),
+                ))
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -2968,7 +3539,7 @@ impl AppView {
                     .flex_row()
                     .gap_1()
                     .w_full()
-                    .child(
+                    .child(finish_button(
                         div()
                             .id("commit-button")
                             .flex_1()
@@ -2983,17 +3554,15 @@ impl AppView {
                                 theme::text_muted()
                             })
                             .text_size(px(theme::TEXT_SIZE_TITLE))
-                            .when(can_commit, |this| {
-                                this.cursor_pointer().on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                        view.commit_pressed(cx);
-                                    }),
-                                )
-                            })
                             .child(commit_label),
-                    )
-                    .child(
+                        !can_commit,
+                        theme::primary_button_color(true, false, false),
+                        theme::primary_button_color(false, true, false),
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.commit_pressed(cx);
+                        }),
+                    ))
+                    .child(finish_button(
                         div()
                             .id("commit-options-toggle")
                             .px_3()
@@ -3006,15 +3575,14 @@ impl AppView {
                             })
                             .text_color(theme::text_on_accent())
                             .text_size(px(theme::TEXT_SIZE_TITLE))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                    view.commit_options_toggled_pressed(cx);
-                                }),
-                            )
                             .child(chevron),
-                    ),
+                        false,
+                        theme::accent_hover(),
+                        theme::accent_pressed(),
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.commit_options_toggled_pressed(cx);
+                        }),
+                    )),
             )
             .child(menu)
             .into_any_element()
@@ -3148,7 +3716,7 @@ impl AppView {
                     .text_color(theme::text_primary())
                     .child("Changes"),
             )
-            .child(
+            .child(finish_button(
                 div()
                     .id("changes-info")
                     .px_2()
@@ -3159,49 +3727,45 @@ impl AppView {
                     .border_color(theme::border_color())
                     .text_color(theme::text_primary())
                     .text_size(px(theme::TEXT_SIZE_BUTTON))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                            view.toggle_stats(cx);
-                        }),
-                    )
                     .child("i"),
-            )
+                false,
+                theme::soft_button_color(true, false, false),
+                theme::soft_button_color(false, true, false),
+                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                    view.toggle_stats(cx);
+                }),
+            ))
             .child(div().flex_1())
-            .child(
-                soft_labeled_button("stage-all", "Stage all".to_string(), busy || files_empty)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                            view.stage_all_pressed(false, cx);
-                        }),
-                    ),
-            )
-            .child(
+            .child(finish_soft_button(
+                soft_labeled_button("stage-all", "Stage all".to_string(), busy || files_empty),
+                busy || files_empty,
+                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                    view.stage_all_pressed(false, cx);
+                }),
+            ))
+            .child(finish_soft_button(
                 soft_labeled_button(
                     "unstage-all",
                     "Unstage all".to_string(),
                     busy || files_empty,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                        view.stage_all_pressed(true, cx);
-                    }),
                 ),
-            )
+                busy || files_empty,
+                entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                    view.stage_all_pressed(true, cx);
+                }),
+            ))
             .child(
-                self.with_tooltip(
-                    refresh_icon_button("refresh-status", busy)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(Self::on_refresh_status_clicked),
-                        )
-                        .into_any_element(),
+                with_button_tooltip(
+                    finish_button(
+                        refresh_icon_button("refresh-status", busy),
+                        busy,
+                        theme::soft_button_color(true, false, busy),
+                        theme::soft_button_color(false, true, busy),
+                        cx.listener(Self::on_refresh_status_clicked),
+                    ),
                     "Refresh status",
-                    cx,
-                ),
+                )
+                .into_any_element(),
             );
 
         let mut column = div().flex().flex_col().gap_1().w_full().child(header);
@@ -3222,104 +3786,111 @@ impl AppView {
                         div()
                             .text_size(px(theme::TEXT_SIZE_BODY))
                             .text_color(theme::text_muted())
-                            .child("No changes detected."),
+                            .child(match &self.state.repo_error {
+                                Some(err) => format!("Cannot load repository: {err}"),
+                                None => "No changes detected.".to_string(),
+                            }),
                     ),
             );
         }
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (index, file) in self.state.files.iter().enumerate() {
+        for file in self.state.files.iter() {
             let kind = file.kind;
+            // Per-button owned snapshots: handlers act on this exact entry
+            // even if a poll reorders the list before dispatch.
+            let stage_entry = file.clone();
+            let unstage_entry = file.clone();
+            let discard_entry = file.clone();
+            let open_entry = file.clone();
             let mut actions = div().flex().flex_row().gap_1();
             if file.unstaged {
                 actions = actions.child(
-                    self.with_tooltip(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(theme::RADIUS_ICON_BUTTON))
-                            .bg(theme::soft_button_color(false, false, busy))
-                            .border_1()
-                            .border_color(theme::border_color())
-                            .text_color(if busy {
-                                theme::text_muted()
-                            } else {
-                                theme::text_primary()
-                            })
-                            .text_size(px(theme::TEXT_SIZE_TITLE))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.stage_file_at(index, cx);
-                                }),
-                            )
-                            .child("+")
-                            .into_any_element(),
+                    with_button_tooltip(
+                        finish_button(
+                            div()
+                                .id(format!("stage-file-{}", file.path.display()))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                .bg(theme::soft_button_color(false, false, busy))
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .text_color(if busy {
+                                    theme::text_muted()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .text_size(px(theme::TEXT_SIZE_TITLE))
+                                .child("+"),
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                view.stage_file_at(&stage_entry, cx);
+                            }),
+                        ),
                         "Stage",
-                        cx,
-                    ),
+                    )
+                    .into_any_element(),
                 );
             }
             if file.staged {
                 actions = actions.child(
-                    self.with_tooltip(
+                    with_button_tooltip(
+                        finish_button(
+                            div()
+                                .id(format!("unstage-file-{}", file.path.display()))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                .bg(theme::soft_button_color(false, false, busy))
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .text_color(if busy {
+                                    theme::text_muted()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .text_size(px(theme::TEXT_SIZE_TITLE))
+                                .child("\u{2212}"),
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                view.unstage_file_at(&unstage_entry, cx);
+                            }),
+                        ),
+                        "Unstage",
+                    )
+                    .into_any_element(),
+                );
+            }
+            let (discard_label, discard_tip) = ("\u{d7}", "Discard changes");
+            actions = actions.child(
+                with_button_tooltip(
+                    finish_button(
                         div()
+                            .id(format!("discard-file-{}", file.path.display()))
                             .px_2()
                             .py_1()
                             .rounded(px(theme::RADIUS_ICON_BUTTON))
-                            .bg(theme::soft_button_color(false, false, busy))
+                            .bg(theme::danger_button_color(false, false, busy))
                             .border_1()
-                            .border_color(theme::border_color())
-                            .text_color(if busy {
-                                theme::text_muted()
-                            } else {
-                                theme::text_primary()
-                            })
+                            .border_color(theme::danger_button_border())
+                            .text_color(theme::danger_button_text(false, false, busy))
                             .text_size(px(theme::TEXT_SIZE_TITLE))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.unstage_file_at(index, cx);
-                                }),
-                            )
-                            .child("\u{2212}")
-                            .into_any_element(),
-                        "Unstage",
-                        cx,
+                            .child(discard_label),
+                        busy,
+                        theme::danger_button_color(true, false, busy),
+                        theme::danger_button_color(false, true, busy),
+                        entity_handler(entity.clone(), move |view, _ev, w, cx| {
+                            view.discard_file_at(&discard_entry, w, cx);
+                        }),
                     ),
-                );
-            }
-            let discard_armed = self.state.pending_discard.as_ref() == Some(&file.path);
-            let (discard_label, discard_tip) = if discard_armed {
-                ("?", "Click again to confirm discard")
-            } else {
-                ("\u{d7}", "Discard changes")
-            };
-            actions = actions.child(
-                self.with_tooltip(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(theme::RADIUS_ICON_BUTTON))
-                        .bg(theme::danger_button_color(false, false, busy))
-                        .border_1()
-                        .border_color(theme::danger_button_border())
-                        .text_color(theme::danger_button_text(false, false, busy))
-                        .text_size(px(theme::TEXT_SIZE_TITLE))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                view.discard_file_at(index, cx);
-                            }),
-                        )
-                        .child(discard_label)
-                        .into_any_element(),
                     discard_tip,
-                    cx,
-                ),
+                )
+                .into_any_element(),
             );
 
             let staged_marker_color = if file.staged {
@@ -3359,6 +3930,7 @@ impl AppView {
                     )
                     .child(
                         div()
+                            .id(format!("open-file-{}", file.path.display()))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
@@ -3367,12 +3939,9 @@ impl AppView {
                             .cursor_pointer()
                             .text_size(px(theme::TEXT_SIZE_BODY))
                             .text_color(theme::text_primary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.open_file(index, cx);
-                                }),
-                            )
+                            .on_click(entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                view.open_file(open_entry.clone(), cx);
+                            }))
                             .child(file_path_label(file)),
                     )
                     .child(actions)
@@ -3413,16 +3982,17 @@ impl AppView {
                 )
                 .child(div().flex_1())
                 .child(
-                    self.with_tooltip(
-                        refresh_icon_button("refresh-history", busy)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(Self::on_refresh_history_clicked),
-                            )
-                            .into_any_element(),
+                    with_button_tooltip(
+                        finish_button(
+                            refresh_icon_button("refresh-history", busy),
+                            busy,
+                            theme::soft_button_color(true, false, busy),
+                            theme::soft_button_color(false, true, busy),
+                            cx.listener(Self::on_refresh_history_clicked),
+                        ),
                         "Refresh history",
-                        cx,
-                    ),
+                    )
+                    .into_any_element(),
                 ),
         );
 
@@ -3449,6 +4019,7 @@ impl AppView {
                 let oid_right = oid.clone();
                 rows.push(
                     div()
+                        .id(format!("history-row-{oid}"))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3468,18 +4039,22 @@ impl AppView {
                             theme::border_color()
                         })
                         .cursor_pointer()
+                        .hover(|this| {
+                            this.bg(if selected {
+                                theme::tab_active_color()
+                            } else {
+                                theme::soft_button_color(true, false, false)
+                            })
+                        })
                         .on_mouse_move(entity_handler(
                             entity.clone(),
                             |view, ev: &MouseMoveEvent, _w, _cx| {
                                 view.state.last_cursor = Some(ev.position);
                             },
                         ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                view.history_clicked(oid.clone(), cx);
-                            }),
-                        )
+                        .on_click(entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                            view.history_clicked(oid.clone(), cx);
+                        }))
                         .on_mouse_down(
                             MouseButton::Right,
                             entity_handler(
@@ -3533,15 +4108,11 @@ impl AppView {
                 );
             }
             column = column.children(rows);
-            column = column.child(
-                div().flex().flex_row().child(
-                    soft_labeled_button("load-more-history", "Load more".to_string(), busy)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(Self::on_load_more_history_clicked),
-                        ),
-                ),
-            );
+            column = column.child(div().flex().flex_row().child(finish_soft_button(
+                soft_labeled_button("load-more-history", "Load more".to_string(), busy),
+                busy,
+                cx.listener(Self::on_load_more_history_clicked),
+            )));
         }
 
         div()
@@ -3558,7 +4129,7 @@ impl AppView {
 
     fn on_load_more_history_clicked(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3586,6 +4157,8 @@ impl AppView {
             } else {
                 tab.title()
             };
+            let tab_path = tab.path.clone();
+            let tab_path_close = tab_path.clone();
             bar = bar.child(
                 div()
                     .flex()
@@ -3597,8 +4170,9 @@ impl AppView {
                     .bg(theme::row_background())
                     .border_1()
                     .border_color(theme::row_border())
-                    .child(
+                    .child(finish_button(
                         div()
+                            .id(format!("tab-{}", tab_path.display()))
                             .px_2()
                             .py_1()
                             .rounded(px(theme::RADIUS_BUTTON))
@@ -3609,35 +4183,43 @@ impl AppView {
                             })
                             .text_color(theme::text_primary())
                             .text_size(px(theme::TEXT_SIZE_BUTTON))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.select_tab(index, cx);
-                                }),
-                            )
                             .child(label),
-                    )
+                        false,
+                        if is_active {
+                            theme::tab_active_color()
+                        } else {
+                            theme::soft_button_color(true, false, false)
+                        },
+                        if is_active {
+                            theme::tab_active_color()
+                        } else {
+                            theme::soft_button_color(false, true, false)
+                        },
+                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                            view.select_tab(&tab_path, cx);
+                        }),
+                    ))
                     .child(
-                        self.with_tooltip(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(theme::RADIUS_ICON_BUTTON))
-                                .text_color(theme::text_muted())
-                                .text_size(px(theme::TEXT_SIZE_BODY))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                        view.close_tab(index, cx);
-                                    }),
-                                )
-                                .child("×")
-                                .into_any_element(),
+                        with_button_tooltip(
+                            finish_button(
+                                div()
+                                    .id(format!("close-tab-{}", tab_path_close.display()))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                    .text_color(theme::text_muted())
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .child("×"),
+                                false,
+                                theme::soft_button_color(true, false, false),
+                                theme::soft_button_color(false, true, false),
+                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                    view.close_tab(&tab_path_close, cx);
+                                }),
+                            ),
                             "Close",
-                            cx,
-                        ),
+                        )
+                        .into_any_element(),
                     ),
             );
         }
@@ -3649,6 +4231,8 @@ impl AppView {
             } else {
                 title
             };
+            let tab_oid = tab.oid().to_string();
+            let tab_oid_close = tab_oid.clone();
             bar = bar.child(
                 div()
                     .flex()
@@ -3660,8 +4244,9 @@ impl AppView {
                     .bg(theme::row_background())
                     .border_1()
                     .border_color(theme::row_border())
-                    .child(
+                    .child(finish_button(
                         div()
+                            .id(format!("history-tab-{tab_oid}"))
                             .px_2()
                             .py_1()
                             .rounded(px(theme::RADIUS_BUTTON))
@@ -3672,35 +4257,43 @@ impl AppView {
                             })
                             .text_color(theme::text_primary())
                             .text_size(px(theme::TEXT_SIZE_BUTTON))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.select_history_tab(index, cx);
-                                }),
-                            )
                             .child(label),
-                    )
+                        false,
+                        if is_active {
+                            theme::tab_active_color()
+                        } else {
+                            theme::soft_button_color(true, false, false)
+                        },
+                        if is_active {
+                            theme::tab_active_color()
+                        } else {
+                            theme::soft_button_color(false, true, false)
+                        },
+                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                            view.select_history_tab(&tab_oid, cx);
+                        }),
+                    ))
                     .child(
-                        self.with_tooltip(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(theme::RADIUS_ICON_BUTTON))
-                                .text_color(theme::text_muted())
-                                .text_size(px(theme::TEXT_SIZE_BODY))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                        view.close_history_tab(index, cx);
-                                    }),
-                                )
-                                .child("×")
-                                .into_any_element(),
+                        with_button_tooltip(
+                            finish_button(
+                                div()
+                                    .id(format!("close-history-tab-{tab_oid_close}"))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                    .text_color(theme::text_muted())
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .child("×"),
+                                false,
+                                theme::soft_button_color(true, false, false),
+                                theme::soft_button_color(false, true, false),
+                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                    view.close_history_tab(&tab_oid_close, cx);
+                                }),
+                            ),
                             "Close",
-                            cx,
-                        ),
+                        )
+                        .into_any_element(),
                     ),
             );
         }
@@ -3842,11 +4435,15 @@ impl AppView {
                     div()
                         .text_size(px(theme::TEXT_SIZE_BODY))
                         .text_color(theme::text_muted())
-                        .child("Select a file to preview its diff."),
+                        .child(match &self.state.repo_error {
+                    Some(err) => format!(
+                        "Cannot load this repository: {err}\nUse Open repo... to pick a repository."
+                    ),
+                    None => "Select a file to preview its diff.".to_string(),
+                }),
                 )
                 .into_any_element();
         };
-        let tab_index = active.unwrap_or(0);
         let entry = self.state.files.iter().find(|f| f.path == tab.path);
         let old_path = entry.and_then(|f| f.old_path()).map(|p| p.to_path_buf());
         let path_label = match old_path.as_deref() {
@@ -3857,7 +4454,6 @@ impl AppView {
         let busy = self.state.busy;
         let staged = entry.is_some_and(|f| f.staged);
         let unstaged = entry.is_some_and(|f| f.unstaged);
-        let discard_armed = self.state.pending_discard.as_ref() == Some(&tab.path);
         let inline_items = build_inline_items(tab);
         let all_expanded = !inline_items
             .iter()
@@ -3878,12 +4474,15 @@ impl AppView {
         };
         let entity = cx.entity();
         let entity_for_gap = entity.clone();
+        let tab_path = tab.path.clone();
+        let expand_path = tab_path.clone();
 
         // Diff-toolbar tab actions (master toolbar): stage/unstage/
         // discard act now; save stays disabled until the Milestone 4
         // inline editor makes tabs dirty-able.
-        let icon_btn = |label: &'static str, bg: gpui::Rgba, fg: gpui::Rgba| {
+        let icon_btn = |id: &'static str, label: &'static str, bg: gpui::Rgba, fg: gpui::Rgba| {
             div()
+                .id(id)
                 .px_2()
                 .py_1()
                 .rounded(px(theme::RADIUS_ICON_BUTTON))
@@ -3899,74 +4498,76 @@ impl AppView {
         } else {
             "Stage"
         };
-        let stage_btn = self.with_tooltip(
-            icon_btn(
-                "+",
-                theme::soft_button_color(false, false, busy),
-                if busy {
-                    theme::text_muted()
-                } else {
-                    theme::text_primary()
-                },
-            )
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
+        let stage_path = tab_path.clone();
+        let stage_btn = with_button_tooltip(
+            finish_button(
+                icon_btn(
+                    "stage-tab",
+                    "+",
+                    theme::soft_button_color(false, false, busy),
+                    if busy {
+                        theme::text_muted()
+                    } else {
+                        theme::text_primary()
+                    },
+                ),
+                busy,
+                theme::soft_button_color(true, false, busy),
+                theme::soft_button_color(false, true, busy),
                 entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                    view.stage_tab(tab_index, cx);
+                    view.stage_tab(&stage_path, cx);
                 }),
-            )
-            .into_any_element(),
+            ),
             stage_tip,
-            cx,
-        );
-        let unstage_btn = self.with_tooltip(
-            icon_btn(
-                "\u{2212}",
-                theme::soft_button_color(false, false, busy),
-                if busy {
-                    theme::text_muted()
-                } else {
-                    theme::text_primary()
-                },
-            )
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
+        )
+        .into_any_element();
+        let unstage_path = tab_path.clone();
+        let unstage_btn = with_button_tooltip(
+            finish_button(
+                icon_btn(
+                    "unstage-tab",
+                    "\u{2212}",
+                    theme::soft_button_color(false, false, busy),
+                    if busy {
+                        theme::text_muted()
+                    } else {
+                        theme::text_primary()
+                    },
+                ),
+                busy,
+                theme::soft_button_color(true, false, busy),
+                theme::soft_button_color(false, true, busy),
                 entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                    view.unstage_tab(tab_index, cx);
+                    view.unstage_tab(&unstage_path, cx);
                 }),
-            )
-            .into_any_element(),
+            ),
             "Unstage",
-            cx,
-        );
-        let discard_btn = self.with_tooltip(
-            div()
-                .px_2()
-                .py_1()
-                .rounded(px(theme::RADIUS_ICON_BUTTON))
-                .bg(theme::danger_button_color(false, false, busy))
-                .border_1()
-                .border_color(theme::danger_button_border())
-                .text_color(theme::danger_button_text(false, false, busy))
-                .text_size(px(theme::TEXT_SIZE_TITLE))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                        view.discard_tab(tab_index, cx);
-                    }),
-                )
-                .child(if discard_armed { "?" } else { "\u{d7}" })
-                .into_any_element(),
-            if discard_armed {
-                "Click again to confirm discard"
-            } else {
-                "Discard changes"
-            },
-            cx,
-        );
+        )
+        .into_any_element();
+        let discard_path = tab_path.clone();
+        let discard_btn = with_button_tooltip(
+            finish_button(
+                div()
+                    .id("discard-tab")
+                    .px_2()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_ICON_BUTTON))
+                    .bg(theme::danger_button_color(false, false, busy))
+                    .border_1()
+                    .border_color(theme::danger_button_border())
+                    .text_color(theme::danger_button_text(false, false, busy))
+                    .text_size(px(theme::TEXT_SIZE_TITLE))
+                    .child("\u{d7}"),
+                busy,
+                theme::danger_button_color(true, false, busy),
+                theme::danger_button_color(false, true, busy),
+                entity_handler(entity.clone(), move |view, _ev, w, cx| {
+                    view.discard_tab(&discard_path, w, cx);
+                }),
+            ),
+            "Discard changes",
+        )
+        .into_any_element();
         let save_enabled = tab.can_edit_inline() && dirty && !busy;
         let save_tip = if !tab.can_edit_inline() {
             "Saving unavailable for this file"
@@ -3975,32 +4576,33 @@ impl AppView {
         } else {
             "No unsaved edits"
         };
-        let save_btn = self.with_tooltip(
-            icon_btn(
-                "\u{2193}",
-                if save_enabled {
-                    theme::accent()
-                } else {
-                    theme::disabled_surface()
-                },
-                if save_enabled {
-                    theme::text_on_accent()
-                } else {
-                    theme::text_muted()
-                },
-            )
-            .when(save_enabled, |this| {
-                this.cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                        view.save_tab(tab_index, cx);
-                    }),
-                )
-            })
-            .into_any_element(),
+        let save_path = tab_path.clone();
+        let save_btn = with_button_tooltip(
+            finish_button(
+                icon_btn(
+                    "save-tab",
+                    "\u{2193}",
+                    if save_enabled {
+                        theme::accent()
+                    } else {
+                        theme::disabled_surface()
+                    },
+                    if save_enabled {
+                        theme::text_on_accent()
+                    } else {
+                        theme::text_muted()
+                    },
+                ),
+                !save_enabled,
+                theme::accent_hover(),
+                theme::accent_pressed(),
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.save_tab(&save_path, cx);
+                }),
+            ),
             save_tip,
-            cx,
-        );
+        )
+        .into_any_element();
 
         let loaded_both = tab.diff_loaded && tab.content_loaded;
         let can_edit = tab.can_edit_inline();
@@ -4008,8 +4610,9 @@ impl AppView {
             && tab.content_error.is_none()
             && !(tab.diff_lines.is_empty() && tab.base_lines.is_empty() && !can_edit);
         let make_gap = |gap_index: usize| {
+            let gap_path = tab_path.clone();
             entity_handler(entity_for_gap.clone(), move |view, _ev, _w, cx| {
-                view.toggle_diff_gap(tab_index, gap_index, cx);
+                view.toggle_diff_gap(&gap_path, gap_index, cx);
             })
         };
         let rows: Vec<AnyElement> = if use_inline {
@@ -4036,6 +4639,7 @@ impl AppView {
                     InlineItem::Gap { gap_index, hidden } => {
                         let (os, oe, ns, ne) = inline_gap_range(tab, &hidden);
                         inline_rows.push(gap_row_element(
+                            gap_index,
                             hidden.len(),
                             os,
                             oe,
@@ -4085,7 +4689,7 @@ impl AppView {
                             .text_color(theme::text_primary())
                             .child(path_label),
                     )
-                    .child(
+                    .child(finish_button(
                         div()
                             .id("expand-all-gaps")
                             .px_2()
@@ -4100,21 +4704,18 @@ impl AppView {
                                 theme::text_muted()
                             })
                             .text_size(px(theme::TEXT_SIZE_BUTTON))
-                            .cursor_pointer()
-                            .when(expand_enabled, |this| {
-                                this.on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                        if all_expanded {
-                                            view.collapse_all_gaps(tab_index, cx);
-                                        } else {
-                                            view.expand_all_gaps(tab_index, cx);
-                                        }
-                                    }),
-                                )
-                            })
                             .child(expand_label.to_string()),
-                    )
+                        !expand_enabled,
+                        theme::soft_button_color(true, false, false),
+                        theme::soft_button_color(false, true, false),
+                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                            if all_expanded {
+                                view.collapse_all_gaps(&expand_path, cx);
+                            } else {
+                                view.expand_all_gaps(&expand_path, cx);
+                            }
+                        }),
+                    ))
                     .when(unstaged, |this| this.child(stage_btn))
                     .when(staged, |this| this.child(unstage_btn))
                     .child(discard_btn)
@@ -4128,7 +4729,8 @@ impl AppView {
                         .child(working_status_text(tab)),
                 );
                 if dirty && !busy {
-                    status_row = status_row.child(
+                    let revert_path = tab_path.clone();
+                    status_row = status_row.child(finish_button(
                         div()
                             .id("revert-edits")
                             .px_2()
@@ -4139,15 +4741,14 @@ impl AppView {
                             .border_color(theme::border_color())
                             .text_color(theme::text_primary())
                             .text_size(px(theme::TEXT_SIZE_BUTTON))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                    view.revert_tab_edits(tab_index, cx);
-                                }),
-                            )
                             .child("Revert edits"),
-                    );
+                        false,
+                        theme::soft_button_color(true, false, false),
+                        theme::soft_button_color(false, true, false),
+                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                            view.revert_tab_edits(&revert_path, cx);
+                        }),
+                    ));
                 }
                 status_row
             });
@@ -4175,6 +4776,7 @@ impl AppView {
                         .flex_1()
                         .min_h_0()
                         .overflow_scroll()
+                        .track_scroll(&self.working_scroll)
                         .children(rows),
                 );
         } else if tab.diff_lines.is_empty() && tab.base_lines.is_empty() && !can_edit {
@@ -4193,10 +4795,12 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_scroll()
+                    .track_scroll(&self.working_scroll)
                     .children(rows),
             );
             if can_edit && !busy {
-                body = body.child(
+                let add_path = tab_path.clone();
+                body = body.child(finish_button(
                     div()
                         .id("inline-add-line")
                         .px_3()
@@ -4207,15 +4811,14 @@ impl AppView {
                         .border_color(theme::border_color())
                         .text_color(theme::text_primary())
                         .text_size(px(theme::TEXT_SIZE_BUTTON))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                view.add_line_pressed(tab_index, cx);
-                            }),
-                        )
                         .child("+ Add line"),
-                );
+                    false,
+                    theme::soft_button_color(true, false, false),
+                    theme::soft_button_color(false, true, false),
+                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                        view.add_line_pressed(&add_path, cx);
+                    }),
+                ));
             }
         }
 
@@ -4242,23 +4845,24 @@ impl AppView {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.push(
-            div()
-                .id("back-to-changes")
-                .px_3()
-                .py_1()
-                .rounded(px(theme::RADIUS_BUTTON))
-                .bg(theme::soft_button_color(false, false, false))
-                .border_1()
-                .border_color(theme::border_color())
-                .text_color(theme::text_primary())
-                .text_size(px(theme::TEXT_SIZE_BUTTON))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(Self::on_back_to_working_copy_clicked),
-                )
-                .child("← Back to changes")
-                .into_any_element(),
+            finish_button(
+                div()
+                    .id("back-to-changes")
+                    .px_3()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .bg(theme::soft_button_color(false, false, false))
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .text_color(theme::text_primary())
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .child("← Back to changes"),
+                false,
+                theme::soft_button_color(true, false, false),
+                theme::soft_button_color(false, true, false),
+                cx.listener(Self::on_back_to_working_copy_clicked),
+            )
+            .into_any_element(),
         );
         rows.push(
             div()
@@ -4353,6 +4957,7 @@ impl AppView {
                         )
                         .child(
                             div()
+                                .id(format!("history-file-{}", path.display()))
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
@@ -4369,16 +4974,16 @@ impl AppView {
                                 .text_size(px(theme::TEXT_SIZE_BODY))
                                 .text_color(theme::text_primary())
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                .on_click(entity_handler(
+                                    entity.clone(),
+                                    move |view, _ev, _w, cx| {
                                         view.history_file_clicked(
                                             path.clone(),
                                             old_path.clone(),
                                             cx,
                                         );
-                                    }),
-                                )
+                                    },
+                                ))
                                 .child(historic_path_label(file)),
                         )
                         .into_any_element(),
@@ -4405,7 +5010,7 @@ impl AppView {
                     .child(format!("Diff — {}", historic_path_label(&label_file)))
                     .into_any_element(),
             );
-            if selected.loading_diff {
+            if selected.loading_diff_path.as_deref() == Some(open_path.as_path()) {
                 rows.push(
                     div()
                         .text_size(px(theme::TEXT_SIZE_BODY))
@@ -4461,6 +5066,7 @@ impl AppView {
                     .min_h_0()
                     .gap_2()
                     .overflow_scroll()
+                    .track_scroll(&self.detail_scroll)
                     .children(rows),
             )
             .into_any_element()
@@ -4468,7 +5074,7 @@ impl AppView {
 
     fn on_back_to_working_copy_clicked(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4499,7 +5105,6 @@ impl AppView {
             .take(40)
             .collect();
         let meta = summary.map_or(String::new(), |c| c.author.clone());
-        let reset_armed = self.state.pending_history_reset.as_ref() == Some(&oid);
         let busy = self.state.busy;
         let entity = cx.entity();
 
@@ -4632,19 +5237,11 @@ impl AppView {
             )
             .child(menu_button(
                 "history-reset",
-                if reset_armed {
-                    "Confirm reset --hard to here".to_string()
-                } else {
-                    "Reset current branch here (--hard)".to_string()
-                },
+                "Reset current branch here (--hard)".to_string(),
                 busy,
                 true,
-                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                    if reset_armed {
-                        view.reset_confirmed_pressed(cx);
-                    } else {
-                        view.reset_requested(reset_oid.clone(), cx);
-                    }
+                entity_handler(entity.clone(), move |view, _ev, w, cx| {
+                    view.reset_requested(reset_oid.clone(), w, cx);
                 }),
             ));
 
@@ -4717,7 +5314,7 @@ impl AppView {
                     .flex_row()
                     .gap_2()
                     .w_full()
-                    .child(
+                    .child(finish_button(
                         div()
                             .id("stash-cancel")
                             .flex_1()
@@ -4730,16 +5327,15 @@ impl AppView {
                             .border_color(theme::border_color())
                             .text_color(theme::text_primary())
                             .text_size(px(theme::TEXT_SIZE_BODY))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                    view.close_stash_editor_pressed(cx);
-                                }),
-                            )
                             .child("Cancel"),
-                    )
-                    .child(
+                        false,
+                        theme::soft_button_color(true, false, false),
+                        theme::soft_button_color(false, true, false),
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.close_stash_editor_pressed(cx);
+                        }),
+                    ))
+                    .child(finish_button(
                         div()
                             .id("stash-confirm")
                             .flex_1()
@@ -4754,15 +5350,14 @@ impl AppView {
                                 theme::text_on_accent()
                             })
                             .text_size(px(theme::TEXT_SIZE_BODY))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                    view.stash_confirmed_pressed(cx);
-                                }),
-                            )
                             .child("Stash changes"),
-                    ),
+                        busy,
+                        theme::primary_button_color(true, false, busy),
+                        theme::primary_button_color(false, true, busy),
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.stash_confirmed_pressed(cx);
+                        }),
+                    )),
             );
         div()
             .absolute()
@@ -4799,7 +5394,6 @@ impl AppView {
         let mut entries: Vec<AnyElement> = Vec::new();
         for entry in self.state.stash_list.iter() {
             let index = entry.index;
-            let drop_armed = self.state.pending_stash_drop == Some(index);
             entries.push(
                 div()
                     .flex()
@@ -4845,7 +5439,7 @@ impl AppView {
                             .flex()
                             .flex_row()
                             .gap_1()
-                            .child(
+                            .child(finish_button(
                                 div()
                                     .id(("stash-pop", index))
                                     .px_3()
@@ -4860,16 +5454,15 @@ impl AppView {
                                         theme::text_primary()
                                     })
                                     .text_size(px(theme::TEXT_SIZE_BODY))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                            view.pop_stash_requested(index, cx);
-                                        }),
-                                    )
                                     .child("Pop"),
-                            )
-                            .child(
+                                busy,
+                                theme::soft_button_color(true, false, busy),
+                                theme::soft_button_color(false, true, busy),
+                                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                                    view.pop_stash_requested(index, cx);
+                                }),
+                            ))
+                            .child(finish_button(
                                 div()
                                     .id(("stash-drop", index))
                                     .px_3()
@@ -4880,15 +5473,14 @@ impl AppView {
                                     .border_color(theme::danger_button_border())
                                     .text_color(theme::danger_button_text(false, false, busy))
                                     .text_size(px(theme::TEXT_SIZE_BODY))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                                            view.drop_stash_requested(index, cx);
-                                        }),
-                                    )
-                                    .child(if drop_armed { "Confirm drop" } else { "Drop" }),
-                            ),
+                                    .child("Drop"),
+                                busy,
+                                theme::danger_button_color(true, false, busy),
+                                theme::danger_button_color(false, true, busy),
+                                entity_handler(entity.clone(), move |view, _ev, w, cx| {
+                                    view.drop_stash_requested(index, w, cx);
+                                }),
+                            )),
                     )
                     .into_any_element(),
             );
@@ -4940,7 +5532,7 @@ impl AppView {
                 .flex_row()
                 .gap_2()
                 .w_full()
-                .child(
+                .child(finish_button(
                     div()
                         .id("stash-list-refresh")
                         .flex_1()
@@ -4957,16 +5549,15 @@ impl AppView {
                             theme::text_primary()
                         })
                         .text_size(px(theme::TEXT_SIZE_BODY))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                view.open_stash_list_pressed(cx);
-                            }),
-                        )
                         .child("Refresh"),
-                )
-                .child(
+                    busy,
+                    theme::soft_button_color(true, false, busy),
+                    theme::soft_button_color(false, true, busy),
+                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                        view.open_stash_list_pressed(cx);
+                    }),
+                ))
+                .child(finish_button(
                     div()
                         .id("stash-list-close")
                         .flex_1()
@@ -4979,15 +5570,14 @@ impl AppView {
                         .border_color(theme::border_color())
                         .text_color(theme::text_primary())
                         .text_size(px(theme::TEXT_SIZE_BODY))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                view.close_stash_list_pressed(cx);
-                            }),
-                        )
                         .child("Close"),
-                )
+                    false,
+                    theme::soft_button_color(true, false, false),
+                    theme::soft_button_color(false, true, false),
+                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                        view.close_stash_list_pressed(cx);
+                    }),
+                ))
                 .into_any_element(),
         );
 
@@ -5025,29 +5615,6 @@ impl AppView {
             )
             .into_any_element()
     }
-
-    fn render_tooltip_layer(&self) -> AnyElement {
-        let Some(tip) = self.tooltip.as_ref() else {
-            return div().into_any_element();
-        };
-        if !self.tooltip_shown || tip.since.elapsed() < TOOLTIP_DELAY {
-            return div().into_any_element();
-        }
-        div()
-            .absolute()
-            .left(tip.pos.x + px(12.))
-            .top(tip.pos.y + px(12.))
-            .px_2()
-            .py_1()
-            .rounded(px(theme::RADIUS_INPUT))
-            .bg(theme::tooltip_background())
-            .border_1()
-            .border_color(theme::border_color())
-            .text_color(theme::text_primary())
-            .text_size(px(theme::TEXT_SIZE_BUTTON))
-            .child(tip.text.clone())
-            .into_any_element()
-    }
 }
 
 impl Render for AppView {
@@ -5078,38 +5645,12 @@ impl Render for AppView {
         let window_size = window.bounds().size;
         let entity = cx.entity();
 
-        // Floating toast near the bottom edge (master `toast_overlay`):
-        // Cancel appears while any destructive confirmation is armed.
+        // Floating toast near the bottom edge. Destructive actions confirm
+        // via modal GPUI prompts, so the toast only carries Dismiss.
         let toast_element = match self.state.toast.clone() {
             Some(toast) => {
                 let (background, border) = theme::toast_colors(toast.kind);
-                let show_cancel = self.state.confirm_discard
-                    || self.state.pending_discard.is_some()
-                    || self.state.pending_history_reset.is_some();
-                let mut actions = div().flex().flex_row().gap_1();
-                if show_cancel {
-                    actions = actions.child(
-                        div()
-                            .id("toast-cancel")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(theme::RADIUS_ICON_BUTTON))
-                            .bg(theme::soft_button_color(false, false, false))
-                            .border_1()
-                            .border_color(theme::border_color())
-                            .text_color(theme::text_primary())
-                            .text_size(px(theme::TEXT_SIZE_BUTTON))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                    view.cancel_discard_pressed(cx);
-                                }),
-                            )
-                            .child("Cancel"),
-                    );
-                }
-                actions = actions.child(
+                let actions = div().flex().flex_row().gap_1().child(finish_button(
                     div()
                         .id("dismiss-toast")
                         .px_2()
@@ -5120,15 +5661,14 @@ impl Render for AppView {
                         .border_color(theme::border_color())
                         .text_color(theme::text_primary())
                         .text_size(px(theme::TEXT_SIZE_BUTTON))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                view.dismiss_toast_pressed(cx);
-                            }),
-                        )
                         .child("Dismiss"),
-                );
+                    false,
+                    theme::soft_button_color(true, false, false),
+                    theme::soft_button_color(false, true, false),
+                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                        view.dismiss_toast_pressed(cx);
+                    }),
+                ));
                 div()
                     .absolute()
                     .bottom(px(28.))
@@ -5166,17 +5706,16 @@ impl Render for AppView {
         };
 
         div()
+            .id("app-root")
             .relative()
             .flex()
             .flex_col()
             .size_full()
             .key_context("AppRoot")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(Self::on_quit_pressed))
             .on_action(cx.listener(Self::on_escape_pressed))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(Self::root_mouse_down_pressed),
-            )
+            .on_click(cx.listener(Self::root_click_pressed))
             .bg(theme::background())
             .text_color(theme::text_primary())
             .text_size(px(theme::TEXT_SIZE_BODY))
@@ -5197,10 +5736,13 @@ impl Render for AppView {
                             .text_color(theme::accent())
                             .child("FGCommit"),
                     )
-                    .child(
-                        open_button()
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_open_clicked)),
-                    )
+                    .child(finish_button(
+                        open_button(),
+                        false,
+                        theme::accent_hover(),
+                        theme::accent_pressed(),
+                        cx.listener(Self::on_open_clicked),
+                    ))
                     .child(
                         div()
                             .text_color(theme::text_muted())
@@ -5249,6 +5791,7 @@ impl Render for AppView {
                                     .gap_2()
                                     .p_2()
                                     .overflow_scroll()
+                                    .track_scroll(&self.left_scroll)
                                     .child(self.render_commit_panel(cx))
                                     .child(self.render_changes(cx))
                                     .child(self.render_history_panel(cx)),
@@ -5272,7 +5815,6 @@ impl Render for AppView {
             .child(self.render_context_menu_overlay(cx, window_size))
             .child(self.render_stash_editor_overlay(cx))
             .child(self.render_stash_list_overlay(cx))
-            .child(self.render_tooltip_layer())
     }
 }
 
@@ -5305,8 +5847,25 @@ pub fn run() {
         let quit_key = KeyBinding::new("ctrl-q", QuitApp, None);
         #[cfg(target_os = "macos")]
         let quit_key = KeyBinding::new("cmd-q", QuitApp, None);
-        cx.bind_keys([quit_key, KeyBinding::new("escape", CloseOverlays, None)]);
-        cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
+        cx.bind_keys([
+            quit_key,
+            KeyBinding::new("escape", CloseOverlays, None),
+            KeyBinding::new("escape", PromptCancel, Some("FgPrompt")),
+        ]);
+        // Render modal confirmations with the dark theme instead of
+        // GPUI's default light fallback prompt.
+        cx.set_prompt_builder(|_level, message, detail, answers, handle, window, cx| {
+            let view = cx.new(|cx| ThemePromptView {
+                message: message.to_string(),
+                detail: detail.map(str::to_string),
+                actions: answers.iter().map(|a| a.label().clone()).collect(),
+                focus: cx.focus_handle(),
+            });
+            handle.with_view(view, window, cx)
+        });
+        // QuitApp is handled on the root view (see `on_quit_pressed`) so a
+        // background git operation can never be interrupted mid-sequence
+        // by an unconditional app-level quit.
 
         let bounds = Bounds::centered(
             None,
@@ -5469,7 +6028,7 @@ mod tests {
         assert!((x - 204.0).abs() < f32::EPSILON);
         assert!((y - 154.0).abs() < f32::EPSILON);
         let (x, y) = menu_offset(gpui::Point::new(gpui::px(5000.), gpui::px(5000.)), window);
-        assert!(x <= 1280.0 - 300.0 && y <= 800.0 - 480.0);
+        assert!(x <= 1280.0 - 300.0 && y <= 800.0 - 360.0);
     }
 
     #[test]
@@ -5506,38 +6065,15 @@ mod tests {
     }
 
     #[test]
-    fn drop_stash_requires_confirm_and_escape_closes_overlays() {
+    fn escape_closes_overlays_and_toast() {
         let mut state = AppState::new(PathBuf::from("/tmp"));
         state.open_stash_list();
-        assert!(!state.arm_drop_stash(0));
-        assert_eq!(state.pending_stash_drop, Some(0));
-        assert!(state.toast.is_some());
+        assert!(state.stash_list_open);
+        assert!(state.stash_list_loading);
+        state.set_toast("prompt".to_string(), crate::app::state::ToastKind::Info);
         state.close_overlays_escape();
         assert!(!state.stash_list_open);
-        assert_eq!(state.pending_stash_drop, None);
-        assert!(state.toast.is_none());
-    }
-
-    #[test]
-    fn discard_confirmation_arming() {
-        let mut state = AppState::new(PathBuf::from("/tmp"));
-        // Discard-all: first press arms with a persistent prompt.
-        assert!(!state.arm_discard_all());
-        assert!(state.confirm_discard);
-        assert!(state.toast.is_some());
-        assert!(state.arm_discard_all());
-        assert!(!state.confirm_discard);
-        // Per-file: first press arms for that path only.
-        assert!(!state.arm_discard_file(PathBuf::from("demo.txt")));
-        assert_eq!(state.pending_discard, Some(PathBuf::from("demo.txt")));
-        assert!(state.arm_discard_file(PathBuf::from("demo.txt")));
-        assert_eq!(state.pending_discard, None);
-        // Cancel clears every armed confirmation and the toast.
-        assert!(!state.arm_discard_all());
-        assert!(!state.arm_discard_file(PathBuf::from("other.txt")));
-        state.cancel_discard();
-        assert!(!state.confirm_discard);
-        assert_eq!(state.pending_discard, None);
+        assert!(!state.stash_list_loading);
         assert!(state.toast.is_none());
     }
 

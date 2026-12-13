@@ -41,6 +41,29 @@ pub fn discard_all_changes(repo_path: &Path) -> Result<()> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
 
+    // Unborn HEAD (no commits yet): there is nothing to check out or reset
+    // to, so `checkout_head` would always fail. Drop the whole index and
+    // delete every changed/untracked workdir path instead.
+    let has_head = repo.head().ok().and_then(|head| head.target()).is_some();
+    if !has_head {
+        let files = crate::git::load_status(repo_path)?;
+        let mut index = repo.index().context("failed to read git index")?;
+        index.clear().context("failed to clear git index")?;
+        index.write().context("failed to write git index")?;
+        let mut deleted: Vec<&Path> = Vec::new();
+        for file in &files {
+            for candidate in [Some(file.path.as_path()), file.old_path()] {
+                if let Some(path) = candidate
+                    && !deleted.contains(&path)
+                {
+                    deleted.push(path);
+                    delete_workdir_path(repo_path, path)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let mut builder = CheckoutBuilder::new();
     builder.force().remove_untracked(true);
 

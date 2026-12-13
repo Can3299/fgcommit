@@ -16,7 +16,6 @@ gpui = { version = "0.3.0", features = ["wayland", "x11"] }
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4.34"
-rfd = "0.17.2"
 thiserror = "2.0.20"
 unicode-segmentation = "1.14"
 

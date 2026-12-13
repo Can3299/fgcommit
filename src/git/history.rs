@@ -251,6 +251,8 @@ pub fn load_commit_file_diff_with_context(
     opts.context_lines(context_lines)
         .interhunk_lines(context_lines)
         .minimal(true)
+        // Literal pathspec match: historic file names are paths, not patterns.
+        .disable_pathspec_match(true)
         .pathspec(rel_path)
         .include_untracked(false);
     if let Some(old_path) = old_path

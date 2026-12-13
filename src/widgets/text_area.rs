@@ -17,15 +17,16 @@
 //! the single-line title field.
 
 use crate::theme;
+use crate::widgets::text_core;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, Entity, EntityInputHandler,
     FocusHandle, Focusable, GlobalElementId, InspectorElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px,
-    relative, rgba, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
+    point, prelude::*, px, relative, rgba, size,
 };
 
 actions!(
@@ -61,55 +62,51 @@ actions!(
 /// Register the text-area keybindings on the app. Call once at startup.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, None),
-        KeyBinding::new("delete", Delete, None),
-        KeyBinding::new("ctrl-backspace", DeleteWordBack, None),
-        KeyBinding::new("ctrl-delete", DeleteWordForward, None),
-        KeyBinding::new("left", Left, None),
-        KeyBinding::new("right", Right, None),
-        KeyBinding::new("up", Up, None),
-        KeyBinding::new("down", Down, None),
-        KeyBinding::new("ctrl-left", WordLeft, None),
-        KeyBinding::new("ctrl-right", WordRight, None),
-        KeyBinding::new("shift-left", SelectLeft, None),
-        KeyBinding::new("shift-right", SelectRight, None),
-        KeyBinding::new("shift-up", SelectUp, None),
-        KeyBinding::new("shift-down", SelectDown, None),
-        KeyBinding::new("shift-ctrl-left", SelectWordLeft, None),
-        KeyBinding::new("shift-ctrl-right", SelectWordRight, None),
-        KeyBinding::new("home", Home, None),
-        KeyBinding::new("end", End, None),
-        KeyBinding::new("shift-home", SelectHome, None),
-        KeyBinding::new("shift-end", SelectEnd, None),
+        KeyBinding::new("backspace", Backspace, Some("TextArea")),
+        KeyBinding::new("delete", Delete, Some("TextArea")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBack, Some("TextArea")),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("TextArea")),
+        KeyBinding::new("left", Left, Some("TextArea")),
+        KeyBinding::new("right", Right, Some("TextArea")),
+        KeyBinding::new("up", Up, Some("TextArea")),
+        KeyBinding::new("down", Down, Some("TextArea")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("TextArea")),
+        KeyBinding::new("ctrl-right", WordRight, Some("TextArea")),
+        KeyBinding::new("shift-left", SelectLeft, Some("TextArea")),
+        KeyBinding::new("shift-right", SelectRight, Some("TextArea")),
+        KeyBinding::new("shift-up", SelectUp, Some("TextArea")),
+        KeyBinding::new("shift-down", SelectDown, Some("TextArea")),
+        KeyBinding::new("shift-ctrl-left", SelectWordLeft, Some("TextArea")),
+        KeyBinding::new("shift-ctrl-right", SelectWordRight, Some("TextArea")),
+        KeyBinding::new("home", Home, Some("TextArea")),
+        KeyBinding::new("end", End, Some("TextArea")),
+        KeyBinding::new("shift-home", SelectHome, Some("TextArea")),
+        KeyBinding::new("shift-end", SelectEnd, Some("TextArea")),
         // GPUI's static Keystroke::parse rejects the secondary modifier
         // alias (it needs parse_with_os); use platform literals instead:
         // Ctrl elsewhere, Cmd on macOS.
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("ctrl-a", SelectAll, Some("TextArea")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new("cmd-a", SelectAll, Some("TextArea")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-c", Copy, None),
+        KeyBinding::new("ctrl-c", Copy, Some("TextArea")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-c", Copy, None),
+        KeyBinding::new("cmd-c", Copy, Some("TextArea")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("ctrl-v", Paste, Some("TextArea")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-v", Paste, Some("TextArea")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("ctrl-x", Cut, Some("TextArea")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new("cmd-x", Cut, Some("TextArea")),
     ]);
 }
 
 // ---------------------------------------------------------------------------
 // Pure multi-line text logic
 // ---------------------------------------------------------------------------
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
 
 /// Normalize line endings to `\n` (keeping multi-line paste intact) and
 /// drop C0 control characters except tab and newline.
@@ -229,81 +226,23 @@ impl MultiLineState {
     }
 
     fn clamp_boundary(&self, offset: usize) -> usize {
-        let mut offset = offset.min(self.text.len());
-        while offset > 0 && !self.text.is_char_boundary(offset) {
-            offset -= 1;
-        }
-        offset
+        text_core::clamp_boundary(&self.text, offset)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+        text_core::previous_boundary(&self.text, offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .find(|(idx, _)| *idx > offset)
-            .map(|(idx, _)| idx)
-            .unwrap_or_else(|| self.text.len())
-    }
-
-    fn grapheme_starts(&self) -> Vec<usize> {
-        let mut starts: Vec<usize> = self.text.grapheme_indices(true).map(|(i, _)| i).collect();
-        starts.push(self.text.len());
-        starts
-    }
-
-    fn grapheme_first_chars(&self) -> Vec<char> {
-        self.text
-            .graphemes(true)
-            .filter_map(|g| g.chars().next())
-            .collect()
+        text_core::next_boundary(&self.text, offset)
     }
 
     fn previous_word_boundary(&self, offset: usize) -> usize {
-        let starts = self.grapheme_starts();
-        let chars = self.grapheme_first_chars();
-        let mut pos = starts.iter().filter(|&&s| s < offset).count();
-        while pos > 0 {
-            match chars.get(pos - 1) {
-                Some(ch) if is_word_char(*ch) => break,
-                Some(_) => pos -= 1,
-                None => break,
-            }
-        }
-        while pos > 0 {
-            match chars.get(pos - 1) {
-                Some(ch) if is_word_char(*ch) => pos -= 1,
-                _ => break,
-            }
-        }
-        starts.get(pos).copied().unwrap_or(0)
+        text_core::previous_word_boundary(&self.text, offset)
     }
 
     fn next_word_boundary(&self, offset: usize) -> usize {
-        let starts = self.grapheme_starts();
-        let chars = self.grapheme_first_chars();
-        let total = chars.len();
-        let mut pos = starts.iter().filter(|&&s| s < offset).count().min(total);
-        while pos < total {
-            match chars.get(pos) {
-                Some(ch) if is_word_char(*ch) => break,
-                Some(_) => pos += 1,
-                None => break,
-            }
-        }
-        while pos < total {
-            match chars.get(pos) {
-                Some(ch) if is_word_char(*ch) => pos += 1,
-                _ => break,
-            }
-        }
-        starts.get(pos).copied().unwrap_or(self.text.len())
+        text_core::next_word_boundary(&self.text, offset)
     }
 
     /// Move caret+anchor to `offset`, clearing the vertical column memory.
@@ -441,7 +380,17 @@ impl MultiLineState {
         next.push_str(&replacement);
         next.push_str(&self.text[end..]);
         self.text = next;
-        self.cursor = start + replacement.len();
+        if self.text.len() > crate::widgets::text_field::MAX_EDITOR_BYTES {
+            let mut cut = crate::widgets::text_field::MAX_EDITOR_BYTES;
+            while cut > 0 && !self.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.text.truncate(cut);
+        }
+        self.cursor = (start + replacement.len()).min(self.text.len());
+        while self.cursor > 0 && !self.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
         self.anchor = self.cursor;
         self.preferred_column = None;
     }
@@ -515,6 +464,10 @@ impl MultiLineState {
 // GPUI entity + element
 // ---------------------------------------------------------------------------
 
+/// Fixed viewport height of the commit-body scroll container (must match
+/// the `h(px(..))` in `TextAreaView::render`).
+const VIEW_HEIGHT_PX: f32 = 180.;
+
 /// Multi-line text area entity: owns a [`MultiLineState`] and renders
 /// through [`TextAreaElement`] with one shaped line per text line.
 pub struct TextAreaView {
@@ -527,6 +480,10 @@ pub struct TextAreaView {
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     is_selecting: bool,
+    scroll_handle: ScrollHandle,
+    /// Last caret (line, grapheme col) the viewport was scrolled to, so
+    /// user scrolling is not fought on every repaint.
+    last_caret: Option<(usize, usize)>,
 }
 
 impl TextAreaView {
@@ -541,6 +498,8 @@ impl TextAreaView {
             last_bounds: None,
             last_line_height: px(20.),
             is_selecting: false,
+            scroll_handle: ScrollHandle::new(),
+            last_caret: None,
         }
     }
 
@@ -553,6 +512,7 @@ impl TextAreaView {
     /// for example after a successful commit).
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.last_caret = None;
         let len = self.state.text().len();
         self.state.replace_range(0..len, text);
         cx.notify();
@@ -1064,7 +1024,7 @@ impl gpui::Element for TextAreaElement {
             let run = TextRun {
                 len: input.placeholder.len(),
                 font: style.font(),
-                color: gpui::hsla(0., 0., 0., 0.35),
+                color: theme::placeholder_color().into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -1221,6 +1181,29 @@ impl gpui::Element for TextAreaElement {
             input.last_starts = starts;
             input.last_bounds = Some(bounds);
             input.last_line_height = line_height;
+            // Keep the caret visible when it moves (typing, arrows, paste):
+            // scroll only on caret change so manual scrolling is respected.
+            let (line_idx, col) = input.state.line_col_of(input.state.cursor());
+            if input.focus_handle.is_focused(window) && input.last_caret != Some((line_idx, col)) {
+                input.last_caret = Some((line_idx, col));
+                let caret_top = 8.0 + f32::from(line_height) * line_idx as f32;
+                let caret_bottom = caret_top + f32::from(line_height);
+                let offset_y = f32::from(input.scroll_handle.offset().y);
+                let view_top = -offset_y;
+                let view_bottom = view_top + VIEW_HEIGHT_PX;
+                let new_offset_y = if caret_top < view_top {
+                    -caret_top
+                } else if caret_bottom > view_bottom {
+                    -(caret_bottom - VIEW_HEIGHT_PX)
+                } else {
+                    offset_y
+                };
+                if new_offset_y != offset_y {
+                    input
+                        .scroll_handle
+                        .set_offset(point(input.scroll_handle.offset().x, px(new_offset_y)));
+                }
+            }
         });
     }
 }
@@ -1264,16 +1247,18 @@ impl Render for TextAreaView {
             .border_1()
             .border_color(theme::border_color())
             .rounded(px(theme::RADIUS_INPUT))
+            .focus(|this| this.border_color(theme::accent()))
             .text_color(theme::text_primary())
             .line_height(px(20.))
             .text_size(px(theme::TEXT_SIZE_BODY))
             .child(
                 div()
                     .id("commit-body-scroll")
-                    .h(px(180.))
+                    .h(px(VIEW_HEIGHT_PX))
                     .w_full()
                     .p(px(8.))
                     .overflow_scroll()
+                    .track_scroll(&self.scroll_handle)
                     .child(div().w_full().child(TextAreaElement { input: cx.entity() })),
             )
     }

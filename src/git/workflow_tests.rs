@@ -460,3 +460,39 @@ fn discard_rename_chain_removes_all_new_paths() {
         "alpha\nbeta\n"
     );
 }
+
+#[test]
+fn discard_all_on_fresh_repo_without_head_clears_everything() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "staged.txt", "one\n");
+    stage_file(&repo, Path::new("staged.txt")).expect("stage must work");
+    write_file(&repo, "untracked.txt", "two\n");
+
+    discard_all_changes(&repo).expect("discard all must work without HEAD");
+    assert!(load_status(&repo).expect("status must load").is_empty());
+    assert!(!repo.join("staged.txt").exists());
+    assert!(!repo.join("untracked.txt").exists());
+}
+
+#[test]
+fn diff_matches_glob_characters_in_filename_literally() {
+    let (_tmp, repo) = init_repo();
+    write_file(&repo, "a[1].txt", "base\n");
+    write_file(&repo, "a1.txt", "other\n");
+    stage_file(&repo, Path::new("a[1].txt")).expect("stage must work");
+    stage_file(&repo, Path::new("a1.txt")).expect("stage must work");
+    create_commit(&repo, "add", "").expect("commit must work");
+
+    write_file(&repo, "a[1].txt", "changed\n");
+    let diff = load_diff(&repo, None, Path::new("a[1].txt")).expect("diff must load");
+    assert!(
+        diff.iter().any(|line| {
+            matches!(line.kind, crate::git::DiffLineKind::Added) && line.content == "changed"
+        }),
+        "literal pathspec must show the bracket file change: {diff:?}"
+    );
+    assert!(
+        !diff.iter().any(|line| line.content == "other"),
+        "literal pathspec must not leak the a1.txt change: {diff:?}"
+    );
+}

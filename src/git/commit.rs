@@ -38,10 +38,19 @@ pub fn create_commit(repo_path: &Path, title: &str, body: &str) -> Result<String
         return Err(crate::git::GitError::NothingStaged.into());
     }
 
-    let signature = repo
-        .signature()
-        .or_else(|_| git2::Signature::now("FGCommit User", "fgcommit@localhost"))
-        .context("failed to build commit signature")?;
+    let signature = match repo.signature() {
+        Ok(signature) => signature,
+        Err(err) => {
+            // No configured identity: fall back to a clearly marked local
+            // identity instead of failing, but say so in the log so the
+            // commit author never comes as a surprise in history.
+            log::warn!(
+                "no git identity configured ({err}); committing as FGCommit User <fgcommit@localhost>"
+            );
+            git2::Signature::now("FGCommit User", "fgcommit@localhost")
+                .context("failed to build commit signature")?
+        }
+    };
 
     let message = if body.trim().is_empty() {
         title.to_string()
@@ -49,12 +58,16 @@ pub fn create_commit(repo_path: &Path, title: &str, body: &str) -> Result<String
         format!("{}\n\n{}", title, body.trim())
     };
 
+    // Resolve the parent strictly: HEAD pointing at a commit that fails to
+    // load must error out. Silently dropping the parent would create an
+    // orphan root commit and strand the existing history.
     let parents: Vec<git2::Commit<'_>> = match repo.head() {
         Ok(head) => match head.target() {
-            Some(oid) => match repo.find_commit(oid) {
-                Ok(commit) => vec![commit],
-                Err(_) => Vec::new(),
-            },
+            Some(oid) => vec![
+                repo.find_commit(oid)
+                    .with_context(|| format!("failed to resolve HEAD commit {oid}"))?,
+            ],
+            // Unborn branch: a genuine root commit has no parent.
             None => Vec::new(),
         },
         Err(_) => Vec::new(),
