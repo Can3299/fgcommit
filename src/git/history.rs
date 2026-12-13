@@ -175,21 +175,33 @@ pub fn load_commit_details(repo_path: &Path, oid_hex: &str) -> Result<CommitDeta
     diff.foreach(
         &mut |delta, _progress| {
             let status = delta.status();
+            // Raw pathname bytes keep non-UTF-8 names intact.
             let raw = if status == Delta::Deleted {
-                delta.old_file().path()
+                delta.old_file().path_bytes()
             } else {
-                delta.new_file().path()
+                delta.new_file().path_bytes()
             };
-            if let Some(path) = raw {
+            if let Some(bytes) = raw {
+                let path = crate::git::path_from_bytes(bytes);
                 let old_path = if status == Delta::Renamed {
-                    delta.old_file().path().map(Path::to_path_buf)
+                    delta
+                        .old_file()
+                        .path_bytes()
+                        .map(crate::git::path_from_bytes)
                 } else {
                     None
                 };
+                let kind = if delta.new_file().mode() == git2::FileMode::Commit
+                    || delta.old_file().mode() == git2::FileMode::Commit
+                {
+                    FileChangeKind::Submodule
+                } else {
+                    delta_to_kind(status)
+                };
                 files_cell.borrow_mut().push(HistoricFile {
-                    path: path.to_path_buf(),
+                    path,
                     old_path,
-                    kind: delta_to_kind(status),
+                    kind,
                 });
             }
             true

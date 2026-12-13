@@ -38,6 +38,71 @@ fn short_of(oid_hex: &str) -> String {
     oid_hex.chars().take(8).collect()
 }
 
+/// Information about a commit undone by soft undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftUndoInfo {
+    pub oid: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Load HEAD's message split into title/body, for amend prefill.
+/// Errors when there is no HEAD commit.
+pub fn head_message(repo_path: &Path) -> Result<(String, String)> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
+    let oid = repo
+        .head()
+        .context("failed to read HEAD")?
+        .target()
+        .context("HEAD has no target commit")?;
+    let commit = repo
+        .find_commit(oid)
+        .with_context(|| format!("failed to resolve HEAD commit {oid}"))?;
+    let message = commit.message().unwrap_or("").to_string();
+    Ok(crate::git::split_message(&message))
+}
+
+/// Soft-reset HEAD to its first parent, keeping the undone commit's
+/// changes staged in the index and present in the workdir.
+///
+/// Equivalent to `git reset --soft HEAD~1`. The root commit cannot be
+/// undone this way (there is no parent to move to). Returns the undone
+/// commit's id and message so the UI can offer it for immediate
+/// recommit (e.g. followed by finer-grained staging).
+pub fn soft_undo_last_commit(repo_path: &Path) -> Result<SoftUndoInfo> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
+    if repo.state() == git2::RepositoryState::Merge {
+        return Err(anyhow::anyhow!(
+            "cannot soft-undo while a merge is in progress; complete or abort it first"
+        ));
+    }
+    let head_oid = repo
+        .head()
+        .context("failed to read HEAD")?
+        .target()
+        .context("HEAD has no target commit")?;
+    let head = repo
+        .find_commit(head_oid)
+        .with_context(|| format!("failed to resolve HEAD commit {head_oid}"))?;
+    if head.parent_count() == 0 {
+        return Err(anyhow::anyhow!(
+            "cannot undo the root commit: it has no parent to reset to"
+        ));
+    }
+    let parent = head.parent(0).context("failed to resolve HEAD parent")?;
+    let message = head.message().unwrap_or("").to_string();
+    let (title, body) = crate::git::split_message(&message);
+    repo.reset(parent.as_object(), ResetType::Soft, None)
+        .context("failed to soft-reset to HEAD parent")?;
+    Ok(SoftUndoInfo {
+        oid: head_oid.to_string(),
+        title,
+        body,
+    })
+}
+
 /// Check out a past commit into the working copy (detached HEAD).
 ///
 /// Refuses on a dirty tree. Equivalent to `git checkout <sha>`.
@@ -57,6 +122,7 @@ pub fn checkout_commit(repo_path: &Path, oid_hex: &str) -> Result<String> {
         .context("failed to check out commit into working copy")?;
     repo.set_head_detached(oid)
         .with_context(|| format!("failed to detach HEAD at {}", short_of(oid_hex)))?;
+    crate::git::filter::smudge_all_index_files(repo_path)?;
     Ok(format!(
         "Checked out {} (detached HEAD).",
         short_of(oid_hex)
@@ -76,6 +142,7 @@ pub fn reset_hard_to_commit(repo_path: &Path, oid_hex: &str) -> Result<String> {
     let object = commit.as_object().clone();
     repo.reset(&object, ResetType::Hard, None)
         .with_context(|| format!("failed to reset to {}", short_of(oid_hex)))?;
+    crate::git::filter::smudge_all_index_files(repo_path)?;
     Ok(format!("Reset to {}.", short_of(oid_hex)))
 }
 
@@ -171,6 +238,7 @@ pub fn revert_commit(repo_path: &Path, oid_hex: &str) -> Result<String> {
     builder.force();
     repo.checkout_head(Some(&mut builder))
         .context("failed to update working copy after revert")?;
+    crate::git::filter::smudge_all_index_files(repo_path)?;
     let short: String = new_oid.to_string().chars().take(8).collect();
     Ok(format!("Reverted {} as {short}.", short_of(oid_hex)))
 }

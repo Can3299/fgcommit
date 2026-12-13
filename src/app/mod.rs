@@ -569,9 +569,28 @@ impl AppView {
         let generation = self.repo_gen;
         let seq = self.next_seq();
         self.status_load_seq = seq;
+        // Fetch the configured commit template once per repository
+        // session (until applied), so polls stay cheap afterwards.
+        let want_template = !self.state.template_prefilled
+            && self.state.commit_title.trim().is_empty()
+            && self.state.commit_body.trim().is_empty();
         let background = cx.background_spawn(async move {
             match crate::git::load_status(&repo_path) {
-                Ok(files) => Ok(files),
+                Ok(files) => {
+                    let info = crate::git::load_repo_info(&repo_path).ok();
+                    let template = if want_template {
+                        match crate::git::load_commit_template(&repo_path) {
+                            Ok(template) => template,
+                            Err(err) => {
+                                log::debug!("commit template not loaded: {err:#}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((files, info, template, want_template))
+                }
                 Err(err) => Err(format!("{err:#}")),
             }
         });
@@ -584,8 +603,28 @@ impl AppView {
                     return;
                 }
                 match result {
-                    Ok(files) => {
+                    Ok((files, info, template, template_attempted)) => {
                         view.state.repo_error = None;
+                        if let Some(info) = info {
+                            view.state.repo_info = Some(info);
+                        }
+                        if template_attempted {
+                            view.state.template_prefilled = true;
+                            if let Some(template) = template
+                                && view.state.commit_title.trim().is_empty()
+                                && view.state.commit_body.trim().is_empty()
+                            {
+                                let (title, body) = crate::git::split_title_body(&template);
+                                if !title.is_empty() {
+                                    view.title_input
+                                        .update(cx, |input, cx| input.set_text(&title, cx));
+                                    view.body_input
+                                        .update(cx, |input, cx| input.set_text(&body, cx));
+                                    view.state.commit_title = title;
+                                    view.state.commit_body = body;
+                                }
+                            }
+                        }
                         if manual {
                             view.state.clear_busy();
                         }
@@ -661,9 +700,16 @@ impl AppView {
     fn load_diff(&mut self, path: PathBuf, old_path: Option<PathBuf>, cx: &mut Context<Self>) {
         let repo_path = self.state.repo_path.clone();
         let msg_path = path.clone();
+        let mode = self
+            .state
+            .tabs
+            .iter()
+            .find(|tab| tab.path == path)
+            .map(|tab| tab.diff_mode)
+            .unwrap_or(self.state.diff_mode);
         let (generation, seq) = self.claim_diff_load(&path);
         let background = cx.background_spawn(async move {
-            match crate::git::load_diff(&repo_path, old_path.as_deref(), &path) {
+            match crate::git::load_diff_with_mode(&repo_path, old_path.as_deref(), &path, mode) {
                 Ok(lines) => Ok(lines),
                 Err(err) => Err(format!("{err:#}")),
             }
@@ -671,7 +717,7 @@ impl AppView {
         cx.spawn(async move |view, cx| {
             let result = background.await;
             match view.update(cx, |view, cx| {
-                view.apply_diff_loaded(&msg_path, generation, seq, result, cx);
+                view.apply_diff_loaded(&msg_path, generation, seq, mode, result, cx);
             }) {
                 Ok(()) => {}
                 Err(err) => log::error!("view gone while applying diff: {err:#}"),
@@ -685,6 +731,7 @@ impl AppView {
         path: &Path,
         generation: u64,
         seq: u64,
+        mode: crate::git::DiffMode,
         result: Result<Vec<DiffLine>, String>,
         cx: &mut Context<Self>,
     ) {
@@ -701,6 +748,7 @@ impl AppView {
                     && let Some(tab) = self.state.tabs.get_mut(tab_index)
                 {
                     tab.diff_lines = lines;
+                    tab.diff_mode = mode;
                     tab.diff_loaded = true;
                     if tab.is_dirty() {
                         // Never shift anchors under unsaved edits.
@@ -1346,6 +1394,11 @@ impl AppView {
                                 let state = &mut view.state;
                                 state.repo_path = workdir;
                                 state.repo_error = None;
+                                state.repo_info = None;
+                                state.template_prefilled = false;
+                                state.amending = false;
+                                state.sign_off = false;
+                                state.sign_commit = None;
                                 state.clear_busy();
                                 state.files.clear();
                                 state.tabs.clear();
@@ -1401,26 +1454,48 @@ impl AppView {
     // and body live in editor entities, mirrored into the model on
     // render, so here they are read back from state (kept in sync).
 
+    /// Replace the commit title/body editors and their model strings.
+    fn set_commit_inputs(&mut self, title: &str, body: &str, cx: &mut Context<Self>) {
+        self.title_input
+            .update(cx, |input, cx| input.set_text(title, cx));
+        self.body_input
+            .update(cx, |input, cx| input.set_text(body, cx));
+        self.state.commit_title = title.to_string();
+        self.state.commit_body = body.to_string();
+    }
+
     fn commit_pressed(&mut self, cx: &mut Context<Self>) {
         if self.state.busy {
             return;
         }
         self.state.show_working_copy();
         if !self.state.can_commit() {
-            self.show_error(
-                "Add a commit title and stage at least one file.".to_string(),
-                cx,
-            );
+            let message = if self.state.has_conflicts() {
+                "Resolve the conflicted files before committing.".to_string()
+            } else if self.state.amending {
+                "Finish or cancel the amend first.".to_string()
+            } else {
+                "Add a commit title and stage at least one file.".to_string()
+            };
+            self.show_error(message, cx);
             return;
         }
         self.state.clear_toast();
         self.begin_busy(cx);
         let repo = self.state.repo_path.clone();
-        let title = self.state.commit_title.clone();
-        let body = self.state.commit_body.clone();
+        let mut options = crate::git::CommitOptions::new(
+            &self.state.commit_title.clone(),
+            &self.state.commit_body.clone(),
+        );
+        options.amend = self.state.amending;
+        options.sign_off = self.state.sign_off;
+        options.sign = self.state.effective_sign();
         self.spawn_bg(
             cx,
-            move || crate::git::create_commit(&repo, &title, &body).map_err(|e| format!("{e:#}")),
+            move || {
+                crate::git::create_commit_with_options(&repo, &options)
+                    .map_err(|e| format!("{e:#}"))
+            },
             |view, result, cx| view.apply_commit_finished(result, cx),
         );
     }
@@ -1430,21 +1505,423 @@ impl AppView {
         match result {
             Ok(id) => {
                 let short: String = id.chars().take(8).collect();
+                let was_amending = self.state.amending;
+                let detached = self
+                    .state
+                    .repo_info
+                    .as_ref()
+                    .is_some_and(|info| info.is_detached());
                 log::info!("commit created: {id}");
-                self.title_input
-                    .update(cx, |input, cx| input.set_text("", cx));
-                self.body_input
-                    .update(cx, |input, cx| input.set_text("", cx));
-                self.state.commit_title.clear();
-                self.state.commit_body.clear();
+                self.set_commit_inputs("", "", cx);
+                self.state.amending = false;
                 self.state.diff_cache.clear();
                 self.state.tabs.clear();
                 self.state.active_tab = None;
                 self.state.show_working_copy();
                 self.state.commit_options_open = false;
-                self.show_success(format!("Committed {short}"), cx);
+                if was_amending {
+                    self.show_success(format!("Amended commit {short}"), cx);
+                } else if detached {
+                    self.show_success(
+                        format!(
+                            "Committed {short} on detached HEAD; create a branch to keep it reachable."
+                        ),
+                        cx,
+                    );
+                } else {
+                    self.show_success(format!("Committed {short}"), cx);
+                }
                 self.refresh_status(cx, false);
                 self.load_history(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Start amending HEAD: prefill title/body from HEAD's message.
+    fn amend_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        self.state.commit_options_open = false;
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::head_message(&repo).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_amend_loaded(result, cx),
+        );
+    }
+
+    fn apply_amend_loaded(
+        &mut self,
+        result: Result<(String, String), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok((title, body)) => {
+                self.set_commit_inputs(&title, &body, cx);
+                self.state.amending = true;
+                self.pending_focus = Some(self.title_input.clone());
+                self.show_success(
+                    "Amending the last commit; press Amend to replace it.".to_string(),
+                    cx,
+                );
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Leave amend mode, restoring an empty commit panel.
+    fn cancel_amend_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.amending = false;
+        self.state.commit_options_open = false;
+        self.set_commit_inputs("", "", cx);
+        cx.notify();
+    }
+
+    /// Soft-undo HEAD (confirm first): changes stay staged.
+    fn soft_undo_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.state.busy {
+            return;
+        }
+        self.prompt_confirm(
+            window,
+            PromptLevel::Warning,
+            "Undo the last commit (soft)?",
+            Some(
+                "HEAD moves to its parent; the undone commit's changes stay staged so you can recommit them. The undone message is restored into the editor.",
+            ),
+            &["Cancel", "Undo last commit"],
+            cx,
+            |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                let repo = view.state.repo_path.clone();
+                view.spawn_bg(
+                    cx,
+                    move || {
+                        crate::git::soft_undo_last_commit(&repo)
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    |view, result, cx| view.apply_soft_undo_finished(result, cx),
+                );
+            },
+        );
+    }
+
+    fn apply_soft_undo_finished(
+        &mut self,
+        result: Result<crate::git::SoftUndoInfo, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(info) => {
+                let short: String = info.oid.chars().take(8).collect();
+                self.state.amending = false;
+                self.state.commit_options_open = false;
+                self.set_commit_inputs(&info.title, &info.body, cx);
+                self.show_success(
+                    format!("Undid {short}; its changes are staged.").to_string(),
+                    cx,
+                );
+                self.refresh_status(cx, false);
+                self.load_history(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Abort the in-progress merge (confirm first).
+    fn abort_merge_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.prompt_confirm(
+            window,
+            PromptLevel::Critical,
+            "Abort this merge?",
+            Some(
+                "Index and working copy return to HEAD; merged-in changes and conflict resolutions are discarded.",
+            ),
+            &["Cancel", "Abort merge"],
+            cx,
+            |view, answer, cx| {
+                if answer == 0 || view.state.busy {
+                    return;
+                }
+                view.state.clear_toast();
+                view.begin_busy(cx);
+                let repo = view.state.repo_path.clone();
+                view.spawn_bg(
+                    cx,
+                    move || crate::git::abort_merge(&repo).map_err(|e| format!("{e:#}")),
+                    |view, result, cx| view.apply_abort_merge_finished(result, cx),
+                );
+            },
+        );
+    }
+
+    fn apply_abort_merge_finished(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.state.clear_busy();
+        match result {
+            Ok(()) => {
+                self.state.diff_cache.clear();
+                self.show_success("Merge aborted.".to_string(), cx);
+                self.refresh_status(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Prepare completing the merge: prefill the prepared merge message.
+    fn complete_merge_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.show_working_copy();
+        let prepared = self
+            .state
+            .repo_info
+            .as_ref()
+            .and_then(|info| info.merge_message.clone());
+        let (title, body) = match prepared {
+            Some(message) => crate::git::split_message(&message),
+            None => {
+                let oid = self
+                    .state
+                    .repo_info
+                    .as_ref()
+                    .and_then(|info| info.merge_head.clone())
+                    .unwrap_or_default();
+                let short: String = oid.chars().take(8).collect();
+                (format!("Merge commit '{short}'"), String::new())
+            }
+        };
+        self.set_commit_inputs(&title, &body, cx);
+        self.pending_focus = Some(self.title_input.clone());
+        cx.notify();
+    }
+
+    /// Create and attach a branch at the detached HEAD.
+    fn create_detached_branch_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let Some(info) = self.state.repo_info.clone() else {
+            return;
+        };
+        let crate::git::HeadKind::Detached(oid) = &info.head else {
+            return;
+        };
+        let short: String = oid.chars().take(7).collect();
+        let name = format!("fgcommit-{short}");
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        self.spawn_bg(
+            cx,
+            move || crate::git::create_branch_at_head(&repo, &name).map_err(|e| format!("{e:#}")),
+            |view, result, cx| view.apply_detached_branch_finished(result, cx),
+        );
+    }
+
+    fn apply_detached_branch_finished(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(message) => {
+                self.show_success(message, cx);
+                self.refresh_status(cx, false);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    fn toggle_sign_off_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.sign_off = !self.state.sign_off;
+        cx.notify();
+    }
+
+    fn toggle_sign_pressed(&mut self, cx: &mut Context<Self>) {
+        let current = self.state.effective_sign().unwrap_or(false);
+        self.state.sign_commit = Some(!current);
+        cx.notify();
+    }
+
+    // -- Diff modes, line selection, partial staging, conflicts -------------
+
+    /// Switch one tab's diff mode (Combined/Staged/Unstaged) and reload.
+    fn set_diff_mode(&mut self, path: &Path, mode: crate::git::DiffMode, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        self.state.diff_mode = mode;
+        let old_path = self
+            .state
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .and_then(|file| file.old_path())
+            .map(|p| p.to_path_buf());
+        if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+            && let Some(tab) = self.state.tabs.get_mut(tab_index)
+        {
+            tab.diff_mode = mode;
+            tab.selected_lines = crate::git::LineSelection::default();
+            tab.clear_edits();
+        }
+        self.state.diff_cache.remove(&path.to_path_buf());
+        self.load_diff(path.to_path_buf(), old_path, cx);
+        cx.notify();
+    }
+
+    /// Toggle one added line in a tab's partial-staging selection.
+    fn toggle_added_line(&mut self, path: &Path, new_no: u32, cx: &mut Context<Self>) {
+        if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+            && let Some(tab) = self.state.tabs.get_mut(tab_index)
+        {
+            tab.toggle_added_line(new_no);
+        }
+        cx.notify();
+    }
+
+    /// Toggle one removed line in a tab's partial-staging selection.
+    fn toggle_removed_line(&mut self, path: &Path, old_no: u32, cx: &mut Context<Self>) {
+        if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+            && let Some(tab) = self.state.tabs.get_mut(tab_index)
+        {
+            tab.toggle_removed_line(old_no);
+        }
+        cx.notify();
+    }
+
+    /// Stage exactly the selected lines of one tab's file.
+    fn stage_selected_pressed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.state.busy {
+            return;
+        }
+        let Some(tab_index) = self.state.find_tab(&path.to_path_buf()) else {
+            return;
+        };
+        let selection = self.state.tabs[tab_index].selected_lines.clone();
+        if selection.is_empty() {
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_path = path.to_path_buf();
+        let job_path = msg_path.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                crate::git::stage_selected_lines(&repo, &job_path, &selection)
+                    .map_err(|e| format!("{e:#}"))
+            },
+            move |view, result, cx| view.apply_partial_stage_finished(&msg_path, result, cx),
+        );
+    }
+
+    fn apply_partial_stage_finished(
+        &mut self,
+        path: &Path,
+        result: Result<usize, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(count) => {
+                if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+                    && let Some(tab) = self.state.tabs.get_mut(tab_index)
+                {
+                    tab.selected_lines = crate::git::LineSelection::default();
+                }
+                self.state.diff_cache.remove(&path.to_path_buf());
+                self.show_success(format!("Staged {count} selected line(s)."), cx);
+                let old_path = self
+                    .state
+                    .files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .and_then(|file| file.old_path())
+                    .map(|p| p.to_path_buf());
+                self.refresh_status(cx, false);
+                self.load_diff(path.to_path_buf(), old_path, cx);
+            }
+            Err(message) => self.show_error(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Resolve a conflicted file by keeping ours or theirs.
+    fn resolve_conflict_pressed(
+        &mut self,
+        path: &Path,
+        side: crate::git::ConflictSide,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            return;
+        }
+        self.state.clear_toast();
+        self.begin_busy(cx);
+        let repo = self.state.repo_path.clone();
+        let msg_path = path.to_path_buf();
+        let job_path = msg_path.clone();
+        self.spawn_bg(
+            cx,
+            move || {
+                crate::git::resolve_conflict(&repo, &job_path, side).map_err(|e| format!("{e:#}"))
+            },
+            move |view, result, cx| view.apply_resolve_conflict_finished(&msg_path, result, cx),
+        );
+    }
+
+    fn apply_resolve_conflict_finished(
+        &mut self,
+        path: &Path,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_busy();
+        match result {
+            Ok(()) => {
+                self.state.diff_cache.remove(&path.to_path_buf());
+                if let Some(tab_index) = self.state.find_tab(&path.to_path_buf())
+                    && let Some(tab) = self.state.tabs.get_mut(tab_index)
+                {
+                    tab.clear_edits();
+                }
+                self.show_success(format!("Resolved {}.", path.display()), cx);
+                let old_path = self
+                    .state
+                    .files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .and_then(|file| file.old_path())
+                    .map(|p| p.to_path_buf());
+                self.refresh_status(cx, false);
+                if self.state.find_tab(&path.to_path_buf()).is_some() {
+                    self.load_diff(path.to_path_buf(), old_path.clone(), cx);
+                    self.load_content(path.to_path_buf(), cx);
+                }
             }
             Err(message) => self.show_error(message, cx),
         }
@@ -3399,7 +3876,43 @@ fn hunk_anchor_row(line: &DiffLine) -> AnyElement {
 }
 
 /// Read-only removed anchor row (master `removed_anchor_row`).
-fn removed_anchor_row(line: &DiffLine) -> AnyElement {
+/// Its `-` sign toggles the line's partial-staging selection.
+fn removed_anchor_row(
+    entity: &gpui::Entity<AppView>,
+    tab: &DiffTab,
+    line: &DiffLine,
+) -> AnyElement {
+    let selected = line.old_lineno.is_some_and(|n| tab.is_removed_selected(n));
+    let sign_element: AnyElement = if tab.diff_mode != crate::git::DiffMode::Staged
+        && let Some(old_no) = line.old_lineno
+    {
+        let toggle_path = tab.path.clone();
+        finish_button(
+            div()
+                .id(format!("removed-toggle-{}-{old_no}", tab.path.display()))
+                .cursor_pointer()
+                .w(px(14.))
+                .text_center()
+                .text_color(theme::status_color(crate::git::FileChangeKind::Deleted))
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child("-"),
+            false,
+            theme::accent_badge_tint(),
+            theme::accent_badge_tint(),
+            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                view.toggle_removed_line(&toggle_path, old_no, cx);
+            }),
+        )
+        .into_any_element()
+    } else {
+        div()
+            .w(px(14.))
+            .text_center()
+            .text_color(theme::status_color(crate::git::FileChangeKind::Deleted))
+            .text_size(px(theme::TEXT_SIZE_BUTTON))
+            .child("-")
+            .into_any_element()
+    };
     div()
         .flex()
         .flex_row()
@@ -3409,7 +3922,11 @@ fn removed_anchor_row(line: &DiffLine) -> AnyElement {
         .px_2()
         .py(px(2.))
         .rounded(px(theme::RADIUS_DIFF_ROW))
-        .bg(theme::removed_background())
+        .bg(if selected {
+            theme::accent_badge_tint()
+        } else {
+            theme::removed_background()
+        })
         .child(
             div()
                 .w(px(34.))
@@ -3424,14 +3941,7 @@ fn removed_anchor_row(line: &DiffLine) -> AnyElement {
                 .text_size(px(theme::TEXT_SIZE_BADGE))
                 .child("    ".to_string()),
         )
-        .child(
-            div()
-                .w(px(14.))
-                .text_center()
-                .text_color(theme::status_color(crate::git::FileChangeKind::Deleted))
-                .text_size(px(theme::TEXT_SIZE_BUTTON))
-                .child("-"),
-        )
+        .child(sign_element)
         .child(
             div()
                 .flex_1()
@@ -3447,15 +3957,170 @@ fn removed_anchor_row(line: &DiffLine) -> AnyElement {
 }
 
 impl AppView {
+    /// Banner for repository states that need attention: in-progress
+    /// merge (with complete/abort actions), other in-progress
+    /// operations, and detached HEAD. Empty when nothing applies.
+    fn render_repo_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(info) = self.state.repo_info.clone() else {
+            return div().into_any_element();
+        };
+        let busy = self.state.busy;
+        let entity = cx.entity();
+        let conflicts = self.state.files.iter().filter(|f| f.conflicted).count();
+
+        macro_rules! banner_button {
+            ($id:expr, $label:expr, $handler:expr) => {
+                finish_button(
+                    div()
+                        .id($id)
+                        .px_2()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_ICON_BUTTON))
+                        .bg(theme::soft_button_color(false, false, busy))
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(if busy {
+                            theme::text_muted()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .child($label),
+                    busy,
+                    theme::soft_button_color(true, false, busy),
+                    theme::soft_button_color(false, true, busy),
+                    entity_handler(entity.clone(), $handler),
+                )
+            };
+        }
+
+        if info.is_merging() {
+            let text = if conflicts > 0 {
+                format!(
+                    "Merge in progress — {conflicts} conflict(s) remain. Resolve them, then complete the merge."
+                )
+            } else {
+                "Merge in progress — all conflicts resolved; complete the merge when ready."
+                    .to_string()
+            };
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme::status_color(crate::git::FileChangeKind::Conflicted))
+                .bg(theme::status_tint(crate::git::FileChangeKind::Conflicted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::text_primary())
+                        .child(text),
+                )
+                .child(banner_button!(
+                    "banner-complete-merge",
+                    "Complete merge".to_string(),
+                    |view, _ev, _w, cx| {
+                        view.complete_merge_pressed(cx);
+                    }
+                ))
+                .child(banner_button!(
+                    "banner-abort-merge",
+                    "Abort merge".to_string(),
+                    |view, _ev, w, cx| {
+                        view.abort_merge_pressed(w, cx);
+                    }
+                ))
+                .into_any_element();
+        }
+
+        if info.state != crate::git::RepoStateKind::Clean {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme::status_color(crate::git::FileChangeKind::Modified))
+                .bg(theme::status_tint(crate::git::FileChangeKind::Modified))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::text_primary())
+                        .child(format!(
+                            "{} — finish or abort it in a terminal before committing here.",
+                            info.state.label()
+                        )),
+                )
+                .into_any_element();
+        }
+
+        if info.is_detached() {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme::status_color(crate::git::FileChangeKind::Modified))
+                .bg(theme::status_tint(crate::git::FileChangeKind::Modified))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::text_primary())
+                        .child(
+                            "Detached HEAD — new commits are not attached to a branch and can be lost.",
+                        ),
+                )
+                .child(banner_button!(
+                    "banner-create-branch",
+                    "Create branch at HEAD".to_string(),
+                    |view, _ev, _w, cx| {
+                        view.create_detached_branch_pressed(cx);
+                    }
+                ))
+                .into_any_element();
+        }
+
+        div().into_any_element()
+    }
+
     fn render_commit_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let staged = self.state.staged_count();
         let can_commit = self.state.can_commit();
         let busy = self.state.busy;
-        let commit_label = if staged > 0 {
+        let amending = self.state.amending;
+        let commit_label = if amending {
+            if staged > 0 {
+                format!("Amend ({staged})")
+            } else {
+                "Amend".to_string()
+            }
+        } else if staged > 0 {
             format!("Commit ({staged})")
         } else {
             "Commit".to_string()
         };
+        let detached = self
+            .state
+            .repo_info
+            .as_ref()
+            .is_some_and(|info| info.is_detached());
+        let has_conflicts = self.state.has_conflicts();
+        let sign_off_on = self.state.sign_off;
+        let sign_on = self.state.effective_sign().unwrap_or(false);
         let commit_bg = if can_commit {
             theme::primary_button_color(false, false, false)
         } else {
@@ -3543,6 +4208,34 @@ impl AppView {
                         view.discard_all_pressed(w, cx);
                     }),
                 ))
+                .child(commit_menu_button(
+                    "amend-menu",
+                    if amending {
+                        "Cancel amend".to_string()
+                    } else {
+                        "Amend last commit…".to_string()
+                    },
+                    false,
+                    busy,
+                    CommitMenuButtonWidth::Full,
+                    entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                        if view.state.amending {
+                            view.cancel_amend_pressed(cx);
+                        } else {
+                            view.amend_pressed(cx);
+                        }
+                    }),
+                ))
+                .child(commit_menu_button(
+                    "soft-undo-menu",
+                    "Soft undo last commit".to_string(),
+                    false,
+                    busy,
+                    CommitMenuButtonWidth::Full,
+                    entity_handler(entity.clone(), |view, _ev, w, cx| {
+                        view.soft_undo_pressed(w, cx);
+                    }),
+                ))
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -3570,6 +4263,101 @@ impl AppView {
             )
             .child(self.title_input.clone())
             .child(self.body_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .w_full()
+                    .child(finish_button(
+                        div()
+                            .id("signoff-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(if sign_off_on {
+                                theme::accent()
+                            } else {
+                                theme::soft_button_color(false, false, false)
+                            })
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(if sign_off_on {
+                                theme::text_on_light_accent()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_BUTTON))
+                            .child(if sign_off_on {
+                                "✓ Signed-off".to_string()
+                            } else {
+                                "Signed-off".to_string()
+                            }),
+                        false,
+                        theme::accent_hover(),
+                        theme::accent_pressed(),
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.toggle_sign_off_pressed(cx);
+                        }),
+                    ))
+                    .child(finish_button(
+                        div()
+                            .id("sign-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(if sign_on {
+                                theme::accent()
+                            } else {
+                                theme::soft_button_color(false, false, false)
+                            })
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(if sign_on {
+                                theme::text_on_light_accent()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_BUTTON))
+                            .child(if sign_on {
+                                "✓ Sign".to_string()
+                            } else {
+                                "Sign".to_string()
+                            }),
+                        false,
+                        theme::accent_hover(),
+                        theme::accent_pressed(),
+                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                            view.toggle_sign_pressed(cx);
+                        }),
+                    )),
+            )
+            .when(amending, |this| {
+                this.child(
+                    div()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::accent())
+                        .child(
+                            "Amending HEAD: this commit replaces the last one, keeping its author.",
+                        ),
+                )
+            })
+            .when(detached && !amending, |this| {
+                this.child(
+                    div()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::status_color(crate::git::FileChangeKind::Modified))
+                        .child("Detached HEAD: new commits are not attached to any branch."),
+                )
+            })
+            .when(has_conflicts, |this| {
+                this.child(
+                    div()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::status_color(crate::git::FileChangeKind::Conflicted))
+                        .child("Unresolved conflicts block committing."),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -3850,7 +4638,9 @@ impl AppView {
             let discard_entry = file.clone();
             let open_entry = file.clone();
             let mut actions = div().flex().flex_row().gap_1();
-            if file.unstaged {
+            // Conflicted entries always offer Stage: after editing the
+            // file it marks the conflict resolved.
+            if file.unstaged || file.conflicted {
                 actions = actions.child(
                     with_button_tooltip(
                         finish_button(
@@ -3879,7 +4669,11 @@ impl AppView {
                                 view.stage_file_at(&stage_entry, cx);
                             }),
                         ),
-                        "Stage",
+                        if file.conflicted {
+                            "Stage (mark resolved)"
+                        } else {
+                            "Stage"
+                        },
                     )
                     .into_any_element(),
                 );
@@ -4389,19 +5183,58 @@ impl AppView {
     }
 
     /// Editable (or read-only fallback) base-file row.
-    fn render_file_row(&self, tab: &DiffTab, base_idx: usize) -> AnyElement {
+    fn render_file_row(
+        &self,
+        entity: &gpui::Entity<AppView>,
+        tab: &DiffTab,
+        base_idx: usize,
+    ) -> AnyElement {
         let key = RowKey::Base(base_idx);
         let added = tab.added_lines.contains(&base_idx);
         let edited = tab.line_overrides.contains_key(&base_idx);
-        let sign_color = if edited {
+        let old_no = tab.old_linenos.get(base_idx).copied().flatten();
+        let new_no = u32::try_from(base_idx.saturating_add(1)).ok();
+        let selected = new_no.is_some_and(|n| tab.is_added_selected(n));
+        let sign_color = if edited || selected {
             theme::accent()
         } else if added {
             theme::status_color(crate::git::FileChangeKind::Added)
         } else {
             theme::text_muted()
         };
-        let old_no = tab.old_linenos.get(base_idx).copied().flatten();
-        let new_no = u32::try_from(base_idx.saturating_add(1)).ok();
+        // The +/- sign toggles this added line's partial-staging
+        // selection (click again to deselect).
+        let sign_element: AnyElement = if added
+            && tab.diff_mode != crate::git::DiffMode::Staged
+            && let Some(new_no) = new_no
+        {
+            let toggle_path = tab.path.clone();
+            finish_button(
+                div()
+                    .id(format!("line-toggle-{}-{new_no}", tab.path.display()))
+                    .cursor_pointer()
+                    .w(px(14.))
+                    .text_center()
+                    .text_color(sign_color)
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .child("+"),
+                false,
+                theme::accent_badge_tint(),
+                theme::accent_badge_tint(),
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.toggle_added_line(&toggle_path, new_no, cx);
+                }),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .w(px(14.))
+                .text_center()
+                .text_color(sign_color)
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child(if added { "+" } else { " " }.to_string())
+                .into_any_element()
+        };
         let editor_cell = match self.row_editors.get(&(tab.path.clone(), key)) {
             Some(entity) => div()
                 .flex_1()
@@ -4426,6 +5259,7 @@ impl AppView {
             .py(px(2.))
             .rounded(px(theme::RADIUS_DIFF_ROW))
             .when(added, |this| this.bg(theme::added_background()))
+            .when(selected, |this| this.bg(theme::accent_badge_tint()))
             .child(
                 div()
                     .w(px(34.))
@@ -4440,14 +5274,7 @@ impl AppView {
                     .text_size(px(theme::TEXT_SIZE_BADGE))
                     .child(gutter_no(new_no)),
             )
-            .child(
-                div()
-                    .w(px(14.))
-                    .text_center()
-                    .text_color(sign_color)
-                    .text_size(px(theme::TEXT_SIZE_BUTTON))
-                    .child(if added { "+" } else { " " }.to_string()),
-            )
+            .child(sign_element)
             .child(editor_cell)
             .into_any_element()
     }
@@ -4722,11 +5549,11 @@ impl AppView {
                     InlineItem::Removed { anchor, pos } => {
                         if let Some(line) = tab.removed_before.get(&anchor).and_then(|v| v.get(pos))
                         {
-                            inline_rows.push(removed_anchor_row(line));
+                            inline_rows.push(removed_anchor_row(&entity, tab, line));
                         }
                     }
                     InlineItem::File { base_idx } => {
-                        inline_rows.push(self.render_file_row(tab, base_idx));
+                        inline_rows.push(self.render_file_row(&entity, tab, base_idx));
                     }
                     InlineItem::Extra { anchor, id } => {
                         inline_rows.push(self.render_extra_row(tab, anchor, id));
@@ -4749,6 +5576,130 @@ impl AppView {
         } else {
             diff_row_elements(&tab.diff_lines, &tab.expanded_gaps, make_gap)
         };
+
+        // Extra toolbar controls: diff-mode segmented control, partial
+        // staging action, and conflict resolution actions.
+        let is_conflicted = entry.is_some_and(|f| f.conflicted);
+        let selected_count = tab.selected_lines.len();
+        let mut extra_controls: Vec<AnyElement> = Vec::new();
+        for (mode, id, label) in [
+            (
+                crate::git::DiffMode::Combined,
+                "diff-mode-combined",
+                "Combined",
+            ),
+            (crate::git::DiffMode::Staged, "diff-mode-staged", "Staged"),
+            (
+                crate::git::DiffMode::Unstaged,
+                "diff-mode-unstaged",
+                "Unstaged",
+            ),
+        ] {
+            let active = tab.diff_mode == mode;
+            let mode_path = tab_path.clone();
+            extra_controls.push(
+                finish_button(
+                    div()
+                        .id(id)
+                        .px_2()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_ICON_BUTTON))
+                        .bg(if active {
+                            theme::accent()
+                        } else {
+                            theme::soft_button_color(false, false, busy)
+                        })
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(if active {
+                            theme::text_on_light_accent()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .child(label),
+                    busy,
+                    theme::accent_hover(),
+                    theme::accent_pressed(),
+                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                        view.set_diff_mode(&mode_path, mode, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if tab.diff_mode != crate::git::DiffMode::Staged && selected_count > 0 {
+            let partial_path = tab_path.clone();
+            let partial_enabled = !busy && !dirty;
+            extra_controls.push(
+                finish_button(
+                    div()
+                        .id("stage-selected-lines")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_ICON_BUTTON))
+                        .bg(theme::accent())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_color(if partial_enabled {
+                            theme::text_on_light_accent()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .child(format!("Stage {selected_count} selected line(s)")),
+                    !partial_enabled,
+                    theme::accent_hover(),
+                    theme::accent_pressed(),
+                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                        view.stage_selected_pressed(&partial_path, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if is_conflicted {
+            for (side, id, label) in [
+                (
+                    crate::git::ConflictSide::Ours,
+                    "conflict-take-ours",
+                    "Take ours",
+                ),
+                (
+                    crate::git::ConflictSide::Theirs,
+                    "conflict-take-theirs",
+                    "Take theirs",
+                ),
+            ] {
+                let conflict_path = tab_path.clone();
+                extra_controls.push(
+                    finish_button(
+                        div()
+                            .id(id)
+                            .px_2()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(theme::soft_button_color(false, false, busy))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(if busy {
+                                theme::text_muted()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .text_size(px(theme::TEXT_SIZE_BUTTON))
+                            .child(label),
+                        busy,
+                        theme::soft_button_color(true, false, busy),
+                        theme::soft_button_color(false, true, busy),
+                        entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                            view.resolve_conflict_pressed(&conflict_path, side, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
 
         let mut body = div()
             .flex()
@@ -4814,7 +5765,8 @@ impl AppView {
                     .when(unstaged, |this| this.child(stage_btn))
                     .when(staged, |this| this.child(unstage_btn))
                     .child(discard_btn)
-                    .child(save_btn),
+                    .child(save_btn)
+                    .children(extra_controls),
             )
             .child({
                 let mut status_row = div().flex().flex_row().items_center().gap_1().child(
@@ -5875,6 +6827,7 @@ impl Render for AppView {
                             }),
                     ),
             )
+            .child(self.render_repo_banner(cx))
             // Body: two panes. The whole left column scrolls as one page.
             .child(
                 div()

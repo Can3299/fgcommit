@@ -87,6 +87,53 @@ Optional: `xdg-desktop-portal` enables native file picker dialogs.
 The whole left column scrolls as one page. Status is polled every 2 seconds; diffs run on background threads and are
 cached per file.
 
+## Git capabilities
+
+All Git operations go through `git2` (libgit2); the system `git` binary
+is never invoked. FGCommit honors the relevant repository configuration
+for the operations below, and fails closed (refusing the operation with
+an explanation) when a configured driver cannot be run rather than
+silently producing a wrong result.
+
+- **Commits**: index-only commits, initial commits, empty-commit
+  rejection, merge commits (an in-progress merge is detected, its
+  prepared message is prefilled, both parents are recorded, and the
+  merge can be completed or aborted), amend (keeping the original
+  author), and soft undo of the last commit (changes stay staged).
+- **Conflicts**: conflicted files are badged and listed; commits are
+  blocked while conflicts remain. Resolve by editing and staging the
+  file, or with *Take ours* / *Take theirs* in the diff pane.
+- **Diffs**: Combined (HEAD → workdir), Staged (HEAD → index) and
+  Unstaged (index → workdir) modes per tab. Clicking a `+`/`-` sign
+  selects individual lines for partial staging ("Stage N selected
+  lines"); select every changed line of a block to stage a whole hunk.
+- **Message handling**: `commit.cleanup` modes (strip default,
+  whitespace, scissors, verbatim) with `core.commentChar`,
+  `Signed-off-by:` trailers via the panel toggle, and `commit.template`
+  prefill.
+- **Hooks**: `pre-commit`, `prepare-commit-msg`, `commit-msg` and
+  `post-commit` from `core.hooksPath` or the hooks directory run on
+  commits (also for amend and merge completions). A failing
+  pre-commit/commit-msg hook blocks the commit with its output shown.
+- **Signing**: `commit.gpgsign` with `gpg.format` = `openpgp`, `ssh`
+  or `x509`, using `user.signingkey` and the configured
+  `gpg.<format>.program`. A per-commit Sign toggle overrides the
+  config. If signing is enabled but fails, the commit is aborted —
+  never silently left unsigned.
+- **Filters / LFS**: `filter` attributes are resolved per path.
+  Staging runs the configured clean driver (or `git-lfs clean` for the
+  `lfs` driver) and stores the cleaned blob; checkouts and discards
+  smudge filtered files back. Long-running `process`-only custom
+  drivers (other than LFS, which uses the `git-lfs` clean/smudge
+  subcommands) are refused explicitly instead of bypassed.
+- **Submodules**: gitlink entries show recorded vs checked-out commits
+  and dirty state; staging records the submodule's HEAD pointer.
+  Parent-repo discards never delete a submodule's worktree.
+- **Paths**: non-UTF-8 path names round-trip through status, diff,
+  staging, history and the inline editor (displayed lossily).
+- **Detached HEAD**: a banner warns while HEAD is detached, offers
+  *Create branch at HEAD*, and commits made there say so.
+
 ## Checks
 
 ```sh

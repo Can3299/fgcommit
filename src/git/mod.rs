@@ -5,8 +5,12 @@
 
 pub mod commit;
 pub mod diff;
+pub mod filter;
 pub mod history;
 pub mod history_ops;
+pub mod hooks;
+pub mod message;
+pub mod partial;
 pub mod repository;
 pub mod stage;
 pub mod stash;
@@ -16,21 +20,32 @@ pub mod status;
 #[cfg(test)]
 mod workflow_tests;
 
-pub use commit::create_commit;
+pub use commit::{CommitOptions, create_commit, create_commit_with_options};
 pub use diff::{
-    DiffLine, DiffLineKind, build_inline_model, diff_covers_base, is_binary_diff,
-    is_truncated_diff, load_diff, load_text_content, render_inline_save, save_file_content,
-    split_content_lines, strip_trailing_cr,
+    DiffLine, DiffLineKind, DiffMode, build_inline_model, diff_covers_base, is_binary_diff,
+    is_truncated_diff, load_diff, load_diff_with_mode, load_text_content, render_inline_save,
+    save_file_content, split_content_lines, strip_trailing_cr,
 };
+pub use filter::filter_driver_for_path;
 pub use history::{
     CommitDetails, CommitSummary, HistoricFile, MAX_HISTORY_CACHE, load_commit_details,
     load_commit_file_diff, load_history,
 };
 pub use history_ops::{
-    checkout_commit, create_branch_at_commit, reset_hard_to_commit, revert_commit,
+    SoftUndoInfo, checkout_commit, create_branch_at_commit, head_message, reset_hard_to_commit,
+    revert_commit, soft_undo_last_commit,
 };
-pub use repository::{default_repo_path, discard_all_changes, discard_status, discover_repo};
-pub use stage::{stage_status, unstage_status};
+pub use hooks::run_hook;
+pub use message::{
+    CleanupMode, append_signoff, cleanup_message, load_commit_template, split_message,
+    split_title_body,
+};
+pub use partial::{LineSelection, stage_lines, stage_selected_lines};
+pub use repository::{
+    HeadKind, RepoInfo, RepoStateKind, abort_merge, create_branch_at_head, default_repo_path,
+    discard_all_changes, discard_status, discover_repo, load_repo_info,
+};
+pub use stage::{ConflictSide, resolve_conflict, stage_status, unstage_status};
 pub use stash::{StashEntry, drop_stash, list_stashes, pop_stash, stash_push};
 pub use stats::{ChangesStats, compute_changes_stats};
 pub use status::{FileChangeKind, FileStatus, load_status};
@@ -55,6 +70,52 @@ impl From<git2::Error> for GitError {
     fn from(err: git2::Error) -> Self {
         GitError::Git(err.message().to_string())
     }
+}
+
+/// Build a path from raw pathname bytes without requiring valid UTF-8.
+///
+/// libgit2 reports paths as bytes; on Unix an `OsStr` holds arbitrary byte
+/// sequences, so non-UTF-8 names survive end to end. Lossy conversion is
+/// only a fallback for non-Unix targets, where such names cannot be
+/// represented faithfully anyway.
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Expand a leading `~/` against `$HOME`; other paths pass through.
+pub(crate) fn expand_home(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Read a string config value when present (absence is not an error).
+pub(crate) fn config_string(repo: &git2::Repository, name: &str) -> Option<String> {
+    repo.config().ok()?.get_string(name).ok()
+}
+
+/// Read a boolean config value when present (absence is not an error).
+pub(crate) fn config_bool(repo: &git2::Repository, name: &str) -> Option<bool> {
+    repo.config().ok()?.get_bool(name).ok()
+}
+
+/// The configured comment character (`core.commentChar`, default `#`).
+pub(crate) fn comment_char(repo: &git2::Repository) -> u8 {
+    config_string(repo, "core.commentChar")
+        .and_then(|value| value.chars().next())
+        .map(|c| if c.is_ascii() { c as u8 } else { b'#' })
+        .unwrap_or(b'#')
 }
 
 /// Lexically reject a repository-relative path that could escape the

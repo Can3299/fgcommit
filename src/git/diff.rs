@@ -40,6 +40,18 @@ pub struct DiffLine {
     pub content: String,
 }
 
+/// Which sides of the working copy a diff spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffMode {
+    /// HEAD → workdir with index applied (staged + unstaged combined).
+    #[default]
+    Combined,
+    /// HEAD → index: exactly what committing would record.
+    Staged,
+    /// Index → workdir: not yet staged changes.
+    Unstaged,
+}
+
 /// Load the diff for one repository-relative path.
 ///
 /// `old_path` is the rename origin from [`crate::git::FileStatus::old_path`]
@@ -56,7 +68,17 @@ pub fn load_diff(
     old_path: Option<&Path>,
     rel_path: &Path,
 ) -> Result<Vec<DiffLine>> {
-    load_diff_with_context(repo_path, old_path, rel_path, FULL_DIFF_CONTEXT)
+    load_diff_with_mode(repo_path, old_path, rel_path, DiffMode::Combined)
+}
+
+/// Load the diff for one path restricted to one [`DiffMode`].
+pub fn load_diff_with_mode(
+    repo_path: &Path,
+    old_path: Option<&Path>,
+    rel_path: &Path,
+    mode: DiffMode,
+) -> Result<Vec<DiffLine>> {
+    load_diff_inner(repo_path, old_path, rel_path, FULL_DIFF_CONTEXT, mode)
 }
 
 /// Same as [`load_diff`] with an explicit context size (used by tests).
@@ -66,8 +88,30 @@ pub fn load_diff_with_context(
     rel_path: &Path,
     context_lines: u32,
 ) -> Result<Vec<DiffLine>> {
+    load_diff_inner(
+        repo_path,
+        old_path,
+        rel_path,
+        context_lines,
+        DiffMode::Combined,
+    )
+}
+
+fn load_diff_inner(
+    repo_path: &Path,
+    old_path: Option<&Path>,
+    rel_path: &Path,
+    context_lines: u32,
+    mode: DiffMode,
+) -> Result<Vec<DiffLine>> {
     let repo = Repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
+
+    // Submodules have no line diff in the parent repo: show the pointer
+    // change (and nested dirty state) instead of an empty pane.
+    if let Some(lines) = submodule_diff_lines(&repo, rel_path) {
+        return Ok(lines);
+    }
 
     let is_rename = old_path.is_some_and(|old| old != rel_path);
 
@@ -79,9 +123,12 @@ pub fn load_diff_with_context(
         // a file named e.g. `a[1].txt` must match literally, not as fnmatch.
         .disable_pathspec_match(true)
         .pathspec(rel_path)
-        .include_untracked(is_rename)
-        .recurse_untracked_dirs(is_rename)
-        .show_untracked_content(is_rename);
+        // Untracked-content inclusion is only needed to pair renames in
+        // the combined view; other modes render untracked files from
+        // disk (unstaged) or not at all (staged).
+        .include_untracked(is_rename && mode == DiffMode::Combined)
+        .recurse_untracked_dirs(is_rename && mode == DiffMode::Combined)
+        .show_untracked_content(is_rename && mode == DiffMode::Combined);
     if let Some(old_path) = old_path
         && old_path != rel_path
     {
@@ -95,9 +142,21 @@ pub fn load_diff_with_context(
         .and_then(|oid| repo.find_commit(oid).ok())
         .and_then(|c| c.tree().ok());
 
-    let mut diff = repo
-        .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
-        .context("failed to compute diff")?;
+    let mut diff = match mode {
+        DiffMode::Combined => repo
+            .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+            .context("failed to compute diff")?,
+        DiffMode::Staged => {
+            let index = repo.index().context("failed to read git index")?;
+            repo.diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))
+                .context("failed to compute staged diff")?
+        }
+        DiffMode::Unstaged => {
+            let index = repo.index().context("failed to read git index")?;
+            repo.diff_index_to_workdir(Some(&index), Some(&mut opts))
+                .context("failed to compute unstaged diff")?
+        }
+    };
 
     if is_rename {
         let mut find_opts = DiffFindOptions::new();
@@ -117,7 +176,14 @@ pub fn load_diff_with_context(
     let (mut lines, matched_file) = diff_lines_from(&diff)?;
 
     if renamed_target && lines.is_empty() {
-        if let Ok(content) = load_file_content(repo_path, rel_path)
+        // Identical-content rename: show the staged content in Staged
+        // mode (the workdir file may carry further unstaged edits), the
+        // workdir content otherwise.
+        let content = match mode {
+            DiffMode::Staged => load_index_content(&repo, rel_path),
+            _ => load_file_content(repo_path, rel_path).ok(),
+        };
+        if let Some(content) = content
             && !content.is_empty()
             && !content.contains('\0')
         {
@@ -136,8 +202,10 @@ pub fn load_diff_with_context(
                 })
                 .collect();
         }
-    } else if !matched_file || lines.is_empty() {
+    } else if mode != DiffMode::Staged && (!matched_file || lines.is_empty()) {
         // Likely an untracked file: stream its content as added lines.
+        // (In Staged mode an untracked file legitimately has no staged
+        // diff, so the fallback must not invent one.)
         if let Ok(content) = load_file_content(repo_path, rel_path)
             && !content.is_empty()
         {
@@ -165,6 +233,119 @@ pub fn load_diff_with_context(
     }
 
     Ok(lines)
+}
+
+/// Content of the index blob at `rel_path`, capped like the editor
+/// load. Used for staged-mode rendering of identical-content renames.
+fn load_index_content(repo: &Repository, rel_path: &Path) -> Option<String> {
+    let index = repo.index().ok()?;
+    let entry = index.get_path(rel_path, 0)?;
+    let blob = repo.find_blob(entry.id).ok()?;
+    if blob.size() > MAX_FILE_BYTES as usize {
+        return None;
+    }
+    Some(String::from_utf8_lossy(blob.content()).into_owned())
+}
+
+fn short_oid(oid: &str) -> String {
+    oid.chars().take(12).collect()
+}
+
+/// Synthetic diff lines for a submodule gitlink: the recorded pointer,
+/// the checked-out pointer, and nested dirty state. Returns `None`
+/// when `rel_path` is not a submodule gitlink.
+fn submodule_diff_lines(repo: &Repository, rel_path: &Path) -> Option<Vec<DiffLine>> {
+    // `find_submodule` keys by .gitmodules name, not path; match by path.
+    let submodule = repo
+        .submodules()
+        .ok()
+        .and_then(|submodules| submodules.into_iter().find(|sub| sub.path() == rel_path));
+    let index = repo.index().ok();
+    let gitlink_entry = index.as_ref().and_then(|index| {
+        (0..=3)
+            .find_map(|stage| index.get_path(rel_path, stage))
+            .filter(|entry| entry.mode == 0o160000)
+    });
+    if submodule.is_none() && gitlink_entry.is_none() {
+        return None;
+    }
+    let recorded = submodule
+        .as_ref()
+        .and_then(|sub| sub.head_id())
+        .or_else(|| gitlink_entry.as_ref().map(|entry| entry.id));
+    let current = submodule.as_ref().and_then(|sub| sub.workdir_id());
+    let mut lines = vec![DiffLine {
+        kind: DiffLineKind::HunkHeader,
+        old_lineno: None,
+        new_lineno: None,
+        content: format!("Submodule {}", rel_path.display()),
+    }];
+    let push_context = |lines: &mut Vec<DiffLine>, content: String| {
+        lines.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_lineno: None,
+            new_lineno: None,
+            content,
+        });
+    };
+    match (recorded, current) {
+        (Some(recorded), Some(current)) => {
+            push_context(
+                &mut lines,
+                format!("Recorded:  {}", short_oid(&recorded.to_string())),
+            );
+            push_context(
+                &mut lines,
+                format!("Checked out: {}", short_oid(&current.to_string())),
+            );
+            if recorded != current {
+                push_context(
+                    &mut lines,
+                    "Pointer has moved; stage the submodule to record the new commit.".to_string(),
+                );
+            }
+        }
+        (Some(recorded), None) => {
+            push_context(
+                &mut lines,
+                format!("Recorded:  {}", short_oid(&recorded.to_string())),
+            );
+            push_context(
+                &mut lines,
+                "Submodule is not initialized in the worktree.".to_string(),
+            );
+        }
+        (None, Some(current)) => {
+            push_context(
+                &mut lines,
+                format!("Checked out: {}", short_oid(&current.to_string())),
+            );
+        }
+        (None, None) => {
+            push_context(
+                &mut lines,
+                "Submodule has no recorded commit yet.".to_string(),
+            );
+        }
+    }
+    if let Some(sub) = &submodule
+        && let Ok(nested) = sub.open()
+    {
+        let mut opts = git2::StatusOptions::new();
+        opts.include_untracked(true).include_ignored(false);
+        if let Ok(statuses) = nested.statuses(Some(&mut opts))
+            && !statuses.is_empty()
+        {
+            push_context(
+                &mut lines,
+                format!(
+                    "Submodule worktree has {} uncommitted change(s).",
+                    statuses.len()
+                ),
+            );
+        }
+    }
+    Some(lines)
 }
 
 /// Stream a computed `git2::Diff` into bounded [`DiffLine`]s.

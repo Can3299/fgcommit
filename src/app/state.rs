@@ -1,8 +1,9 @@
 //! Central application state.
 
 use crate::git::{
-    ChangesStats, CommitDetails, CommitSummary, DiffLine, FileStatus, StashEntry,
-    build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
+    ChangesStats, CommitDetails, CommitSummary, DiffLine, DiffMode, FileStatus, LineSelection,
+    RepoInfo, StashEntry, build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff,
+    strip_trailing_cr,
 };
 use crate::widgets::text_field::TextState;
 use gpui::{Pixels, Point};
@@ -90,6 +91,10 @@ pub struct DiffTab {
     pub disk_mtime: Option<SystemTime>,
     /// Last observed workdir file size in bytes (companion of `disk_mtime`).
     pub disk_size: u64,
+    /// Which sides this tab's diff spans (Combined/Staged/Unstaged).
+    pub diff_mode: DiffMode,
+    /// Lines chosen for partial staging in the Unstaged/Combined diff.
+    pub selected_lines: LineSelection,
 }
 
 /// Keep only the first line of a text.
@@ -124,7 +129,35 @@ impl DiffTab {
             stale_model: false,
             disk_mtime: None,
             disk_size: 0,
+            diff_mode: DiffMode::Combined,
+            selected_lines: LineSelection::default(),
         }
+    }
+
+    /// Toggle one added line (by new-side line number) in the partial
+    /// staging selection.
+    pub fn toggle_added_line(&mut self, new_no: u32) {
+        if !self.selected_lines.added.remove(&new_no) {
+            self.selected_lines.added.insert(new_no);
+        }
+    }
+
+    /// Toggle one removed line (by old-side line number) in the partial
+    /// staging selection.
+    pub fn toggle_removed_line(&mut self, old_no: u32) {
+        if !self.selected_lines.removed.remove(&old_no) {
+            self.selected_lines.removed.insert(old_no);
+        }
+    }
+
+    /// Whether the given added line is selected for partial staging.
+    pub fn is_added_selected(&self, new_no: u32) -> bool {
+        self.selected_lines.added.contains(&new_no)
+    }
+
+    /// Whether the given removed line is selected for partial staging.
+    pub fn is_removed_selected(&self, old_no: u32) -> bool {
+        self.selected_lines.removed.contains(&old_no)
     }
 
     /// Record the current on-disk fingerprint of this tab's file.
@@ -192,7 +225,10 @@ impl DiffTab {
     /// diff fully covers so saving cannot drop lines. Empty files with no
     /// diff are editable so content can be added.
     pub fn can_edit_inline(&self) -> bool {
-        self.content_loaded
+        // The staged view shows index blobs, not the workdir file the
+        // inline editor would save back; it stays read-only.
+        self.diff_mode != DiffMode::Staged
+            && self.content_loaded
             && self.content_error.is_none()
             && self.diff_loaded
             && (!self.diff_lines.is_empty() || self.base_lines.is_empty())
@@ -216,6 +252,9 @@ impl DiffTab {
     /// arrives for a clean tab. Dirty tabs keep their anchors so unsaved
     /// edits never shift under the user.
     pub fn rebuild_model(&mut self) {
+        // A fresh diff invalidates line-number selections made on the
+        // previous one.
+        self.selected_lines = LineSelection::default();
         let model = build_inline_model(&self.diff_lines, self.base_lines.len());
         self.added_lines = model.added_lines;
         self.old_linenos = model.old_linenos;
@@ -619,6 +658,23 @@ pub struct AppState {
     /// Shown as an empty state instead of repeated error toasts; cleared
     /// by the next successful status load.
     pub repo_error: Option<String>,
+    /// Latest repository snapshot (HEAD kind, merge state, signing
+    /// config) driving banners; `None` until the first successful load.
+    pub repo_info: Option<RepoInfo>,
+    /// Default diff mode for newly opened tabs (last mode chosen in a
+    /// tab's segmented control).
+    pub diff_mode: DiffMode,
+    /// Whether the next commit gets a `Signed-off-by:` trailer.
+    pub sign_off: bool,
+    /// Per-commit signing choice: `Some(true/false)` overrides config,
+    /// `None` follows `commit.gpgsign`.
+    pub sign_commit: Option<bool>,
+    /// Whether the commit panel is in amend mode (next commit replaces
+    /// HEAD, keeping its author and parents).
+    pub amending: bool,
+    /// Whether the configured commit template was already applied (or
+    /// found absent) for this repository session.
+    pub template_prefilled: bool,
     /// Commit title (single line, required).
     pub commit_title: String,
     /// Commit body text (optional, multi-line). Kept as a plain string
@@ -712,6 +768,12 @@ impl AppState {
         Self {
             repo_path,
             repo_error: None,
+            repo_info: None,
+            diff_mode: DiffMode::Combined,
+            sign_off: false,
+            sign_commit: None,
+            amending: false,
+            template_prefilled: false,
             commit_title: String::new(),
             commit_body: String::new(),
             files: Vec::new(),
@@ -810,9 +872,31 @@ impl AppState {
         self.files.iter().filter(|f| f.staged).count()
     }
 
+    /// Whether any file has unresolved conflicts (blocks committing).
+    pub fn has_conflicts(&self) -> bool {
+        self.files.iter().any(|f| f.conflicted)
+    }
+
+    /// Effective signing decision for the next commit: explicit toggle
+    /// wins, otherwise `commit.gpgsign` from the repo snapshot.
+    pub fn effective_sign(&self) -> Option<bool> {
+        self.sign_commit
+            .or_else(|| self.repo_info.as_ref().map(|info| info.signing_configured))
+    }
+
     /// Whether the commit button should be enabled.
+    ///
+    /// Amend may keep the HEAD message with empty editors and needs no
+    /// staged changes beyond an optional tree update, so it only
+    /// requires a non-busy, conflict-free state.
     pub fn can_commit(&self) -> bool {
-        !self.commit_title.trim().is_empty() && !self.busy && self.staged_count() > 0
+        if self.busy || self.has_conflicts() {
+            return false;
+        }
+        if self.amending {
+            return true;
+        }
+        !self.commit_title.trim().is_empty() && self.staged_count() > 0
     }
 
     /// Find the tab index showing `path`, if any.

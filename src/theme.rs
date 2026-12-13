@@ -138,6 +138,8 @@ pub fn status_color(kind: FileChangeKind) -> Rgba {
         FileChangeKind::Renamed => rgb(0.45, 0.68, 0.88),
         FileChangeKind::TypeChanged => rgb(0.72, 0.62, 0.90),
         FileChangeKind::Untracked => rgb(0.58, 0.78, 0.62),
+        FileChangeKind::Conflicted => rgb(0.95, 0.45, 0.35),
+        FileChangeKind::Submodule => rgb(0.55, 0.65, 0.95),
     }
 }
 
@@ -150,6 +152,8 @@ pub fn status_tint(kind: FileChangeKind) -> Rgba {
         FileChangeKind::Renamed => rgba(0.45, 0.68, 0.88, 0.14),
         FileChangeKind::TypeChanged => rgba(0.72, 0.62, 0.90, 0.15),
         FileChangeKind::Untracked => rgba(0.58, 0.78, 0.62, 0.14),
+        FileChangeKind::Conflicted => rgba(0.95, 0.45, 0.35, 0.16),
+        FileChangeKind::Submodule => rgba(0.55, 0.65, 0.95, 0.14),
     }
 }
 
