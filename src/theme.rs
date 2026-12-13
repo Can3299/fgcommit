@@ -325,6 +325,32 @@ pub const SPACE_MD: f32 = 12.0;
 pub const SPACE_LG: f32 = 16.0;
 /// Card content padding used by the commit/diff cards.
 pub const SPACE_CARD: f32 = 14.0;
+/// Compact card padding for the commit panel (denser than `SPACE_CARD`).
+pub const SPACE_CARD_COMPACT: f32 = 10.0;
+/// Compact inset padding for the commit panel's secondary-actions menu.
+pub const SPACE_MENU_COMPACT: f32 = 6.0;
+
+/// Height of the primary split Commit button row (main button + chevron).
+pub const BUTTON_HEIGHT_PRIMARY: f32 = 30.0;
+/// Height of the secondary buttons in the commit panel menu.
+pub const BUTTON_HEIGHT_COMPACT: f32 = 26.0;
+/// Fixed width of the split-button chevron toggle.
+pub const BUTTON_WIDTH_SPLIT_TOGGLE: f32 = 32.0;
+/// Fixed width of the menu redirect ("›") buttons.
+pub const BUTTON_WIDTH_REDIRECT: f32 = 28.0;
+/// Side length of square icon buttons (stage/unstage/discard glyphs,
+/// the Changes "i" button, refresh buttons, diff-toolbar icons).
+pub const ICON_BUTTON_SIZE: f32 = 24.0;
+
+/// Number of file rows visible in the Changes list before it scrolls.
+pub const CHANGES_VISIBLE_ROWS: usize = 5;
+/// Fixed height of one file row in the Changes list.
+pub const CHANGES_ROW_HEIGHT: f32 = 32.0;
+/// Gap between file rows in the Changes list (`gap_1`).
+pub const CHANGES_ROW_GAP: f32 = 4.0;
+/// Scroll viewport height showing exactly `CHANGES_VISIBLE_ROWS` rows.
+pub const CHANGES_MAX_HEIGHT: f32 = CHANGES_VISIBLE_ROWS as f32 * CHANGES_ROW_HEIGHT
+    + (CHANGES_VISIBLE_ROWS - 1) as f32 * CHANGES_ROW_GAP;
 
 /// Width of the left-hand pane (file list + commit panel).
 pub const PANE_WIDTH: f32 = 400.0;

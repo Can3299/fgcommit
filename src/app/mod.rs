@@ -263,6 +263,9 @@ pub struct AppView {
     left_scroll: ScrollHandle,
     working_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
+    /// Scroll handle of the Changes file list, which scrolls on its own
+    /// once more than `theme::CHANGES_VISIBLE_ROWS` files are present.
+    changes_scroll: ScrollHandle,
 }
 
 impl AppView {
@@ -329,6 +332,7 @@ impl AppView {
             left_scroll: ScrollHandle::new(),
             working_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
+            changes_scroll: ScrollHandle::new(),
         };
         view.refresh_status(cx, true);
         view.load_history(cx, false);
@@ -1338,6 +1342,7 @@ impl AppView {
                                 view.left_scroll = ScrollHandle::new();
                                 view.working_scroll = ScrollHandle::new();
                                 view.detail_scroll = ScrollHandle::new();
+                                view.changes_scroll = ScrollHandle::new();
                                 let state = &mut view.state;
                                 state.repo_path = workdir;
                                 state.repo_error = None;
@@ -2940,6 +2945,82 @@ where
     )
 }
 
+/// Width behavior of a commit-panel menu button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitMenuButtonWidth {
+    /// Grow to fill the row (Stash changes / Pop stash labels).
+    Flex,
+    /// Fixed-width centered redirect glyph ("›").
+    Redirect,
+    /// Full-width row (Discard all changes).
+    Full,
+}
+
+/// Secondary button in the commit panel's actions menu: fixed compact
+/// height, button-sized label text and a border for both the soft and
+/// danger kinds, so every item in the menu lines up at the same size.
+fn commit_menu_button<H>(
+    id: &'static str,
+    label: String,
+    danger: bool,
+    disabled: bool,
+    width: CommitMenuButtonWidth,
+    handler: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let kind = if danger {
+        ButtonKind::Danger
+    } else {
+        ButtonKind::Soft
+    };
+    let fg = if danger {
+        theme::danger_button_text(false, false, disabled)
+    } else if disabled {
+        theme::text_muted()
+    } else {
+        theme::text_primary()
+    };
+    let border = if danger {
+        theme::danger_button_border()
+    } else {
+        theme::border_color()
+    };
+    // The redirect glyph uses the title text size so it stays legible,
+    // but its box is fixed-size and centered like every other item.
+    let text_size = if width == CommitMenuButtonWidth::Redirect {
+        theme::TEXT_SIZE_TITLE
+    } else {
+        theme::TEXT_SIZE_BUTTON
+    };
+    let button = div()
+        .flex()
+        .items_center()
+        .h(px(theme::BUTTON_HEIGHT_COMPACT))
+        .px_2()
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(button_bg(kind, false, false, disabled))
+        .text_color(fg)
+        .text_size(px(text_size))
+        .border_1()
+        .border_color(border)
+        .when(width == CommitMenuButtonWidth::Flex, |this| this.flex_1())
+        .when(width == CommitMenuButtonWidth::Full, |this| this.w_full())
+        .when(width == CommitMenuButtonWidth::Redirect, |this| {
+            this.w(px(theme::BUTTON_WIDTH_REDIRECT)).justify_center()
+        })
+        .id(id)
+        .child(label);
+    finish_button(
+        button,
+        disabled,
+        button_bg(kind, true, false, disabled),
+        button_bg(kind, false, true, disabled),
+        handler,
+    )
+}
+
 /// Invisible full-screen backdrop that dismisses overlays on click
 /// (master pattern: menu items sit above it and never reach it).
 fn overlay_backdrop(
@@ -2984,8 +3065,11 @@ fn open_button() -> gpui::Stateful<gpui::Div> {
 fn refresh_icon_button(id: &'static str, busy: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px_2()
-        .py_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(theme::ICON_BUTTON_SIZE))
+        .h(px(theme::ICON_BUTTON_SIZE))
         .rounded(px(theme::RADIUS_ICON_BUTTON))
         .bg(theme::soft_button_color(false, false, busy))
         .border_1()
@@ -3385,19 +3469,12 @@ impl AppView {
         // (master floats it; GPUI inline expansion keeps the same
         // open/close/Esc/click-outside semantics without anchoring).
         let menu = if self.state.commit_options_open {
-            let item_bg = theme::soft_button_color(false, false, busy);
-            let item_text = if busy {
-                theme::text_muted()
-            } else {
-                theme::text_primary()
-            };
-            let discard_label = "Discard all changes";
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .w_full()
-                .p(px(10.))
+                .p(px(theme::SPACE_MENU_COMPACT))
                 .rounded(px(theme::RADIUS_MENU))
                 .bg(theme::context_menu_surface())
                 .border_1()
@@ -3408,37 +3485,22 @@ impl AppView {
                         .flex_row()
                         .gap_1()
                         .w_full()
-                        .child(finish_button(
-                            div()
-                                .id("stash-changes-menu")
-                                .flex_1()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(theme::RADIUS_BUTTON))
-                                .bg(item_bg)
-                                .text_color(item_text)
-                                .text_size(px(theme::TEXT_SIZE_BODY))
-                                .child("Stash changes"),
+                        .child(commit_menu_button(
+                            "stash-changes-menu",
+                            "Stash changes".to_string(),
+                            false,
                             busy,
-                            theme::soft_button_color(true, false, busy),
-                            theme::soft_button_color(false, true, busy),
+                            CommitMenuButtonWidth::Flex,
                             entity_handler(entity.clone(), |view, _ev, _w, cx| {
                                 view.stash_pressed(cx);
                             }),
                         ))
-                        .child(finish_button(
-                            div()
-                                .id("stash-editor-open")
-                                .px_3()
-                                .py_1()
-                                .rounded(px(theme::RADIUS_BUTTON))
-                                .bg(item_bg)
-                                .text_color(item_text)
-                                .text_size(px(theme::TEXT_SIZE_TITLE))
-                                .child("›"),
+                        .child(commit_menu_button(
+                            "stash-editor-open",
+                            "›".to_string(),
+                            false,
                             busy,
-                            theme::soft_button_color(true, false, busy),
-                            theme::soft_button_color(false, true, busy),
+                            CommitMenuButtonWidth::Redirect,
                             entity_handler(entity.clone(), |view, _ev, _w, cx| {
                                 view.open_stash_editor_pressed(cx);
                             }),
@@ -3450,58 +3512,33 @@ impl AppView {
                         .flex_row()
                         .gap_1()
                         .w_full()
-                        .child(finish_button(
-                            div()
-                                .id("pop-stash-menu")
-                                .flex_1()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(theme::RADIUS_BUTTON))
-                                .bg(item_bg)
-                                .text_color(item_text)
-                                .text_size(px(theme::TEXT_SIZE_BODY))
-                                .child("Pop stash"),
+                        .child(commit_menu_button(
+                            "pop-stash-menu",
+                            "Pop stash".to_string(),
+                            false,
                             busy,
-                            theme::soft_button_color(true, false, busy),
-                            theme::soft_button_color(false, true, busy),
+                            CommitMenuButtonWidth::Flex,
                             entity_handler(entity.clone(), |view, _ev, _w, cx| {
                                 view.pop_stash_pressed(cx);
                             }),
                         ))
-                        .child(finish_button(
-                            div()
-                                .id("stash-list-open")
-                                .px_3()
-                                .py_1()
-                                .rounded(px(theme::RADIUS_BUTTON))
-                                .bg(item_bg)
-                                .text_color(item_text)
-                                .text_size(px(theme::TEXT_SIZE_TITLE))
-                                .child("›"),
+                        .child(commit_menu_button(
+                            "stash-list-open",
+                            "›".to_string(),
+                            false,
                             busy,
-                            theme::soft_button_color(true, false, busy),
-                            theme::soft_button_color(false, true, busy),
+                            CommitMenuButtonWidth::Redirect,
                             entity_handler(entity.clone(), |view, _ev, _w, cx| {
                                 view.open_stash_list_pressed(cx);
                             }),
                         )),
                 )
-                .child(finish_button(
-                    div()
-                        .id("discard-all-menu")
-                        .w_full()
-                        .px_3()
-                        .py_1()
-                        .rounded(px(theme::RADIUS_BUTTON))
-                        .bg(theme::danger_button_color(false, false, busy))
-                        .border_1()
-                        .border_color(theme::danger_button_border())
-                        .text_color(theme::danger_button_text(false, false, busy))
-                        .text_size(px(theme::TEXT_SIZE_BODY))
-                        .child(discard_label),
+                .child(commit_menu_button(
+                    "discard-all-menu",
+                    "Discard all changes".to_string(),
+                    true,
                     busy,
-                    theme::danger_button_color(true, false, busy),
-                    theme::danger_button_color(false, true, busy),
+                    CommitMenuButtonWidth::Full,
                     entity_handler(entity.clone(), |view, _ev, w, cx| {
                         view.discard_all_pressed(w, cx);
                     }),
@@ -3519,8 +3556,8 @@ impl AppView {
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .p(px(theme::SPACE_CARD))
+            .gap_1()
+            .p(px(theme::SPACE_CARD_COMPACT))
             .rounded(px(theme::RADIUS_CARD))
             .bg(theme::surface_raised())
             .border_1()
@@ -3542,10 +3579,13 @@ impl AppView {
                     .child(finish_button(
                         div()
                             .id("commit-button")
+                            .flex()
                             .flex_1()
+                            .items_center()
+                            .justify_center()
                             .text_center()
+                            .h(px(theme::BUTTON_HEIGHT_PRIMARY))
                             .px_3()
-                            .py(px(9.))
                             .rounded(px(theme::RADIUS_BUTTON))
                             .bg(commit_bg)
                             .text_color(if can_commit {
@@ -3565,8 +3605,11 @@ impl AppView {
                     .child(finish_button(
                         div()
                             .id("commit-options-toggle")
-                            .px_3()
-                            .py(px(9.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(theme::BUTTON_WIDTH_SPLIT_TOGGLE))
+                            .h(px(theme::BUTTON_HEIGHT_PRIMARY))
                             .rounded(px(theme::RADIUS_BUTTON))
                             .bg(if self.state.commit_options_open {
                                 theme::accent()
@@ -3719,8 +3762,11 @@ impl AppView {
             .child(finish_button(
                 div()
                     .id("changes-info")
-                    .px_2()
-                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(theme::ICON_BUTTON_SIZE))
+                    .h(px(theme::ICON_BUTTON_SIZE))
                     .rounded(px(theme::RADIUS_ICON_BUTTON))
                     .bg(theme::soft_button_color(false, false, false))
                     .border_1()
@@ -3810,8 +3856,11 @@ impl AppView {
                         finish_button(
                             div()
                                 .id(format!("stage-file-{}", file.path.display()))
-                                .px_2()
-                                .py_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(theme::ICON_BUTTON_SIZE))
+                                .h(px(theme::ICON_BUTTON_SIZE))
                                 .rounded(px(theme::RADIUS_ICON_BUTTON))
                                 .bg(theme::soft_button_color(false, false, busy))
                                 .border_1()
@@ -3841,8 +3890,11 @@ impl AppView {
                         finish_button(
                             div()
                                 .id(format!("unstage-file-{}", file.path.display()))
-                                .px_2()
-                                .py_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(theme::ICON_BUTTON_SIZE))
+                                .h(px(theme::ICON_BUTTON_SIZE))
                                 .rounded(px(theme::RADIUS_ICON_BUTTON))
                                 .bg(theme::soft_button_color(false, false, busy))
                                 .border_1()
@@ -3872,8 +3924,11 @@ impl AppView {
                     finish_button(
                         div()
                             .id(format!("discard-file-{}", file.path.display()))
-                            .px_2()
-                            .py_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(theme::ICON_BUTTON_SIZE))
+                            .h(px(theme::ICON_BUTTON_SIZE))
                             .rounded(px(theme::RADIUS_ICON_BUTTON))
                             .bg(theme::danger_button_color(false, false, busy))
                             .border_1()
@@ -3905,6 +3960,7 @@ impl AppView {
                     .items_center()
                     .gap_1()
                     .w_full()
+                    .h(px(theme::CHANGES_ROW_HEIGHT))
                     .px_2()
                     .py_1()
                     .rounded(px(theme::RADIUS_ROW))
@@ -3948,7 +4004,33 @@ impl AppView {
                     .into_any_element(),
             );
         }
-        column = column.children(rows);
+        // Past five files the list scrolls in its own viewport (the
+        // header above stays fixed); at five or fewer it renders at its
+        // natural height with no scrollbar, as before.
+        if !files_empty {
+            let file_list: AnyElement = if self.state.files.len() > theme::CHANGES_VISIBLE_ROWS {
+                div()
+                    .id("changes-file-list")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .max_h(px(theme::CHANGES_MAX_HEIGHT))
+                    .overflow_scroll()
+                    .track_scroll(&self.changes_scroll)
+                    .children(rows)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .children(rows)
+                    .into_any_element()
+            };
+            column = column.child(file_list);
+        }
 
         div()
             .flex()
@@ -4165,7 +4247,6 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .px_1()
                     .rounded(px(theme::RADIUS_ROW))
                     .bg(theme::row_background())
                     .border_1()
@@ -4173,7 +4254,7 @@ impl AppView {
                     .child(finish_button(
                         div()
                             .id(format!("tab-{}", tab_path.display()))
-                            .px_2()
+                            .px_1()
                             .py_1()
                             .rounded(px(theme::RADIUS_BUTTON))
                             .bg(if is_active {
@@ -4208,7 +4289,7 @@ impl AppView {
                             finish_button(
                                 div()
                                     .id(format!("close-tab-{}", tab_path_close.display()))
-                                    .px_2()
+                                    .px_1()
                                     .py_1()
                                     .rounded(px(theme::RADIUS_ICON_BUTTON))
                                     .text_color(theme::text_muted())
@@ -4243,7 +4324,6 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .px_1()
                     .rounded(px(theme::RADIUS_ROW))
                     .bg(theme::row_background())
                     .border_1()
@@ -4251,7 +4331,7 @@ impl AppView {
                     .child(finish_button(
                         div()
                             .id(format!("history-tab-{tab_oid}"))
-                            .px_2()
+                            .px_1()
                             .py_1()
                             .rounded(px(theme::RADIUS_BUTTON))
                             .bg(if is_active {
@@ -4286,7 +4366,7 @@ impl AppView {
                             finish_button(
                                 div()
                                     .id(format!("close-history-tab-{tab_oid_close}"))
-                                    .px_2()
+                                    .px_1()
                                     .py_1()
                                     .rounded(px(theme::RADIUS_ICON_BUTTON))
                                     .text_color(theme::text_muted())
@@ -4435,6 +4515,7 @@ impl AppView {
                 .flex_row()
                 .items_center()
                 .justify_center()
+                .p_3()
                 .rounded(px(theme::RADIUS_CARD))
                 .bg(theme::surface_raised())
                 .border_1()
@@ -4491,8 +4572,11 @@ impl AppView {
         let icon_btn = |id: &'static str, label: &'static str, bg: gpui::Rgba, fg: gpui::Rgba| {
             div()
                 .id(id)
-                .px_2()
-                .py_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(theme::ICON_BUTTON_SIZE))
+                .h(px(theme::ICON_BUTTON_SIZE))
                 .rounded(px(theme::RADIUS_ICON_BUTTON))
                 .bg(bg)
                 .border_1()
@@ -4557,8 +4641,11 @@ impl AppView {
             finish_button(
                 div()
                     .id("discard-tab")
-                    .px_2()
-                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(theme::ICON_BUTTON_SIZE))
+                    .h(px(theme::ICON_BUTTON_SIZE))
                     .rounded(px(theme::RADIUS_ICON_BUTTON))
                     .bg(theme::danger_button_color(false, false, busy))
                     .border_1()
@@ -5713,6 +5800,23 @@ impl Render for AppView {
             self.render_working_body(cx)
         };
 
+        // Only reserve the tab-bar strip (and the gap after it) when a
+        // tab exists; an empty bar left a phantom gap above the body
+        // whenever no diff was open.
+        let mut right_pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .p_2()
+            .gap_2();
+        if !self.state.tabs.is_empty() || !self.state.history_tabs.is_empty() {
+            right_pane = right_pane.child(self.render_tab_bar(cx));
+        }
+        let right_pane = right_pane.child(right_body);
+
         div()
             .id("app-root")
             .relative()
@@ -5805,19 +5909,7 @@ impl Render for AppView {
                                     .child(self.render_history_panel(cx)),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .min_h_0()
-                            .p_2()
-                            .gap_2()
-                            .child(self.render_tab_bar(cx))
-                            .child(right_body),
-                    ),
+                    .child(right_pane),
             )
             .child(toast_element)
             .child(self.render_context_menu_overlay(cx, window_size))
