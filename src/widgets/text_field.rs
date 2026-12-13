@@ -115,14 +115,25 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("end", End, None),
         KeyBinding::new("shift-home", SelectHome, None),
         KeyBinding::new("shift-end", SelectEnd, None),
-        KeyBinding::new("secondary-a", SelectAll, None),
+        // GPUI's static Keystroke::parse rejects the secondary modifier
+        // alias (it needs parse_with_os); use platform literals instead:
+        // Ctrl elsewhere, Cmd on macOS.
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", SelectAll, None),
-        KeyBinding::new("secondary-c", Copy, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", SelectAll, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", Copy, None),
-        KeyBinding::new("secondary-v", Paste, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", Copy, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-v", Paste, None),
-        KeyBinding::new("secondary-x", Cut, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", Paste, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-x", Cut, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-x", Cut, None),
     ]);
 }
 
@@ -1574,6 +1585,53 @@ mod tests {
         state.ensure_caret_visible(2);
         assert_eq!(state.scroll_grapheme(), 4);
         assert_eq!(state.visible_byte_range(2), 8..12);
+    }
+
+    /// Regression test for the startup panic: `KeyBinding::new` parses
+    /// eagerly with the static `Keystroke::parse`, which rejects the
+    /// secondary modifier alias (and any other invalid literal) before
+    /// any window opens. This enumerates every keystroke string
+    /// registered by `text_field::init`, `text_area::init`, and the app
+    /// `run()` bind site — keep it in sync with those lists.
+    #[test]
+    fn every_registered_keystroke_parses() {
+        let mut keystrokes: Vec<&'static str> = vec![
+            // text_field::init and text_area::init (shared literals)
+            "backspace",
+            "delete",
+            "ctrl-backspace",
+            "ctrl-delete",
+            "left",
+            "right",
+            "up",
+            "down",
+            "ctrl-left",
+            "ctrl-right",
+            "shift-left",
+            "shift-right",
+            "shift-ctrl-left",
+            "shift-ctrl-right",
+            "shift-up",
+            "shift-down",
+            "home",
+            "end",
+            "shift-home",
+            "shift-end",
+            // text_field::init only
+            "enter",
+            // app::run only
+            "escape",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        keystrokes.extend(["ctrl-a", "ctrl-c", "ctrl-v", "ctrl-x", "ctrl-q"]);
+        #[cfg(target_os = "macos")]
+        keystrokes.extend(["cmd-a", "cmd-c", "cmd-v", "cmd-x", "cmd-q"]);
+        for keystroke in keystrokes {
+            assert!(
+                gpui::Keystroke::parse(keystroke).is_ok(),
+                "invalid keystroke literal registered by the app: {keystroke}"
+            );
+        }
     }
 
     #[test]

@@ -5298,10 +5298,14 @@ pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         crate::widgets::text_field::init(cx);
         crate::widgets::text_area::init(cx);
-        cx.bind_keys([
-            KeyBinding::new("secondary-q", QuitApp, None),
-            KeyBinding::new("escape", CloseOverlays, None),
-        ]);
+        // GPUI's static Keystroke::parse rejects the secondary modifier
+        // alias (it needs parse_with_os); use platform literals instead:
+        // Ctrl elsewhere, Cmd on macOS.
+        #[cfg(not(target_os = "macos"))]
+        let quit_key = KeyBinding::new("ctrl-q", QuitApp, None);
+        #[cfg(target_os = "macos")]
+        let quit_key = KeyBinding::new("cmd-q", QuitApp, None);
+        cx.bind_keys([quit_key, KeyBinding::new("escape", CloseOverlays, None)]);
         cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
 
         let bounds = Bounds::centered(

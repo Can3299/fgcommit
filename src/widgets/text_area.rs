@@ -81,14 +81,25 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("end", End, None),
         KeyBinding::new("shift-home", SelectHome, None),
         KeyBinding::new("shift-end", SelectEnd, None),
-        KeyBinding::new("secondary-a", SelectAll, None),
+        // GPUI's static Keystroke::parse rejects the secondary modifier
+        // alias (it needs parse_with_os); use platform literals instead:
+        // Ctrl elsewhere, Cmd on macOS.
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", SelectAll, None),
-        KeyBinding::new("secondary-c", Copy, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", SelectAll, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", Copy, None),
-        KeyBinding::new("secondary-v", Paste, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", Copy, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-v", Paste, None),
-        KeyBinding::new("secondary-x", Cut, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", Paste, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-x", Cut, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-x", Cut, None),
     ]);
 }
 
