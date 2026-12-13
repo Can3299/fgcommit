@@ -460,6 +460,19 @@ impl MultiLineState {
     }
 }
 
+/// Map a Y offset within the painted text element to a line index.
+///
+/// Negative offsets clamp to the first line and offsets past the end
+/// clamp to the last line. The float-to-`usize` conversion saturates,
+/// so no input can panic or wrap; a non-positive or non-finite line
+/// height, or an empty line list, yields line 0.
+fn line_index_for_y(local_y: f32, line_height: f32, line_count: usize) -> usize {
+    if line_count == 0 || !line_height.is_finite() || line_height <= 0. {
+        return 0;
+    }
+    ((local_y / line_height).floor().max(0.) as usize).min(line_count.saturating_sub(1))
+}
+
 // ---------------------------------------------------------------------------
 // GPUI entity + element
 // ---------------------------------------------------------------------------
@@ -700,12 +713,7 @@ impl TextAreaView {
             None => return self.state.cursor(),
         };
         let lh = f32::from(self.last_line_height);
-        let line_idx = if lh > 0. {
-            ((f32::from(local.y) / lh).floor() as i32).clamp(0, usize::MAX as i32 - 1) as usize
-        } else {
-            0
-        };
-        let line_idx = line_idx.min(self.last_lines.len().saturating_sub(1));
+        let line_idx = line_index_for_y(f32::from(local.y), lh, self.last_lines.len());
         let line_start = self.last_starts.get(line_idx).copied().unwrap_or(0);
         match self.last_lines.get(line_idx) {
             Some(line) => line_start + line.closest_index_for_x(local.x),
@@ -1369,6 +1377,21 @@ mod tests {
         assert_eq!(state.offset_at(1, 2), 5);
         assert_eq!(state.offset_at(1, 99), 6);
         assert_eq!(state.offset_at(9, 0), 7);
+    }
+
+    #[test]
+    fn mouse_y_maps_to_line_index_without_panicking() {
+        // Regression test: the previous i32 clamp upper bound
+        // (`usize::MAX as i32 - 1` == -2) panicked on every click that
+        // reached the conversion.
+        assert_eq!(super::line_index_for_y(-10., 20., 3), 0);
+        assert_eq!(super::line_index_for_y(0., 20., 3), 0);
+        assert_eq!(super::line_index_for_y(19.9, 20., 3), 0);
+        assert_eq!(super::line_index_for_y(20., 20., 3), 1);
+        assert_eq!(super::line_index_for_y(39.9, 20., 3), 1);
+        assert_eq!(super::line_index_for_y(10_000., 20., 3), 2);
+        assert_eq!(super::line_index_for_y(10., 0., 3), 0);
+        assert_eq!(super::line_index_for_y(10., 20., 0), 0);
     }
 
     #[test]
