@@ -11,6 +11,8 @@ Build-Depends: debhelper-compat (= 13),
                libxkbcommon-dev,
                libxkbcommon-x11-dev,
                libwayland-dev,
+               libssl-dev,
+               libssh2-1-dev,
                wayland-protocols,
                zlib1g-dev
 Standards-Version: 4.7.0
@@ -25,6 +27,8 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          libxkbcommon0,
          libxkbcommon-x11-0,
          libwayland-client0,
+         libssl3,
+         libssh2-1,
          libvulkan1
 Recommends: xdg-desktop-portal,
             libegl1,

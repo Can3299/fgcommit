@@ -1,7 +1,9 @@
 # Maintainer: FGCommit contributors <maintainer@example.invalid>
 # Arch packaging for FGCommit. This PKGBUILD builds the checked-out
 # repository in place: run `makepkg -si` from this directory.
-# libgit2 is built vendored (see the git2 features in Cargo.toml).
+# libgit2 is built vendored (see the git2 features in Cargo.toml) with
+# its https/ssh transports linked against the system OpenSSL and
+# libssh2, hence those runtime depends.
 # GPUI links libxcb/libxkbcommon directly and dlopens libvulkan,
 # libwayland-client/egl and libEGL at runtime (verified with ldd/strings
 # on the release binary), hence the runtime depends below; there is no
@@ -31,8 +33,8 @@ license=('Apache-2.0')
 # inherits makepkg CFLAGS. Distro LTO would bake LTO bytecode into those
 # objects and break the final Rust link, so disable it for this package.
 options=('!lto')
-depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon' 'libglvnd' 'vulkan-icd-loader' 'wayland' 'zlib')
-makedepends=('cargo' 'pkgconf')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libssh2' 'libxcb' 'libxkbcommon' 'libglvnd' 'openssl' 'vulkan-icd-loader' 'wayland' 'zlib')
+makedepends=('cargo' 'libssh2' 'openssl' 'pkgconf')
 optdepends=('xdg-desktop-portal: native Open repository picker dialogs')
 source=('fgcommit.desktop'
         'fgcommit.svg'

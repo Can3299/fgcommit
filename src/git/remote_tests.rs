@@ -1,0 +1,387 @@
+//! Integration tests for remote operations against a local bare
+//! repository over file transport (no network, no system git binary).
+
+use crate::git::create_commit;
+use crate::git::remote::{
+    SyncStateKind, add_remote, fetch_remote, list_remotes, origin_snapshot, prepare_force_push,
+    pull_remote, push_remote, remove_remote, rename_remote, sync_graph, update_remote,
+};
+use crate::git::stage::stage_file;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn configure_identity(repo: &git2::Repository) {
+    let mut config = repo.config().expect("config must open");
+    config
+        .set_str("user.name", "Test User")
+        .expect("name must set");
+    config
+        .set_str("user.email", "test@example.com")
+        .expect("email must set");
+}
+
+fn branch_name(repo: &git2::Repository) -> String {
+    // Works for unborn HEAD too: read the symbolic target directly.
+    if let Ok(head) = repo.find_reference("HEAD")
+        && let Ok(Some(target)) = head.symbolic_target()
+        && let Some(branch) = target.strip_prefix("refs/heads/")
+    {
+        return branch.to_string();
+    }
+    repo.head()
+        .ok()
+        .and_then(|head| head.shorthand().ok().map(str::to_string))
+        .unwrap_or_else(|| "main".to_string())
+}
+
+fn commit_file(repo_path: &Path, name: &str, content: &str, message: &str) -> String {
+    fs::write(repo_path.join(name), content).expect("file must write");
+    stage_file(repo_path, Path::new(name)).expect("stage must work");
+    create_commit(repo_path, message, "").expect("commit must work")
+}
+
+/// Bare remote + working repo with `origin` pointing at it and one
+/// pushed commit. Returns (keepalive tempdir, bare path, work path).
+fn seed_pushed_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir must be creatable");
+    let bare = dir.path().join("remote.git");
+    git2::Repository::init_bare(&bare).expect("bare must init");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).expect("work dir must create");
+    let repo = git2::Repository::init(&work).expect("work repo must init");
+    configure_identity(&repo);
+    drop(repo);
+    add_remote(&work, "origin", &bare.to_string_lossy(), None).expect("origin must add");
+    commit_file(&work, "a.txt", "one\n", "initial");
+    push_remote(&work, "origin", None, None, false, None).expect("initial push must work");
+    (dir, bare, work)
+}
+
+fn bare_tip(bare: &Path, branch: &str) -> String {
+    let repo = git2::Repository::open_bare(bare).expect("bare must open");
+    let reference = repo
+        .find_reference(&format!("refs/heads/{branch}"))
+        .expect("bare branch must exist");
+    reference
+        .target()
+        .expect("bare branch must have a tip")
+        .to_string()
+}
+
+fn second_clone(dir: &Path, bare: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let repo = git2::Repository::clone(&bare.to_string_lossy(), &path)
+        .expect("clone over file transport must work");
+    configure_identity(&repo);
+    path
+}
+
+fn push_from(repo_path: &Path) {
+    let repo = git2::Repository::open(repo_path).expect("repo must open");
+    let branch = branch_name(&repo);
+    let mut remote = repo.find_remote("origin").expect("origin must exist");
+    remote
+        .push(&[&format!("refs/heads/{branch}:refs/heads/{branch}")], None)
+        .expect("push from second clone must work");
+}
+
+#[test]
+fn add_edit_rename_and_remove_remote() {
+    let dir = tempfile::tempdir().expect("tempdir must be creatable");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).expect("work dir must create");
+    git2::Repository::init(&work).expect("repo must init");
+
+    let added =
+        add_remote(&work, "upstream", "https://example.com/a.git", None).expect("add must work");
+    assert_eq!(added.name, "upstream");
+    assert_eq!(added.url.as_deref(), Some("https://example.com/a.git"));
+
+    // Duplicate and invalid names are refused.
+    assert!(add_remote(&work, "upstream", "https://example.com/b.git", None).is_err());
+    assert!(add_remote(&work, "bad name", "https://example.com/b.git", None).is_err());
+    assert!(add_remote(&work, "ok", "has spaces.git", None).is_err());
+
+    // Edit URL + push URL, then rename through update.
+    let edited = update_remote(
+        &work,
+        "upstream",
+        Some("fork"),
+        "https://example.com/fork.git",
+        Some("https://push.example.com/fork.git"),
+    )
+    .expect("edit must work");
+    assert_eq!(edited.name, "fork");
+    assert_eq!(edited.url.as_deref(), Some("https://example.com/fork.git"));
+    assert_eq!(
+        edited.push_url.as_deref(),
+        Some("https://push.example.com/fork.git")
+    );
+
+    // Standalone rename keeps URLs.
+    let renamed = rename_remote(&work, "fork", "mirror").expect("rename must work");
+    assert_eq!(renamed.name, "mirror");
+    assert_eq!(renamed.url.as_deref(), Some("https://example.com/fork.git"));
+
+    let names: Vec<String> = list_remotes(&work)
+        .expect("list must work")
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, vec!["mirror".to_string()]);
+
+    remove_remote(&work, "mirror").expect("remove must work");
+    assert!(list_remotes(&work).expect("list must work").is_empty());
+    assert!(remove_remote(&work, "mirror").is_err());
+}
+
+#[test]
+fn sync_graph_states_and_ahead_behind_counts() {
+    let (dir, _bare, work) = seed_pushed_repo();
+    let repo = git2::Repository::open(&work).expect("repo must open");
+    let branch = branch_name(&repo);
+    drop(repo);
+
+    let graph = sync_graph(&work, Some("origin")).expect("graph must load");
+    assert_eq!(graph.state, SyncStateKind::UpToDate, "{graph:?}");
+    assert_eq!(graph.ahead, 0);
+    assert_eq!(graph.behind, 0);
+    assert_eq!(graph.local_branch.as_deref(), Some(branch.as_str()));
+
+    // Local-only commit: ahead by one, listed in the local lane.
+    commit_file(&work, "local.txt", "local\n", "local only");
+    let graph = sync_graph(&work, Some("origin")).expect("graph must load");
+    assert_eq!(graph.state, SyncStateKind::Ahead, "{graph:?}");
+    assert_eq!(graph.ahead, 1);
+    assert_eq!(graph.behind, 0);
+    assert_eq!(graph.local_only.len(), 1);
+    assert_eq!(graph.local_only[0].subject, "local only");
+    assert!(graph.merge_base.is_some());
+
+    // Remote-only commit via a second clone: after fetch, diverged.
+    let other = second_clone(dir.path(), &_bare, "other");
+    commit_file(&other, "remote.txt", "remote\n", "remote only");
+    push_from(&other);
+    fetch_remote(&work, "origin", None, None).expect("fetch must work");
+    let graph = sync_graph(&work, Some("origin")).expect("graph must load");
+    assert_eq!(graph.state, SyncStateKind::Diverged, "{graph:?}");
+    assert_eq!(graph.ahead, 1);
+    assert_eq!(graph.behind, 1);
+    assert_eq!(graph.remote_only.len(), 1);
+    assert_eq!(graph.remote_only[0].subject, "remote only");
+}
+
+#[test]
+fn sync_graph_no_remotes_and_no_remote_branch() {
+    let dir = tempfile::tempdir().expect("tempdir must be creatable");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).expect("work dir must create");
+    let repo = git2::Repository::init(&work).expect("repo must init");
+    configure_identity(&repo);
+    drop(repo);
+    commit_file(&work, "a.txt", "one\n", "initial");
+
+    let graph = sync_graph(&work, None).expect("graph must load");
+    assert_eq!(graph.state, SyncStateKind::NoRemotes);
+
+    // Remote exists but its branch was never fetched/pushed.
+    let bare = dir.path().join("remote.git");
+    git2::Repository::init_bare(&bare).expect("bare must init");
+    add_remote(&work, "origin", &bare.to_string_lossy(), None).expect("add must work");
+    let graph = sync_graph(&work, Some("origin")).expect("graph must load");
+    assert_eq!(graph.state, SyncStateKind::NoRemoteBranch, "{graph:?}");
+}
+
+#[test]
+fn push_sets_upstream_and_updates_bare() {
+    let dir = tempfile::tempdir().expect("tempdir must be creatable");
+    let bare = dir.path().join("remote.git");
+    git2::Repository::init_bare(&bare).expect("bare must init");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).expect("work dir must create");
+    let repo = git2::Repository::init(&work).expect("repo must init");
+    configure_identity(&repo);
+    let branch = branch_name(&repo);
+    drop(repo);
+    add_remote(&work, "origin", &bare.to_string_lossy(), None).expect("add must work");
+    let local = commit_file(&work, "a.txt", "one\n", "initial");
+
+    let outcome = push_remote(&work, "origin", None, None, false, None).expect("push must work");
+    assert!(outcome.set_upstream, "first push must set upstream");
+    assert_eq!(bare_tip(&bare, &branch), local);
+
+    let repo = git2::Repository::open(&work).expect("repo must open");
+    let local_branch = repo
+        .find_branch(&branch, git2::BranchType::Local)
+        .expect("branch must exist");
+    let upstream = local_branch.upstream().expect("upstream must be set");
+    assert_eq!(
+        upstream.get().shorthand().ok(),
+        Some(format!("origin/{branch}").as_str())
+    );
+
+    // Second push reports no upstream change.
+    commit_file(&work, "b.txt", "two\n", "second");
+    let outcome =
+        push_remote(&work, "origin", None, None, false, None).expect("second push must work");
+    assert!(!outcome.set_upstream);
+}
+
+#[test]
+fn pull_fast_forwards_to_new_remote_commit() {
+    let (dir, bare, work) = seed_pushed_repo();
+    let other = second_clone(dir.path(), &bare, "other");
+    commit_file(&other, "remote.txt", "from remote\n", "remote advance");
+    push_from(&other);
+
+    let outcome = pull_remote(&work, "origin", None, None).expect("pull must work");
+    assert_eq!(
+        outcome.kind,
+        crate::git::remote::PullOutcomeKind::FastForward
+    );
+    let content = fs::read_to_string(work.join("remote.txt")).expect("pulled file must exist");
+    assert_eq!(content, "from remote\n");
+    let graph = sync_graph(&work, Some("origin")).expect("graph must load");
+    assert_eq!(graph.state, SyncStateKind::UpToDate);
+}
+
+#[test]
+fn pull_diverged_creates_merge_commit() {
+    let (dir, bare, work) = seed_pushed_repo();
+    let other = second_clone(dir.path(), &bare, "other");
+    commit_file(&other, "remote.txt", "remote side\n", "remote change");
+    push_from(&other);
+    // Local diverges on a different file (clean merge).
+    commit_file(&work, "local.txt", "local side\n", "local change");
+
+    let outcome = pull_remote(&work, "origin", None, None).expect("pull must work");
+    assert_eq!(
+        outcome.kind,
+        crate::git::remote::PullOutcomeKind::MergeCommit
+    );
+    assert!(outcome.oid.is_some());
+    assert_eq!(
+        fs::read_to_string(work.join("remote.txt")).expect("remote file must exist"),
+        "remote side\n"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("local.txt")).expect("local file must exist"),
+        "local side\n"
+    );
+    let repo = git2::Repository::open(&work).expect("repo must open");
+    let head = repo.head().expect("head must exist");
+    let commit = repo
+        .find_commit(head.target().expect("head tip must exist"))
+        .expect("merge commit must load");
+    assert_eq!(
+        commit.parent_count(),
+        2,
+        "merge commit must have two parents"
+    );
+    let graph = sync_graph(&work, Some("origin")).expect("graph must load");
+    assert_eq!(graph.ahead, 2, "local change plus merge commit: {graph:?}");
+    assert_eq!(graph.behind, 0);
+}
+
+#[test]
+fn pull_refuses_dirty_tracked_and_detached() {
+    let (_dir, _bare, work) = seed_pushed_repo();
+    // Dirty tracked file blocks pull.
+    fs::write(work.join("a.txt"), "dirty\n").expect("dirty write must work");
+    let err = pull_remote(&work, "origin", None, None).expect_err("dirty pull must refuse");
+    assert!(
+        err.to_string().contains("uncommitted"),
+        "unexpected error: {err:#}"
+    );
+
+    // Restore, then detach HEAD: pull must refuse as well.
+    fs::write(work.join("a.txt"), "one\n").expect("restore must work");
+    let repo = git2::Repository::open(&work).expect("repo must open");
+    let head_oid = repo
+        .head()
+        .expect("head must exist")
+        .target()
+        .expect("tip must exist");
+    repo.set_head_detached(head_oid).expect("detach must work");
+    drop(repo);
+    let err = pull_remote(&work, "origin", None, None).expect_err("detached pull must refuse");
+    assert!(
+        err.to_string().contains("detached"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn force_push_guard_aborts_when_remote_moved() {
+    let (dir, bare, work) = seed_pushed_repo();
+    let repo = git2::Repository::open(&work).expect("repo must open");
+    let branch = branch_name(&repo);
+    drop(repo);
+    // Diverge locally, then let the remote move too.
+    commit_file(&work, "local.txt", "local\n", "local rewrite");
+    let other = second_clone(dir.path(), &bare, "other");
+    commit_file(&other, "remote.txt", "remote\n", "remote move");
+    push_from(&other);
+    let moved_tip = bare_tip(&bare, &branch);
+
+    let plan = prepare_force_push(&work, "origin", None, None).expect("prepare must work");
+    assert_eq!(
+        plan.refspec,
+        format!("+refs/heads/{branch}:refs/heads/{branch}")
+    );
+    assert_eq!(plan.remote_tip.as_deref(), Some(moved_tip.as_str()));
+
+    // A further remote move after confirmation must abort the push.
+    commit_file(&other, "remote2.txt", "again\n", "remote moves again");
+    push_from(&other);
+    let newer_tip = bare_tip(&bare, &branch);
+    let err = push_remote(
+        &work,
+        "origin",
+        None,
+        None,
+        true,
+        Some(plan.remote_tip.clone()),
+    )
+    .expect_err("stale lease must abort");
+    assert!(
+        err.to_string().contains("moved"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        bare_tip(&bare, &branch),
+        newer_tip,
+        "bare must be unchanged"
+    );
+
+    // With the fresh tip the guarded force push succeeds.
+    let plan = prepare_force_push(&work, "origin", None, None).expect("prepare must work");
+    let local_head = {
+        let repo = git2::Repository::open(&work).expect("repo must open");
+        repo.head()
+            .expect("head must exist")
+            .target()
+            .expect("tip must exist")
+            .to_string()
+    };
+    push_remote(
+        &work,
+        "origin",
+        None,
+        None,
+        true,
+        Some(plan.remote_tip.clone()),
+    )
+    .expect("guarded force push must work");
+    assert_eq!(bare_tip(&bare, &branch), local_head);
+}
+
+#[test]
+fn origin_snapshot_defaults_to_origin() {
+    let (_dir, _bare, work) = seed_pushed_repo();
+    let snapshot = origin_snapshot(&work, None).expect("snapshot must load");
+    assert_eq!(snapshot.effective_remote.as_deref(), Some("origin"));
+    assert_eq!(snapshot.sync.state, SyncStateKind::UpToDate);
+    assert_eq!(snapshot.identity.name.as_deref(), Some("Test User"));
+    assert!(!snapshot.has_credential_helper);
+}

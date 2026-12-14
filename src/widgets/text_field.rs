@@ -519,6 +519,13 @@ impl TextState {
     pub fn paste(&mut self, clipboard_text: &str) {
         self.insert_str(clipboard_text);
     }
+
+    /// Masked display form of `text`: one `*` per grapheme cluster,
+    /// so the field shows length without revealing any character.
+    /// Pure helper shared by the element and its tests.
+    pub fn masked_display_text(text: &str) -> String {
+        "*".repeat(text.graphemes(true).count())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,6 +546,8 @@ pub struct TextFieldView {
     /// [`TextFieldEvent`]s for the owner to split/merge rows.
     row_mode: bool,
     style: TextFieldStyle,
+    /// Masked (password) mode: display stars instead of the text.
+    masked: bool,
 }
 
 impl TextFieldView {
@@ -553,6 +562,26 @@ impl TextFieldView {
             is_selecting: false,
             row_mode: false,
             style: TextFieldStyle::Standalone,
+            masked: false,
+        }
+    }
+
+    /// Standalone password/token field: typed text is masked on
+    /// screen (one `*` per grapheme), copy/cut are suppressed, and the
+    /// real text never appears in the shaped line. The owner reads the
+    /// value at submit time and keeps it session-only.
+    pub fn new_masked(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            state: TextState::new(""),
+            placeholder: placeholder.into(),
+            marked_range: None,
+            last_layout: None,
+            last_bounds: None,
+            is_selecting: false,
+            row_mode: false,
+            style: TextFieldStyle::Standalone,
+            masked: true,
         }
     }
 
@@ -568,6 +597,7 @@ impl TextFieldView {
             is_selecting: false,
             row_mode: true,
             style: TextFieldStyle::InlineRow,
+            masked: false,
         }
     }
 
@@ -779,6 +809,11 @@ impl TextFieldView {
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            // Never place a password on the shared clipboard.
+            log::debug!("copy suppressed in masked field");
+            return;
+        }
         match self.state.copy_text() {
             Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             None => log::debug!("copy requested with no selection; nothing written"),
@@ -786,6 +821,10 @@ impl TextFieldView {
     }
 
     fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            log::debug!("cut suppressed in masked field");
+            return;
+        }
         match self.state.cut_text() {
             Some(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1122,8 +1161,15 @@ impl gpui::Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content: SharedString = input.state.text().to_string().into();
-        let show_marked = !content.is_empty() && content.as_ref() == input.state.text();
+        // Masked fields shape stars, never the secret itself. The
+        // placeholder still shows while the real text is empty.
+        let content: SharedString = if input.masked && !input.state.text().is_empty() {
+            TextState::masked_display_text(input.state.text()).into()
+        } else {
+            input.state.text().to_string().into()
+        };
+        let show_marked =
+            !input.masked && !content.is_empty() && content.as_ref() == input.state.text();
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -1603,5 +1649,14 @@ mod tests {
         let mut state = TextState::new("abc");
         state.move_to(usize::MAX);
         assert_eq!(state.cursor(), 3);
+    }
+
+    #[test]
+    fn masked_display_hides_every_grapheme() {
+        assert_eq!(TextState::masked_display_text(""), "");
+        assert_eq!(TextState::masked_display_text("secret"), "******");
+        // One star per grapheme, not per char or byte.
+        assert_eq!(TextState::masked_display_text("e\u{0301}🙂x"), "***");
+        assert!(!TextState::masked_display_text("hunter2").contains("hunter2"));
     }
 }

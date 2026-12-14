@@ -433,6 +433,8 @@ pub const HEADER_BUTTON_ICON_SIZE: f32 = 16.0;
 pub const PANE_WIDTH: f32 = 400.0;
 /// Width of the right-hand repositories rail.
 pub const REPO_SIDEBAR_WIDTH: f32 = 64.0;
+/// Width of the right-hand Origin (remotes) panel.
+pub const ORIGIN_SIDEBAR_WIDTH: f32 = 336.0;
 /// Side length of one repository avatar box in the rail.
 pub const REPO_AVATAR_SIZE: f32 = 40.0;
 

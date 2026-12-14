@@ -13,6 +13,7 @@
 //! polling loop, whose handle is kept in the entity.
 
 pub mod diff_view;
+pub mod origin_panel;
 pub mod repository_store;
 pub mod state;
 
@@ -21,11 +22,13 @@ pub use state::{AppState, ToastKind};
 use crate::app::diff_view::{
     DiffViewItem, InlineItem, build_inline_items, collapse_diff_lines, inline_gap_range,
 };
+use crate::app::origin_panel::OriginInputs;
 use crate::app::repository_store::RepositoryStore;
+use crate::app::state::RightPanel;
 use crate::app::state::{DiffTab, HistoricCommitView, RowKey};
 use crate::git::{
-    CommitDetails, DiffLine, DiffLineKind, FileStatus, HistoricFile, is_binary_diff,
-    is_truncated_diff,
+    CommitDetails, DiffLine, DiffLineKind, FileStatus, HistoricFile, RemoteCredentialPreference,
+    is_binary_diff, is_truncated_diff,
 };
 use crate::theme;
 use crate::widgets::text_area::TextAreaView;
@@ -353,6 +356,12 @@ pub struct AppView {
     stash_message_input: Entity<TextFieldView>,
     /// Context-menu branch-name field (synced into `state.new_branch_name`).
     branch_name_input: Entity<TextFieldView>,
+    /// Origin panel editors (remote forms + credential fields). The
+    /// masked password entity's text is read at action time only.
+    origin_inputs: OriginInputs,
+    /// Non-secret per-repo/remote credential preferences persisted in
+    /// the repositories store (0600). Passwords never appear here.
+    remote_credentials: Vec<RemoteCredentialPreference>,
     /// Focus handle of the root container, so Escape reaches the
     /// overlay-close action from any focused descendant.
     root_focus: FocusHandle,
@@ -400,6 +409,8 @@ pub struct AppView {
     repo_store_path: Option<PathBuf>,
     /// Scroll handle of the repositories rail list.
     repo_scroll: ScrollHandle,
+    /// Scroll handle of the Origin panel content.
+    origin_scroll: ScrollHandle,
 }
 
 impl AppView {
@@ -459,12 +470,18 @@ impl AppView {
         {
             repositories.push(discovered.clone());
         }
-        let sidebar_open = stored.as_ref().is_some_and(|store| store.sidebar_open);
+        let right_panel = stored
+            .as_ref()
+            .map_or(RightPanel::None, |store| store.right_panel_open());
+        let remote_credentials: Vec<RemoteCredentialPreference> = stored
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.remote_credentials.clone());
         log::info!("starting with repository {}", repo_path.display());
         let title_input = cx.new(|cx| TextFieldView::new(cx, "Commit title (required)..."));
         let body_input = cx.new(|cx| TextAreaView::new(cx, "Extended description (optional)..."));
         let stash_message_input = cx.new(|cx| TextFieldView::new(cx, "Message (optional)..."));
         let branch_name_input = cx.new(|cx| TextFieldView::new(cx, "New branch name..."));
+        let origin_inputs = OriginInputs::new(cx);
         // Standalone editors sync into the model on every edit (with a
         // root re-render so dependent affordances such as the Commit
         // button update immediately).
@@ -497,16 +514,31 @@ impl AppView {
             view.state.new_branch_name = text;
         })
         .detach();
+        // Origin credential fields: username and SSH key path are
+        // non-secret and mirror into the model; the masked password
+        // entity is deliberately NOT observed (read at action time).
+        cx.observe(&origin_inputs.cred_username, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().trim().to_string();
+            view.state.origin.session_username = (!text.is_empty()).then_some(text);
+        })
+        .detach();
+        cx.observe(&origin_inputs.cred_ssh_key, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            view.state.origin.credential_ssh_key = text;
+        })
+        .detach();
         let mut initial_state = AppState::new(repo_path);
         initial_state.repositories = repositories;
         initial_state.active_repository = active_repository;
-        initial_state.repo_sidebar_open = sidebar_open;
+        initial_state.right_panel = right_panel;
         let mut view = Self {
             state: initial_state,
             title_input,
             body_input,
             stash_message_input,
             branch_name_input,
+            origin_inputs,
+            remote_credentials,
             root_focus: cx.focus_handle(),
             row_editors: HashMap::new(),
             pending_focus: None,
@@ -528,6 +560,7 @@ impl AppView {
             changes_scroll_drag: None,
             repo_store_path,
             repo_scroll: ScrollHandle::new(),
+            origin_scroll: ScrollHandle::new(),
         };
         if store_changed {
             view.persist_repositories(cx, false);
@@ -775,7 +808,7 @@ impl AppView {
         }
         let store = RepositoryStore {
             version: crate::app::repository_store::STORE_VERSION,
-            sidebar_open: self.state.repo_sidebar_open,
+            right_panel: self.state.right_panel.as_str().to_string(),
             active: self
                 .state
                 .active_repository
@@ -783,6 +816,7 @@ impl AppView {
                 .and_then(|repo| repo.to_str())
                 .map(str::to_string),
             repositories,
+            remote_credentials: self.remote_credentials.clone(),
         };
         match RepositoryStore::save_to(&path, &store) {
             Ok(()) => {}
@@ -812,6 +846,7 @@ impl AppView {
         self.left_scroll = ScrollHandle::new();
         self.working_scroll = ScrollHandle::new();
         self.detail_scroll = ScrollHandle::new();
+        self.origin_scroll = ScrollHandle::new();
         self.changes_scroll = ScrollHandle::new();
         self.changes_scroll_drag = None;
         self.row_editors.clear();
@@ -845,6 +880,10 @@ impl AppView {
         state.invalidate_changes_stats();
         state.changes_stats_loading = false;
         state.hide_changes_stats();
+        // Origin session (including any session password) never
+        // crosses a repository switch; the editor entities are reset
+        // by the activation path below.
+        state.origin.reset_for_repo_switch();
     }
 
     /// Switch the session to a repository that is (or becomes) part of
@@ -858,6 +897,7 @@ impl AppView {
         self.set_commit_inputs("", "", cx);
         self.clear_branch_input(cx);
         self.clear_stash_message_input(cx);
+        self.reset_origin_inputs(cx);
         cx.notify();
         self.persist_repositories(cx, true);
         self.refresh_status(cx, true);
@@ -997,6 +1037,7 @@ impl AppView {
                         view.set_commit_inputs("", "", cx);
                         view.clear_branch_input(cx);
                         view.clear_stash_message_input(cx);
+                        view.reset_origin_inputs(cx);
                         view.persist_repositories(cx, true);
                         cx.notify();
                     }
@@ -1033,6 +1074,11 @@ impl AppView {
         let want_template = !self.state.template_prefilled
             && self.state.commit_title.trim().is_empty()
             && self.state.commit_body.trim().is_empty();
+        // The Origin snapshot (remotes + sync graph from local refs
+        // only, never the network) rides along while its panel is
+        // open, so ahead/behind stays fresh on the poll cadence.
+        let want_origin = self.state.right_panel == RightPanel::Origin;
+        let origin_selected = self.state.origin.selected_remote.clone();
         let background = cx.background_spawn(async move {
             match crate::git::load_status(&repo_path) {
                 Ok(files) => {
@@ -1048,7 +1094,21 @@ impl AppView {
                     } else {
                         None
                     };
-                    Ok((files, info, template, want_template))
+                    let origin = if want_origin {
+                        match crate::git::origin_snapshot(&repo_path, origin_selected.as_deref()) {
+                            Ok(snapshot) => Some(snapshot),
+                            Err(err) => {
+                                log::debug!(
+                                    "origin snapshot not loaded: {}",
+                                    crate::git::redact_text(&format!("{err:#}"), &[])
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((files, info, template, want_template, origin))
                 }
                 Err(err) => Err(format!("{err:#}")),
             }
@@ -1062,8 +1122,11 @@ impl AppView {
                     return;
                 }
                 match result {
-                    Ok((files, info, template, template_attempted)) => {
+                    Ok((files, info, template, template_attempted, origin)) => {
                         view.state.repo_error = None;
+                        if let Some(snapshot) = origin {
+                            view.state.origin.apply_snapshot(snapshot);
+                        }
                         if let Some(info) = info {
                             view.state.repo_info = Some(info);
                         }
@@ -3681,6 +3744,20 @@ impl AppView {
         cx.notify();
     }
 
+    fn on_toggle_origin_sidebar_clicked(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_origin_sidebar();
+        self.persist_repositories(cx, true);
+        if self.state.origin_open() {
+            self.refresh_status(cx, false);
+        }
+        cx.notify();
+    }
+
     fn on_refresh_status_clicked(
         &mut self,
         _event: &ClickEvent,
@@ -4723,7 +4800,7 @@ impl AppView {
     /// Left-click switches, drag-and-drop reorders, and right-click
     /// offers removal from the list.
     fn render_repository_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.state.repo_sidebar_open {
+        if !self.state.repo_sidebar_open() {
             return div().into_any_element();
         }
         let entity = cx.entity();
@@ -7717,14 +7794,34 @@ impl Render for AppView {
                     ))
                     .child(with_button_tooltip(
                         finish_button(
-                            repo_sidebar_toggle_button(self.state.repo_sidebar_open),
+                            crate::app::origin_panel::origin_toggle_button(
+                                self.state.origin_open(),
+                            ),
                             false,
-                            if self.state.repo_sidebar_open {
+                            if self.state.origin_open() {
                                 theme::accent_hover()
                             } else {
                                 theme::soft_button_color(true, false, false)
                             },
-                            if self.state.repo_sidebar_open {
+                            if self.state.origin_open() {
+                                theme::accent_pressed()
+                            } else {
+                                theme::soft_button_color(false, true, false)
+                            },
+                            cx.listener(Self::on_toggle_origin_sidebar_clicked),
+                        ),
+                        "Origin — remotes, pull and push",
+                    ))
+                    .child(with_button_tooltip(
+                        finish_button(
+                            repo_sidebar_toggle_button(self.state.repo_sidebar_open()),
+                            false,
+                            if self.state.repo_sidebar_open() {
+                                theme::accent_hover()
+                            } else {
+                                theme::soft_button_color(true, false, false)
+                            },
+                            if self.state.repo_sidebar_open() {
                                 theme::accent_pressed()
                             } else {
                                 theme::soft_button_color(false, true, false)
@@ -7771,7 +7868,8 @@ impl Render for AppView {
                             ),
                     )
                     .child(right_pane)
-                    .child(self.render_repository_sidebar(cx)),
+                    .child(self.render_repository_sidebar(cx))
+                    .child(self.render_origin_panel(cx)),
             )
             .child(toast_element)
             .child(self.render_changes_stats_overlay(cx, window_size))
@@ -7793,6 +7891,9 @@ const FOLDER_OPEN_SVG: &[u8] = include_bytes!("../../assets/icons/folder-open.sv
 /// Panel-right icon SVG served to `svg().path("icons/repo-sidebar.svg")`
 /// in the repositories-sidebar toggle button.
 const REPO_SIDEBAR_SVG: &[u8] = include_bytes!("../../assets/icons/repo-sidebar.svg");
+/// Globe icon SVG served to `svg().path("icons/origin.svg")` in the
+/// Origin toggle button.
+const ORIGIN_SVG: &[u8] = include_bytes!("../../assets/icons/origin.svg");
 
 /// Asset source for the embedded header SVGs.
 struct EmbeddedAssets;
@@ -7803,6 +7904,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/fgcommit.svg" => Some(Cow::Borrowed(FGCOMMIT_SVG)),
             "icons/folder-open.svg" => Some(Cow::Borrowed(FOLDER_OPEN_SVG)),
             "icons/repo-sidebar.svg" => Some(Cow::Borrowed(REPO_SIDEBAR_SVG)),
+            "icons/origin.svg" => Some(Cow::Borrowed(ORIGIN_SVG)),
             _ => None,
         })
     }
@@ -7812,6 +7914,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/fgcommit.svg",
             "icons/folder-open.svg",
             "icons/repo-sidebar.svg",
+            "icons/origin.svg",
         ];
         Ok(paths
             .iter()
@@ -8048,6 +8151,11 @@ mod tests {
             .expect("sidebar icon load must succeed")
             .expect("sidebar icon asset must exist");
         assert!(sidebar.starts_with(b"<svg"));
+        let origin = assets
+            .load("icons/origin.svg")
+            .expect("origin icon load must succeed")
+            .expect("origin icon asset must exist");
+        assert!(origin.starts_with(b"<svg"));
         assert!(
             assets
                 .load("icons/missing.svg")
@@ -8059,7 +8167,7 @@ mod tests {
                 .list("icons/")
                 .expect("asset list must succeed")
                 .len(),
-            3
+            4
         );
     }
 

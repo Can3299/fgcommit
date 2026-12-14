@@ -1,9 +1,9 @@
 //! Central application state.
 
 use crate::git::{
-    ChangesStats, CommitDetails, CommitSummary, DiffLine, DiffMode, FileStatus, LineSelection,
-    RepoInfo, StashEntry, build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff,
-    strip_trailing_cr,
+    ChangesStats, CommitDetails, CommitSummary, DiffLine, DiffMode, FileStatus, GitIdentity,
+    LineSelection, OriginSnapshot, RemoteInfo, RepoInfo, StashEntry, SyncGraph, build_inline_model,
+    diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
 };
 use crate::widgets::text_field::TextState;
 use gpui::{Pixels, Point};
@@ -744,6 +744,145 @@ pub fn repository_color_index(path: &Path) -> usize {
     hash as usize
 }
 
+/// Which right-hand panel is open. Modelling the panels as one enum
+/// (instead of a boolean per panel) makes "both panels open"
+/// unrepresentable: opening one always replaces the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RightPanel {
+    #[default]
+    None,
+    Repositories,
+    Origin,
+}
+
+impl RightPanel {
+    /// Stable string used in the persisted repositories store (v2).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightPanel::None => "none",
+            RightPanel::Repositories => "repositories",
+            RightPanel::Origin => "origin",
+        }
+    }
+
+    /// Parse a persisted panel name; unknown values fall back to
+    /// [`RightPanel::None`] rather than failing the whole store load.
+    pub fn from_stored_str(value: &str) -> Self {
+        match value {
+            "repositories" => RightPanel::Repositories,
+            "origin" => RightPanel::Origin,
+            _ => RightPanel::None,
+        }
+    }
+}
+
+/// A remote operation the Origin panel can run (or is collecting
+/// credentials for).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginOpKind {
+    Fetch,
+    Pull,
+    Push,
+    ForcePush,
+}
+
+impl OriginOpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            OriginOpKind::Fetch => "Fetch",
+            OriginOpKind::Pull => "Pull",
+            OriginOpKind::Push => "Push",
+            OriginOpKind::ForcePush => "Force Push",
+        }
+    }
+}
+
+/// Inline form currently shown in the Origin panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OriginForm {
+    #[default]
+    None,
+    AddRemote,
+    EditRemote,
+    RenameRemote,
+    Credentials,
+}
+
+/// Origin (remotes) panel model: remote list + selection, sync graph,
+/// identity, in-flight operation, inline forms and session-only
+/// credential state. Framework-agnostic (no GPUI types); text entry
+/// lives in `TextFieldView` entities owned by the view layer, which
+/// mirrors non-secret text in here.
+#[derive(Debug, Clone, Default)]
+pub struct OriginState {
+    pub remotes: Vec<RemoteInfo>,
+    pub selected_remote: Option<String>,
+    pub sync: Option<SyncGraph>,
+    pub identity: GitIdentity,
+    pub has_credential_helper: bool,
+    /// Remote operation currently running in the background, if any.
+    /// Origin actions stay disabled while this is set.
+    pub op_running: Option<OriginOpKind>,
+    pub form: OriginForm,
+    /// Operation waiting for interactive credentials (collected on the
+    /// foreground thread before the background task starts).
+    pub pending_op: Option<OriginOpKind>,
+    /// Whether this attempt already used its single auth re-prompt.
+    pub auth_reprompted: bool,
+    /// Last origin-panel error, shown inline until the next success.
+    pub error: Option<String>,
+    /// Session-only username (mirrored from the credential field).
+    pub session_username: Option<String>,
+    /// Session-only password/token. Never persisted, never logged;
+    /// cleared on repository switch and on authentication failure.
+    pub session_password: Option<String>,
+    /// SSH key path typed into the credential fields (non-secret).
+    pub credential_ssh_key: String,
+}
+
+impl OriginState {
+    /// Apply a freshly loaded local snapshot: refresh remotes, sync
+    /// graph, identity and helper flag, keeping the selection when
+    /// the selected remote still exists (the snapshot already fell
+    /// back to the default remote when it does not).
+    pub fn apply_snapshot(&mut self, snapshot: OriginSnapshot) {
+        let previous = self.selected_remote.clone();
+        self.remotes = snapshot.remotes;
+        self.selected_remote = snapshot.effective_remote;
+        self.sync = Some(snapshot.sync);
+        self.identity = snapshot.identity;
+        self.has_credential_helper = snapshot.has_credential_helper;
+        if previous != self.selected_remote && self.pending_op.is_none() {
+            // Selection changed underneath us (remote removed or the
+            // repository switched): drop stale form/prompt state.
+            if self.form == OriginForm::Credentials {
+                self.form = OriginForm::None;
+            }
+        }
+    }
+
+    /// The selected remote's stored info, if any.
+    pub fn selected_info(&self) -> Option<&RemoteInfo> {
+        let selected = self.selected_remote.as_ref()?;
+        self.remotes.iter().find(|remote| &remote.name == selected)
+    }
+
+    /// Drop every session credential (repository switch, auth failure,
+    /// explicit clear). The masked password field is cleared by the
+    /// view layer alongside this.
+    pub fn clear_session_credentials(&mut self) {
+        self.session_username = None;
+        self.session_password = None;
+    }
+
+    /// Reset for a new repository: remotes and selection are reloaded
+    /// by the next snapshot, and no credential or pending operation
+    /// may leak across repositories.
+    pub fn reset_for_repo_switch(&mut self) {
+        *self = OriginState::default();
+    }
+}
+
 /// Full application state (Elm-style model).
 #[derive(Debug)]
 pub struct AppState {
@@ -756,8 +895,11 @@ pub struct AppState {
     /// Canonical path of the repository shown in the sidebar as active.
     /// `None` only when the list is empty.
     pub active_repository: Option<PathBuf>,
-    /// Whether the repositories sidebar (right-hand rail) is visible.
-    pub repo_sidebar_open: bool,
+    /// Which right-hand panel is open (repositories rail or Origin).
+    /// A single enum keeps the two panels mutually exclusive.
+    pub right_panel: RightPanel,
+    /// Origin (remotes) panel model.
+    pub origin: OriginState,
     /// Set when a sidebar drag drop lands, so the mouse-up that ends
     /// the drag cannot also trigger the avatar click switch. Cleared
     /// on the next avatar mouse-down (a genuine new click gesture).
@@ -896,7 +1038,8 @@ impl AppState {
             repo_path,
             repositories: Vec::new(),
             active_repository,
-            repo_sidebar_open: false,
+            right_panel: RightPanel::None,
+            origin: OriginState::default(),
             suppress_repo_avatar_click: false,
             repo_error: None,
             repo_info: None,
@@ -947,9 +1090,34 @@ impl AppState {
         }
     }
 
+    /// Whether the repositories sidebar (right-hand rail) is visible.
+    pub fn repo_sidebar_open(&self) -> bool {
+        self.right_panel == RightPanel::Repositories
+    }
+
+    /// Whether the Origin (remotes) panel is visible.
+    pub fn origin_open(&self) -> bool {
+        self.right_panel == RightPanel::Origin
+    }
+
+    /// Open `panel`, or close it when it is already open. Opening one
+    /// panel always closes the other (the enum has no both-open state).
+    pub fn toggle_right_panel(&mut self, panel: RightPanel) {
+        self.right_panel = if self.right_panel == panel {
+            RightPanel::None
+        } else {
+            panel
+        };
+    }
+
     /// Toggle visibility of the repositories sidebar.
     pub fn toggle_repo_sidebar(&mut self) {
-        self.repo_sidebar_open = !self.repo_sidebar_open;
+        self.toggle_right_panel(RightPanel::Repositories);
+    }
+
+    /// Toggle visibility of the Origin panel.
+    pub fn toggle_origin_sidebar(&mut self) {
+        self.toggle_right_panel(RightPanel::Origin);
     }
 
     /// Add a repository to the sidebar list (canonical workdir path,
@@ -1373,6 +1541,10 @@ impl AppState {
         self.stash_editor_open = false;
         self.stash_list_open = false;
         self.stash_list_loading = false;
+        // Escape also abandons an open Origin inline form (including a
+        // credential prompt); session credentials stay untouched.
+        self.origin.form = OriginForm::None;
+        self.origin.pending_op = None;
         self.clear_toast();
     }
 
@@ -1845,10 +2017,57 @@ mod tests {
     #[test]
     fn sidebar_toggle_flips_visibility() {
         let mut state = AppState::new(PathBuf::from("/tmp"));
-        assert!(!state.repo_sidebar_open);
+        assert!(!state.repo_sidebar_open());
         state.toggle_repo_sidebar();
-        assert!(state.repo_sidebar_open);
+        assert!(state.repo_sidebar_open());
         state.toggle_repo_sidebar();
-        assert!(!state.repo_sidebar_open);
+        assert!(!state.repo_sidebar_open());
+    }
+
+    #[test]
+    fn right_panel_is_mutually_exclusive() {
+        use super::RightPanel;
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert_eq!(state.right_panel, RightPanel::None);
+        state.toggle_repo_sidebar();
+        assert_eq!(state.right_panel, RightPanel::Repositories);
+        // Opening Origin replaces Repositories (never both open).
+        state.toggle_origin_sidebar();
+        assert_eq!(state.right_panel, RightPanel::Origin);
+        assert!(!state.repo_sidebar_open());
+        assert!(state.origin_open());
+        // Toggling the open panel closes it.
+        state.toggle_origin_sidebar();
+        assert_eq!(state.right_panel, RightPanel::None);
+        // Direct toggle follows the same rule in the other direction.
+        state.toggle_right_panel(RightPanel::Origin);
+        state.toggle_right_panel(RightPanel::Repositories);
+        assert_eq!(state.right_panel, RightPanel::Repositories);
+        assert!(!state.origin_open());
+    }
+
+    #[test]
+    fn right_panel_round_trips_stored_strings() {
+        use super::RightPanel;
+        for panel in [
+            RightPanel::None,
+            RightPanel::Repositories,
+            RightPanel::Origin,
+        ] {
+            assert_eq!(RightPanel::from_stored_str(panel.as_str()), panel);
+        }
+        assert_eq!(RightPanel::from_stored_str("bogus"), RightPanel::None);
+    }
+
+    #[test]
+    fn origin_reset_clears_session_credentials() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.origin.session_password = Some("secret".to_string());
+        state.origin.session_username = Some("user".to_string());
+        state.origin.selected_remote = Some("origin".to_string());
+        state.origin.reset_for_repo_switch();
+        assert!(state.origin.session_password.is_none());
+        assert!(state.origin.session_username.is_none());
+        assert!(state.origin.selected_remote.is_none());
     }
 }

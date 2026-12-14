@@ -11,12 +11,15 @@ pub mod history_ops;
 pub mod hooks;
 pub mod message;
 pub mod partial;
+pub mod remote;
 pub mod repository;
 pub mod stage;
 pub mod stash;
 pub mod stats;
 pub mod status;
 
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod workflow_tests;
 
@@ -41,6 +44,15 @@ pub use message::{
     split_title_body,
 };
 pub use partial::{LineSelection, stage_lines, stage_selected_lines};
+pub use remote::{
+    CredentialKind, ForcePushPlan, GitIdentity, OriginSnapshot, PullOutcome, PullOutcomeKind,
+    PushOutcome, RemoteCredentialPreference, RemoteInfo, SessionCredential, SyncCommit, SyncGraph,
+    SyncStateKind, add_remote, auth_kind_label, credential_attempt_order, default_remote_name,
+    effective_remote_name, fetch_remote, has_credential_helper, is_auth_required, is_https_url,
+    is_ssh_url, list_remotes, load_identity, origin_snapshot, parse_remote_host_user,
+    prepare_force_push, pull_remote, push_remote, redact_text, redact_url, remove_remote,
+    rename_remote, short_id, sync_graph, update_remote, verify_force_push_guard,
+};
 pub use repository::{
     HeadKind, RepoInfo, RepoStateKind, abort_merge, create_branch_at_head, default_repo_path,
     discard_all_changes, discard_status, discover_repo, load_repo_info,
