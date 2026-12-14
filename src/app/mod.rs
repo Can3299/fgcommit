@@ -176,6 +176,13 @@ struct ChangesScrollDrag {
     start_offset: f32,
 }
 
+/// Drag payload for a sidebar repository avatar: its list index at
+/// drag start. The preview view carries its own drawing data.
+#[derive(Debug, Clone, Copy)]
+struct RepoDragPayload {
+    index: usize,
+}
+
 /// Current spinner glyph for the working indicator.
 fn spinner_glyph(frame: usize) -> char {
     SPINNER_FRAMES
@@ -872,6 +879,23 @@ impl AppView {
         self.activate_repository(canonical, cx);
     }
 
+    /// Sidebar avatar mouse-down: a genuine new click gesture, so any
+    /// pending drag-drop click suppression expires here.
+    fn repository_avatar_pressed(&mut self) {
+        self.state.suppress_repo_avatar_click = false;
+    }
+
+    /// Sidebar drag drop onto the avatar at `to`: reorder the list to
+    /// match, persist the new order, and suppress the click that the
+    /// drag-ending mouse-up would otherwise fire on the avatar.
+    fn repository_dropped(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.state.suppress_repo_avatar_click = true;
+        if self.state.move_repository(from, to) {
+            self.persist_repositories(cx, true);
+        }
+        cx.notify();
+    }
+
     /// Sidebar avatar click: switch to the clicked repository, with
     /// the busy guard and an unsaved-work confirmation shared with the
     /// folder picker flow.
@@ -881,6 +905,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.suppress_repo_avatar_click {
+            // The mouse-up ending a drag drop reached this avatar as a
+            // click; the drop already handled the gesture.
+            self.state.suppress_repo_avatar_click = false;
+            return;
+        }
         if target == self.state.repo_path {
             self.state.active_repository = Some(target);
             cx.notify();
@@ -3844,6 +3874,40 @@ impl Render for ThemePromptView {
     }
 }
 
+/// Floating preview rendered while a sidebar avatar is dragged,
+/// centered on the cursor like the GPUI drag-and-drop example.
+struct RepoDragPreview {
+    initials: String,
+    background: gpui::Rgba,
+    foreground: gpui::Rgba,
+    position: Point<Pixels>,
+}
+
+impl Render for RepoDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let half = px(theme::REPO_AVATAR_SIZE / 2.0);
+        div()
+            .pl(self.position.x - half)
+            .pt(self.position.y - half)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(theme::REPO_AVATAR_SIZE))
+                    .h(px(theme::REPO_AVATAR_SIZE))
+                    .rounded(px(theme::RADIUS_AVATAR))
+                    .bg(self.background)
+                    .border_1()
+                    .border_color(theme::accent())
+                    .text_color(self.foreground)
+                    .text_size(px(theme::TEXT_SIZE_TITLE))
+                    .shadow_md()
+                    .child(self.initials.clone()),
+            )
+    }
+}
+
 /// Native GPUI tooltip content: a small dark pill. Rendered by GPUI's
 /// tooltip machinery (delay, edge flipping/clipping) instead of the
 /// previous hand-tracked absolute layer.
@@ -4656,7 +4720,8 @@ impl AppView {
     /// Right-hand repositories rail: one monogram box per repository
     /// (active entry ringed in the accent color, missing paths dimmed),
     /// with the add button pinned at the bottom. Empty while hidden.
-    /// Left-click switches, right-click offers removal from the list.
+    /// Left-click switches, drag-and-drop reorders, and right-click
+    /// offers removal from the list.
     fn render_repository_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.state.repo_sidebar_open {
             return div().into_any_element();
@@ -4689,6 +4754,10 @@ impl AppView {
             };
             let click_target = repo.clone();
             let remove_target = repo.clone();
+            let initials = crate::app::state::repository_initials(repo);
+            let drag_payload = RepoDragPayload { index };
+            let preview_initials = initials.clone();
+            let hover_background = theme::repo_avatar_hover_color(background);
             let avatar = div()
                 .id(("repo-avatar", index))
                 .flex()
@@ -4706,13 +4775,37 @@ impl AppView {
                 })
                 .text_color(foreground)
                 .text_size(px(theme::TEXT_SIZE_TITLE))
-                .child(crate::app::state::repository_initials(repo))
+                .cursor_move()
+                .child(initials)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    entity_handler(entity.clone(), move |view, _event, _window, _cx| {
+                        view.repository_avatar_pressed();
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Right,
                     entity_handler(entity.clone(), move |view, _event, window, cx| {
                         view.remove_repository_requested(remove_target.clone(), window, cx);
                     }),
-                );
+                )
+                .on_drag(drag_payload, move |_payload, position, _window, cx| {
+                    cx.new(|_| RepoDragPreview {
+                        initials: preview_initials.clone(),
+                        background,
+                        foreground,
+                        position,
+                    })
+                })
+                .drag_over::<RepoDragPayload>(move |style, _payload, _window, _cx| {
+                    style.bg(hover_background).border_color(theme::accent())
+                })
+                .on_drop(entity_handler(
+                    entity.clone(),
+                    move |view, payload: &RepoDragPayload, _window, cx| {
+                        view.repository_dropped(payload.index, index, cx);
+                    },
+                ));
             let avatar = finish_button(
                 avatar,
                 false,

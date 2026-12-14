@@ -758,6 +758,10 @@ pub struct AppState {
     pub active_repository: Option<PathBuf>,
     /// Whether the repositories sidebar (right-hand rail) is visible.
     pub repo_sidebar_open: bool,
+    /// Set when a sidebar drag drop lands, so the mouse-up that ends
+    /// the drag cannot also trigger the avatar click switch. Cleared
+    /// on the next avatar mouse-down (a genuine new click gesture).
+    pub suppress_repo_avatar_click: bool,
     /// Last repository load failure (not a repo, bare repo, unreadable).
     /// Shown as an empty state instead of repeated error toasts; cleared
     /// by the next successful status load.
@@ -893,6 +897,7 @@ impl AppState {
             repositories: Vec::new(),
             active_repository,
             repo_sidebar_open: false,
+            suppress_repo_avatar_click: false,
             repo_error: None,
             repo_info: None,
             diff_mode: DiffMode::Combined,
@@ -983,6 +988,22 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// Move the repository at `from` so it lands at original index
+    /// `to` (sidebar drag-and-drop). Removing first and then inserting
+    /// at the target's original index puts the dragged entry just past
+    /// the target when dragging down, and just before it when dragging
+    /// up, so adjacent items swap either way. Returns false (no-op)
+    /// for identity and out-of-range moves.
+    pub fn move_repository(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.repositories.len() || to >= self.repositories.len() {
+            return false;
+        }
+        let repo = self.repositories.remove(from);
+        let insert_at = to.min(self.repositories.len());
+        self.repositories.insert(insert_at, repo);
+        true
     }
 
     /// Whether switching to another repository would discard unsaved
@@ -1773,6 +1794,35 @@ mod tests {
         assert_eq!(state.remove_repository(Path::new("/c")), None);
         assert_eq!(state.active_repository, None);
         assert!(state.repositories.is_empty());
+    }
+
+    #[test]
+    fn move_repository_reorders_down_up_and_adjacent() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        for name in ["a", "b", "c", "d"] {
+            state.add_repository(PathBuf::from(format!("/{name}")));
+        }
+        let names = |state: &AppState| {
+            state
+                .repositories
+                .iter()
+                .map(|repo| repo.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        // Dragging down lands just past the drop target.
+        assert!(state.move_repository(0, 2));
+        assert_eq!(names(&state), vec!["/b", "/c", "/a", "/d"]);
+        // Dragging up lands just before the drop target.
+        assert!(state.move_repository(3, 1));
+        assert_eq!(names(&state), vec!["/b", "/d", "/c", "/a"]);
+        // Adjacent items swap in either direction.
+        assert!(state.move_repository(1, 2));
+        assert_eq!(names(&state), vec!["/b", "/c", "/d", "/a"]);
+        // Identity and out-of-range moves are no-ops.
+        assert!(!state.move_repository(1, 1));
+        assert!(!state.move_repository(9, 0));
+        assert!(!state.move_repository(0, 9));
+        assert_eq!(names(&state), vec!["/b", "/c", "/d", "/a"]);
     }
 
     #[test]

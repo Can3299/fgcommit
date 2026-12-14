@@ -29,9 +29,10 @@ when the working directory is not inside one. Use **Open repo...** to
 add a repository to the sidebar and open it, or click the panel icon to
 the right of **Open repo...** to reveal the repositories sidebar on the
 right edge of the window. The sidebar lists every added repository as a
-monogram box (the project initials); click a box to switch, use the
-**+** button at the bottom to add another repository, and right-click a
-box to remove it from the list (its files on disk are never changed).
+monogram box (the project initials); click a box to switch, drag a box
+onto another to reorder the list, use the **+** button at the bottom to
+add another repository, and right-click a box to remove it from the
+list (its files on disk are never changed).
 The list, the active repository, and the sidebar visibility persist in
 `repositories.json` under your config directory
 (`$XDG_CONFIG_HOME/fgcommit/`, or `~/.config/fgcommit/`), so repositories
