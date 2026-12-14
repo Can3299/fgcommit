@@ -365,6 +365,12 @@ pub const CHANGES_ROW_GAP: f32 = 4.0;
 /// Scroll viewport height showing exactly `CHANGES_VISIBLE_ROWS` rows.
 pub const CHANGES_MAX_HEIGHT: f32 = CHANGES_VISIBLE_ROWS as f32 * CHANGES_ROW_HEIGHT
     + (CHANGES_VISIBLE_ROWS - 1) as f32 * CHANGES_ROW_GAP;
+/// Width of the Changes statistics hover card.
+pub const CHANGES_STATS_CARD_WIDTH: f32 = 220.0;
+/// Height reserved for the Changes statistics card when clamping its
+/// anchored position to the window (the tallest state is the full
+/// statistics list plus the truncation note).
+pub const CHANGES_STATS_CARD_HEIGHT: f32 = 160.0;
 /// Width of the Changes-list scrollbar gutter (track and thumb).
 pub const SCROLLBAR_WIDTH: f32 = 8.0;
 /// Minimum scrollbar thumb height, so the thumb stays grabbable for

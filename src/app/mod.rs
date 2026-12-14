@@ -146,20 +146,38 @@ fn should_close_menu(timer_seq: u64, current_seq: u64, hovered: bool) -> bool {
     timer_seq == current_seq && !hovered
 }
 
-/// Clamp a cursor position to a menu offset that stays on screen.
+/// Clamp a cursor position to a card offset that stays on screen.
 ///
 /// Keeps a small margin from the top-left corner and leaves room for
-/// the menu card at the right/bottom edges (master `menu_offset`,
-/// generalized from the fixed 1280x800 default to the live window size).
-fn menu_offset(position: Point<Pixels>, window_size: Size<Pixels>) -> (f32, f32) {
-    const MENU_WIDTH: f32 = 300.0;
-    const MENU_HEIGHT: f32 = 360.0;
+/// a card of the given size at the right/bottom edges.
+fn clamped_card_offset(
+    position: Point<Pixels>,
+    window_size: Size<Pixels>,
+    card_width: f32,
+    card_height: f32,
+) -> (f32, f32) {
     const MARGIN: f32 = 8.0;
-    let max_x = (f32::from(window_size.width) - MENU_WIDTH).max(MARGIN);
-    let max_y = (f32::from(window_size.height) - MENU_HEIGHT).max(MARGIN);
+    let max_x = (f32::from(window_size.width) - card_width).max(MARGIN);
+    let max_y = (f32::from(window_size.height) - card_height).max(MARGIN);
     let x = (f32::from(position.x) + 4.0).max(MARGIN).min(max_x);
     let y = (f32::from(position.y) + 4.0).max(MARGIN).min(max_y);
     (x, y)
+}
+
+/// Offset for the history context menu (master `menu_offset`,
+/// generalized from the fixed 1280x800 default to the live window size).
+fn menu_offset(position: Point<Pixels>, window_size: Size<Pixels>) -> (f32, f32) {
+    clamped_card_offset(position, window_size, 300.0, 360.0)
+}
+
+/// Offset for the Changes statistics card.
+fn stats_offset(position: Point<Pixels>, window_size: Size<Pixels>) -> (f32, f32) {
+    clamped_card_offset(
+        position,
+        window_size,
+        theme::CHANGES_STATS_CARD_WIDTH,
+        theme::CHANGES_STATS_CARD_HEIGHT,
+    )
 }
 
 /// A history context-menu action to run on the background executor.
@@ -285,8 +303,6 @@ pub struct AppView {
     /// Focus handle of the root container, so Escape reaches the
     /// overlay-close action from any focused descendant.
     root_focus: FocusHandle,
-    /// Whether the Changes statistics card is expanded.
-    stats_open: bool,
     /// Per-row inline editors keyed by (tab path, row key). Entities
     /// persist across re-renders so caret/focus/selection survive;
     /// `DiffTab::row_contents` mirrors their text into the model.
@@ -375,7 +391,6 @@ impl AppView {
             stash_message_input,
             branch_name_input,
             root_focus: cx.focus_handle(),
-            stats_open: false,
             row_editors: HashMap::new(),
             pending_focus: None,
             _poll_task: None,
@@ -691,6 +706,11 @@ impl AppView {
                         }
                         if files != view.state.files {
                             view.state.invalidate_changes_stats();
+                            // A visible statistics card stays fresh instead
+                            // of falling back to its loading placeholder.
+                            if view.state.changes_stats_visible {
+                                view.load_stats(cx);
+                            }
                         }
                         view.state.files = files;
                         view.state.prune_cache();
@@ -1348,10 +1368,87 @@ impl AppView {
 
     // -- Statistics ------------------------------------------------------------
 
-    fn toggle_stats(&mut self, cx: &mut Context<Self>) {
-        self.stats_open = !self.stats_open;
-        if self.stats_open && !self.state.changes_stats_loading {
-            self.load_stats(cx);
+    /// Hover enter/leave on the Changes `i` button. Entering starts the
+    /// delayed open (same `TOOLTIP_DELAY` as the native tooltips);
+    /// leaving closes at once unless the card is pinned or the cursor
+    /// moved onto the card.
+    fn stats_button_hover_changed(
+        &mut self,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            let seq = self
+                .state
+                .hover_changes_stats_button(window.mouse_position());
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(TOOLTIP_DELAY).await;
+                match view.update(cx, |view, cx| {
+                    if seq == view.state.changes_stats_hover_seq
+                        && view.state.changes_stats_button_hovered
+                        && !view.state.changes_stats_visible
+                        && let Some(anchor) = view.state.changes_stats_anchor
+                    {
+                        view.state.show_changes_stats(anchor);
+                        if !view.state.changes_stats_loading {
+                            view.load_stats(cx);
+                        }
+                        cx.notify();
+                    }
+                }) {
+                    Ok(()) => {}
+                    Err(err) => log::error!("view gone while opening statistics card: {err:#}"),
+                }
+            })
+            .detach();
+        } else {
+            self.state.unhover_changes_stats_button();
+            self.close_changes_stats_if_unhovered(cx);
+        }
+    }
+
+    /// Track the cursor over the `i` button so the card anchors where
+    /// the hover delay elapsed (ignored once the card is visible).
+    fn stats_button_mouse_moved(&mut self, ev: &MouseMoveEvent) {
+        self.state.move_changes_stats_anchor(ev.position);
+    }
+
+    /// Hover enter/leave on the statistics card itself: entering keeps
+    /// a hover-opened card alive while it is being read.
+    fn stats_card_hover_changed(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.state.hover_changes_stats_card();
+        } else {
+            self.state.unhover_changes_stats_card();
+            self.close_changes_stats_if_unhovered(cx);
+        }
+    }
+
+    /// Close a hover-opened statistics card immediately once neither
+    /// the button nor the card is hovered. Pinned cards stay open.
+    fn close_changes_stats_if_unhovered(&mut self, cx: &mut Context<Self>) {
+        if self.state.changes_stats_visible
+            && !self.state.changes_stats_pinned
+            && !self.state.changes_stats_hovered()
+        {
+            self.state.expire_changes_stats();
+            cx.notify();
+        }
+    }
+
+    /// Click on the `i` button: pin the card open immediately (it then
+    /// survives the hover ending) or, when already pinned, close it
+    /// outright even though the button is hovered.
+    fn stats_button_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.changes_stats_pinned {
+            self.state.unpin_changes_stats();
+        } else {
+            let was_visible = self.state.changes_stats_visible;
+            self.state.pin_changes_stats(window.mouse_position());
+            if !was_visible && !self.state.changes_stats_loading {
+                self.load_stats(cx);
+            }
         }
         cx.notify();
     }
@@ -1484,7 +1581,7 @@ impl AppView {
                                 state.force_tab_refresh = false;
                                 state.invalidate_changes_stats();
                                 state.changes_stats_loading = false;
-                                view.stats_open = false;
+                                state.hide_changes_stats();
                                 cx.notify();
                                 view.refresh_status(cx, true);
                                 view.load_history(cx, false);
@@ -4513,7 +4610,8 @@ impl AppView {
             .into_any_element()
     }
 
-    fn render_stats_card(&self) -> AnyElement {
+    fn render_stats_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity();
         let primary = theme::text_primary();
         let mut rows: Vec<AnyElement> = Vec::new();
         match (
@@ -4584,7 +4682,7 @@ impl AppView {
                 div()
                     .text_size(px(theme::TEXT_SIZE_BUTTON))
                     .text_color(theme::text_muted())
-                    .child("Click i to calculate change statistics.")
+                    .child("Calculating…")
                     .into_any_element(),
             ),
         }
@@ -4592,12 +4690,18 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_1()
-            .w(px(220.))
+            .w(px(theme::CHANGES_STATS_CARD_WIDTH))
             .p_2()
             .rounded(px(theme::RADIUS_INPUT))
             .bg(theme::tooltip_background())
             .border_1()
             .border_color(theme::border_color())
+            .on_mouse_move(entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.stats_card_hover_changed(true, cx);
+            }))
+            .on_mouse_exit(entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.stats_card_hover_changed(false, cx);
+            }))
             .children(rows)
             .into_any_element()
     }
@@ -4622,6 +4726,12 @@ impl AppView {
             .child(finish_button(
                 div()
                     .id("changes-info")
+                    .on_hover(entity_handler(entity.clone(), |view, hovered, w, cx| {
+                        view.stats_button_hover_changed(*hovered, w, cx);
+                    }))
+                    .on_mouse_move(entity_handler(entity.clone(), |view, ev, _w, _cx| {
+                        view.stats_button_mouse_moved(ev);
+                    }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -4637,8 +4747,8 @@ impl AppView {
                 false,
                 theme::soft_button_color(true, false, false),
                 theme::soft_button_color(false, true, false),
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.toggle_stats(cx);
+                entity_handler(entity.clone(), |view, _ev, w, cx| {
+                    view.stats_button_clicked(w, cx);
                 }),
             ))
             .child(div().flex_1())
@@ -4676,11 +4786,7 @@ impl AppView {
 
         let mut column = div().flex().flex_col().gap_1().w_full().child(header);
 
-        if self.stats_open {
-            column = column.child(self.render_stats_card());
-        }
-
-        if files_empty && !self.stats_open {
+        if files_empty {
             column = column.child(
                 div()
                     .p_3()
@@ -6300,6 +6406,30 @@ impl AppView {
     // the header (Milestone 1); the rest render here as absolute
     // layers inside the relative root.
 
+    /// Changes statistics card as a separate overlay layer, anchored
+    /// at the cursor position where the `i` button hover (or click)
+    /// opened it and clamped to the window. Unlike the inline card it
+    /// replaced, it never shifts the layout.
+    fn render_changes_stats_overlay(
+        &self,
+        cx: &mut Context<Self>,
+        window_size: Size<Pixels>,
+    ) -> AnyElement {
+        if !self.state.changes_stats_visible {
+            return div().into_any_element();
+        }
+        let Some(anchor) = self.state.changes_stats_anchor else {
+            return div().into_any_element();
+        };
+        let (offset_x, offset_y) = stats_offset(anchor, window_size);
+        div()
+            .absolute()
+            .left(px(offset_x))
+            .top(px(offset_y))
+            .child(self.render_stats_card(cx))
+            .into_any_element()
+    }
+
     fn render_context_menu_overlay(
         &self,
         cx: &mut Context<Self>,
@@ -7031,6 +7161,7 @@ impl Render for AppView {
                     .child(right_pane),
             )
             .child(toast_element)
+            .child(self.render_changes_stats_overlay(cx, window_size))
             .child(self.render_context_menu_overlay(cx, window_size))
             .child(self.render_stash_editor_overlay(cx))
             .child(self.render_stash_list_overlay(cx))
@@ -7156,6 +7287,7 @@ mod tests {
     use super::{
         EmbeddedAssets, SPINNER_FRAMES, changes_content_height, changes_scrollbar_geometry,
         menu_offset, open_tab_refresh_paths, repo_folder_name, should_close_menu, spinner_glyph,
+        stats_offset,
     };
     use crate::app::state::{AppState, DiffTab};
     use std::path::PathBuf;
@@ -7352,6 +7484,17 @@ mod tests {
     }
 
     #[test]
+    fn stats_offset_clamps_card_to_window() {
+        let window = gpui::size(gpui::px(1280.), gpui::px(800.));
+        let (x, y) = stats_offset(gpui::Point::new(gpui::px(100.), gpui::px(90.)), window);
+        assert!((x - 104.0).abs() < f32::EPSILON);
+        assert!((y - 94.0).abs() < f32::EPSILON);
+        let (x, y) = stats_offset(gpui::Point::new(gpui::px(5000.), gpui::px(5000.)), window);
+        assert!(x <= 1280.0 - crate::theme::CHANGES_STATS_CARD_WIDTH);
+        assert!(y <= 800.0 - crate::theme::CHANGES_STATS_CARD_HEIGHT);
+    }
+
+    #[test]
     fn stash_editor_opens_closes_and_tracks_input() {
         let mut state = AppState::new(PathBuf::from("/tmp"));
         state.open_stash_editor();
@@ -7418,5 +7561,80 @@ mod tests {
         ));
         state.expire_history_menu();
         assert!(state.history_context_menu.is_none());
+    }
+
+    #[test]
+    fn changes_stats_hover_anchor_and_pin_flow() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let pos = gpui::Point::new(gpui::px(30.), gpui::px(40.));
+        // Hovering the button records the anchor but does not open yet;
+        // the delayed-open timer shows the card at that anchor.
+        let open_seq = state.hover_changes_stats_button(pos);
+        assert!(state.changes_stats_button_hovered);
+        assert!(!state.changes_stats_visible);
+        assert_eq!(state.changes_stats_anchor, Some(pos));
+        assert_eq!(open_seq, state.changes_stats_hover_seq);
+        state.move_changes_stats_anchor(gpui::Point::new(gpui::px(35.), gpui::px(45.)));
+        state.show_changes_stats(state.changes_stats_anchor.expect("anchor recorded"));
+        assert!(state.changes_stats_visible);
+        // Once visible the anchor is fixed: moves no longer follow.
+        state.move_changes_stats_anchor(gpui::Point::new(gpui::px(90.), gpui::px(90.)));
+        assert_eq!(
+            state.changes_stats_anchor,
+            Some(gpui::Point::new(gpui::px(35.), gpui::px(45.)))
+        );
+        // Leaving the button does not close a card the cursor moved onto.
+        state.hover_changes_stats_card();
+        let close_seq = state.unhover_changes_stats_button();
+        assert!(state.changes_stats_hovered());
+        assert!(!should_close_menu(
+            close_seq,
+            state.changes_stats_hover_seq,
+            state.changes_stats_hovered()
+        ));
+        // Clicking pins the card: it survives hover expiry...
+        state.pin_changes_stats(pos);
+        assert!(state.changes_stats_pinned);
+        state.unhover_changes_stats_card();
+        state.expire_changes_stats();
+        assert!(state.changes_stats_visible);
+        // ...until unpinned with nothing hovered.
+        state.unpin_changes_stats();
+        assert!(!state.changes_stats_pinned);
+        assert!(!state.changes_stats_visible);
+        // Escape hides a pinned card too.
+        state.pin_changes_stats(pos);
+        state.close_overlays_escape();
+        assert!(!state.changes_stats_visible);
+        assert!(!state.changes_stats_pinned);
+    }
+
+    #[test]
+    fn changes_stats_unpin_while_hovered_closes_card() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        let pos = gpui::Point::new(gpui::px(30.), gpui::px(40.));
+        state.hover_changes_stats_button(pos);
+        state.pin_changes_stats(pos);
+        assert!(state.changes_stats_visible);
+        // The second click closes the card even though the cursor is
+        // still over the button...
+        state.unpin_changes_stats();
+        assert!(!state.changes_stats_pinned);
+        assert!(!state.changes_stats_visible);
+        assert!(state.changes_stats_button_hovered);
+        // ...and it only reopens on a fresh hover enter after leaving.
+        state.unhover_changes_stats_button();
+        state.hover_changes_stats_button(pos);
+        state.show_changes_stats(pos);
+        assert!(state.changes_stats_visible);
+        state.unhover_changes_stats_button();
+        let seq = state.changes_stats_hover_seq;
+        assert!(should_close_menu(
+            seq,
+            state.changes_stats_hover_seq,
+            state.changes_stats_hovered()
+        ));
+        state.expire_changes_stats();
+        assert!(!state.changes_stats_visible);
     }
 }

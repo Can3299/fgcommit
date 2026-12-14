@@ -746,6 +746,24 @@ pub struct AppState {
     pub changes_stats_loading: bool,
     /// Last statistics failure, shown in the tooltip until the next hover.
     pub changes_stats_error: Option<String>,
+    /// Cursor position the Changes statistics card is anchored to: the
+    /// last position seen over the `i` button before the card opened.
+    /// `None` until the button is hovered or clicked.
+    pub changes_stats_anchor: Option<Point<Pixels>>,
+    /// Whether the Changes statistics card overlay is visible.
+    pub changes_stats_visible: bool,
+    /// Whether the visible statistics card is pinned by a click on the
+    /// `i` button. A pinned card stays open after the hover ends; a
+    /// second click closes it outright.
+    pub changes_stats_pinned: bool,
+    /// Whether the cursor currently hovers the `i` button.
+    pub changes_stats_button_hovered: bool,
+    /// Whether the cursor currently hovers the statistics card itself.
+    pub changes_stats_card_hovered: bool,
+    /// Sequence counter for delayed statistics-card open/close timers.
+    /// Every hover enter/leave and pin change bumps it so stale timers
+    /// cannot open or close the card.
+    pub changes_stats_hover_seq: u64,
     /// Whether the stash message editor (opened via the `>` button next to
     /// `Stash changes`) is visible.
     pub stash_editor_open: bool,
@@ -801,6 +819,12 @@ impl AppState {
             changes_stats: None,
             changes_stats_loading: false,
             changes_stats_error: None,
+            changes_stats_anchor: None,
+            changes_stats_visible: false,
+            changes_stats_pinned: false,
+            changes_stats_button_hovered: false,
+            changes_stats_card_hovered: false,
+            changes_stats_hover_seq: 0,
             stash_editor_open: false,
             stash_message: String::new(),
             stash_include_untracked: true,
@@ -965,6 +989,103 @@ impl AppState {
         self.changes_stats_error = None;
     }
 
+    /// Whether the cursor hovers the `i` button or the statistics card.
+    pub fn changes_stats_hovered(&self) -> bool {
+        self.changes_stats_button_hovered || self.changes_stats_card_hovered
+    }
+
+    /// Mark the `i` button hovered at `position`; returns the hover
+    /// sequence for the delayed-open timer. While the card is hidden the
+    /// position becomes its anchor; an already visible card stays put.
+    pub fn hover_changes_stats_button(&mut self, position: Point<Pixels>) -> u64 {
+        self.changes_stats_button_hovered = true;
+        if !self.changes_stats_visible {
+            self.changes_stats_anchor = Some(position);
+        }
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+        self.changes_stats_hover_seq
+    }
+
+    /// Track the cursor over the `i` button before the card opens, so
+    /// the card anchors where the hover delay elapsed. Ignored while
+    /// visible (the card is anchored, it does not follow the cursor).
+    pub fn move_changes_stats_anchor(&mut self, position: Point<Pixels>) {
+        if !self.changes_stats_visible {
+            self.changes_stats_anchor = Some(position);
+        }
+    }
+
+    /// Mark the `i` button unhovered; returns the hover sequence for
+    /// the delayed-close timer.
+    pub fn unhover_changes_stats_button(&mut self) -> u64 {
+        self.changes_stats_button_hovered = false;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+        self.changes_stats_hover_seq
+    }
+
+    /// Mark the statistics card hovered, cancelling pending timers.
+    pub fn hover_changes_stats_card(&mut self) -> u64 {
+        self.changes_stats_card_hovered = true;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+        self.changes_stats_hover_seq
+    }
+
+    /// Mark the statistics card unhovered; returns the hover sequence
+    /// for the delayed-close timer.
+    pub fn unhover_changes_stats_card(&mut self) -> u64 {
+        self.changes_stats_card_hovered = false;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+        self.changes_stats_hover_seq
+    }
+
+    /// Show the statistics card anchored at `position` (hover-open).
+    pub fn show_changes_stats(&mut self, position: Point<Pixels>) {
+        self.changes_stats_anchor = Some(position);
+        self.changes_stats_visible = true;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+    }
+
+    /// Pin the statistics card open by a click on the `i` button. An
+    /// already visible card keeps its hover anchor.
+    pub fn pin_changes_stats(&mut self, position: Point<Pixels>) {
+        if !self.changes_stats_visible {
+            self.changes_stats_anchor = Some(position);
+        }
+        self.changes_stats_visible = true;
+        self.changes_stats_pinned = true;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+    }
+
+    /// Remove the click pin and hide the card at once, even while the
+    /// button is hovered (the second click toggles it closed). Hover
+    /// opening only retriggers on a fresh hover enter, so the card
+    /// stays closed until the cursor leaves and re-enters the button.
+    pub fn unpin_changes_stats(&mut self) {
+        self.changes_stats_pinned = false;
+        self.changes_stats_visible = false;
+        self.changes_stats_card_hovered = false;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+    }
+
+    /// Hide the statistics card when the hover ends. A pinned or
+    /// still-hovered card is left untouched.
+    pub fn expire_changes_stats(&mut self) {
+        if !self.changes_stats_pinned && !self.changes_stats_hovered() {
+            self.changes_stats_visible = false;
+            self.changes_stats_pinned = false;
+        }
+    }
+
+    /// Hide the statistics card and reset its hover/pin state (Escape,
+    /// repository switch).
+    pub fn hide_changes_stats(&mut self) {
+        self.changes_stats_visible = false;
+        self.changes_stats_pinned = false;
+        self.changes_stats_button_hovered = false;
+        self.changes_stats_card_hovered = false;
+        self.changes_stats_hover_seq = self.changes_stats_hover_seq.wrapping_add(1);
+    }
+
     /// Remove tabs whose files vanished from the change list.
     pub fn prune_tabs(&mut self) {
         self.tabs
@@ -1063,6 +1184,7 @@ impl AppState {
     /// `HistoryContextMenuClosed`): menu, stash editor and list, plus
     /// the pending reset, branch name and toast.
     pub fn close_overlays_escape(&mut self) {
+        self.hide_changes_stats();
         self.history_context_menu = None;
         self.menu_hovered = false;
         self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
