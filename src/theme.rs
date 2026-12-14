@@ -7,9 +7,10 @@
 //! need to stay distinguishable. Radii stay small and mostly flat;
 //! spacing and text sizes are unchanged layout constants.
 
-use crate::app::state::ToastKind;
+use crate::app::state::{ToastKind, repository_color_index};
 use crate::git::FileChangeKind;
 use gpui::Rgba;
+use std::path::Path;
 
 /// Build a color from float channels in `0.0..=1.0`.
 const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Rgba {
@@ -155,6 +156,51 @@ pub fn status_tint(kind: FileChangeKind) -> Rgba {
         FileChangeKind::Conflicted => rgba(0.95, 0.45, 0.35, 0.16),
         FileChangeKind::Submodule => rgba(0.55, 0.65, 0.95, 0.14),
     }
+}
+
+/// Sidebar surface for the right-hand repositories rail: the divider
+/// and dark canvas tone separate it from the diff pane beside it.
+pub fn repo_sidebar_background() -> Rgba {
+    background()
+}
+
+/// (background, text) colors for a repository avatar box, chosen by a
+/// stable hash of the canonical path so a repository keeps its color
+/// across runs and list reordering. Backgrounds are light tints with
+/// the dark canvas tone as text, matching the accent button pairing.
+pub fn repo_avatar_colors(path: &Path) -> (Rgba, Rgba) {
+    const PALETTE: &[(f32, f32, f32)] = &[
+        (0.616, 0.737, 0.980), // accent blue
+        (0.420, 0.820, 0.550), // green
+        (0.920, 0.750, 0.360), // amber
+        (0.950, 0.580, 0.600), // rose
+        (0.720, 0.620, 0.900), // violet
+        (0.450, 0.680, 0.880), // sky
+        (0.950, 0.450, 0.350), // coral
+        (0.580, 0.780, 0.620), // mint
+    ];
+    let (r, g, b) = PALETTE[repository_color_index(path) % PALETTE.len()];
+    (rgb(r, g, b), background())
+}
+
+/// Lightened avatar background for the hover state.
+pub fn repo_avatar_hover_color(background: Rgba) -> Rgba {
+    rgba(
+        (background.r * 1.12 + 0.04).min(1.0),
+        (background.g * 1.12 + 0.04).min(1.0),
+        (background.b * 1.12 + 0.04).min(1.0),
+        background.a,
+    )
+}
+
+/// Darkened avatar background for the pressed state.
+pub fn repo_avatar_pressed_color(background: Rgba) -> Rgba {
+    rgba(
+        (background.r * 0.82).max(0.0),
+        (background.g * 0.82).max(0.0),
+        (background.b * 0.82).max(0.0),
+        background.a,
+    )
 }
 
 /// Background for an added diff line (tuned for the dark canvas).
@@ -321,6 +367,8 @@ pub const RADIUS_BADGE: f32 = 6.0;
 pub const RADIUS_ICON_BUTTON: f32 = 4.0;
 /// Corner radius of diff rows.
 pub const RADIUS_DIFF_ROW: f32 = 3.0;
+/// Corner radius of repository avatar boxes in the sidebar rail.
+pub const RADIUS_AVATAR: f32 = 8.0;
 
 // The spacing scale below mirrors GPUI's built-in spacing helpers
 // (gap_1/p_2/p_3...) that current views use; the tokens stay as the
@@ -383,6 +431,10 @@ pub const HEADER_BUTTON_ICON_SIZE: f32 = 16.0;
 
 /// Width of the left-hand pane (file list + commit panel).
 pub const PANE_WIDTH: f32 = 400.0;
+/// Width of the right-hand repositories rail.
+pub const REPO_SIDEBAR_WIDTH: f32 = 64.0;
+/// Side length of one repository avatar box in the rail.
+pub const REPO_AVATAR_SIZE: f32 = 40.0;
 
 /// Section-label text size (for example `CHANGES`, `COMMIT ACTIONS`).
 pub const TEXT_SIZE_SECTION: f32 = 10.0;

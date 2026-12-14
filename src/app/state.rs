@@ -649,11 +649,115 @@ pub struct Toast {
     pub seq: u64,
 }
 
+/// Folder name of a repository path, lossily decoded. Falls back to the
+/// whole path display for roots and other nameless paths.
+fn repository_folder_name(path: &Path) -> String {
+    match path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => name,
+        None => path.display().to_string(),
+    }
+}
+
+/// Split a folder name into word segments on non-alphanumeric
+/// boundaries and camelCase transitions (`FGCommit` -> `FG`, `Commit`;
+/// `my-project` -> `my`, `project`).
+fn repository_word_segments(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() && ch.is_uppercase() {
+            let prev = chars[index - 1];
+            let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+            let boundary = (prev.is_lowercase() || prev.is_numeric())
+                || (prev.is_uppercase() && next_is_lower);
+            if boundary {
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(*ch);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+/// First alphabetic character of a segment, uppercased (first char of
+/// the full uppercase mapping, so expansions stay a single letter).
+fn segment_initial(segment: &str) -> Option<char> {
+    segment
+        .chars()
+        .find(|ch| ch.is_alphabetic())
+        .and_then(|ch| ch.to_uppercase().next())
+}
+
+/// Short capital-letter monogram shown in a sidebar repository box:
+/// the initials of the first two word segments of the folder name
+/// (`my-project` -> `MP`, `FGCommit` -> `FC`). A single word keeps its
+/// first two letters (`fgcommit` -> `FG`). Names without letters fall
+/// back to `"?"`.
+pub fn repository_initials(path: &Path) -> String {
+    let name = repository_folder_name(path);
+    let initials: Vec<char> = repository_word_segments(&name)
+        .iter()
+        .filter_map(|segment| segment_initial(segment))
+        .take(2)
+        .collect();
+    if initials.len() >= 2 {
+        return initials.into_iter().collect();
+    }
+    let letters: String = name
+        .chars()
+        .filter(|ch| ch.is_alphabetic())
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect();
+    if letters.is_empty() {
+        "?".to_string()
+    } else {
+        letters
+    }
+}
+
+/// Stable index for avatar coloring: FNV-1a over the lossy path text,
+/// so a repository keeps its color across runs, reordering, and
+/// removals of other repositories. The caller reduces it modulo its
+/// palette size.
+pub fn repository_color_index(path: &Path) -> usize {
+    let text = path.to_string_lossy();
+    let mut hash: u32 = 0x811c9dc5;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash as usize
+}
+
 /// Full application state (Elm-style model).
 #[derive(Debug)]
 pub struct AppState {
     /// Absolute path of the repository workdir.
     pub repo_path: PathBuf,
+    /// All repositories known to the multi-repository sidebar, in
+    /// display order (canonical workdir paths). Persisted across runs;
+    /// only the active repository is polled.
+    pub repositories: Vec<PathBuf>,
+    /// Canonical path of the repository shown in the sidebar as active.
+    /// `None` only when the list is empty.
+    pub active_repository: Option<PathBuf>,
+    /// Whether the repositories sidebar (right-hand rail) is visible.
+    pub repo_sidebar_open: bool,
     /// Last repository load failure (not a repo, bare repo, unreadable).
     /// Shown as an empty state instead of repeated error toasts; cleared
     /// by the next successful status load.
@@ -783,8 +887,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(repo_path: PathBuf) -> Self {
+        let active_repository = Some(repo_path.clone());
         Self {
             repo_path,
+            repositories: Vec::new(),
+            active_repository,
+            repo_sidebar_open: false,
             repo_error: None,
             repo_info: None,
             diff_mode: DiffMode::Combined,
@@ -832,6 +940,58 @@ impl AppState {
             stash_list_loading: false,
             stash_list: Vec::new(),
         }
+    }
+
+    /// Toggle visibility of the repositories sidebar.
+    pub fn toggle_repo_sidebar(&mut self) {
+        self.repo_sidebar_open = !self.repo_sidebar_open;
+    }
+
+    /// Add a repository to the sidebar list (canonical workdir path,
+    /// already deduplication-checked by the caller via this method).
+    /// Returns true when the entry is new. Adding also marks the
+    /// repository active in the list model; the view layer performs
+    /// the session switch itself.
+    pub fn add_repository(&mut self, repo_path: PathBuf) -> bool {
+        let is_new = !self.repositories.contains(&repo_path);
+        if is_new {
+            self.repositories.push(repo_path.clone());
+        }
+        self.active_repository = Some(repo_path);
+        is_new
+    }
+
+    /// Remove a repository from the sidebar list. Files on disk are
+    /// never touched. When the removed repository was active, the
+    /// entry taking its place (else the previous entry, else `None`)
+    /// becomes active and is returned so the view can switch to it;
+    /// otherwise returns `None`.
+    pub fn remove_repository(&mut self, repo_path: &Path) -> Option<PathBuf> {
+        let index = self
+            .repositories
+            .iter()
+            .position(|repo| repo == repo_path)?;
+        self.repositories.remove(index);
+        if self.active_repository.as_deref() == Some(repo_path) {
+            let fallback = self
+                .repositories
+                .get(index)
+                .or_else(|| self.repositories.last())
+                .cloned();
+            self.active_repository = fallback.clone();
+            fallback
+        } else {
+            None
+        }
+    }
+
+    /// Whether switching to another repository would discard unsaved
+    /// work: a dirty inline diff tab or a typed commit draft. Staged
+    /// changes live in the repository index and are never affected.
+    pub fn has_unsaved_work(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.is_dirty())
+            || !self.commit_title.trim().is_empty()
+            || !self.commit_body.trim().is_empty()
     }
 
     /// Show a toast and return its sequence number for the expiry timer.
@@ -1219,9 +1379,12 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, DiffTab, HistoricCommitView, RowKey, ToastKind};
+    use super::{
+        AppState, DiffTab, HistoricCommitView, RowKey, ToastKind, repository_color_index,
+        repository_initials,
+    };
     use crate::git::{CommitDetails, CommitSummary};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn tab_with_lines(count: usize) -> DiffTab {
         let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
@@ -1546,5 +1709,96 @@ mod tests {
         tab.set_row_text(RowKey::Base(0), "x");
         assert!(tab.split_row_at(RowKey::Base(0), 1).is_err());
         assert_eq!(tab.row_text(RowKey::Base(0)), "x");
+    }
+
+    #[test]
+    fn repository_initials_cover_naming_styles() {
+        let cases = [
+            ("/home/user/fgcommit", "FG"),
+            ("/home/user/FGCommit", "FC"),
+            ("/home/user/my-project", "MP"),
+            ("/home/user/my_project", "MP"),
+            ("/home/user/MyProject", "MP"),
+            ("/home/user/docs", "DO"),
+            ("/home/user/x", "X"),
+            ("/home/user/.hidden", "HI"),
+            ("/home/user/3d-engine", "DE"),
+            ("/", "?"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                repository_initials(PathBuf::from(path).as_path()),
+                expected,
+                "path {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_color_index_is_stable_and_path_sensitive() {
+        let path = PathBuf::from("/home/user/project");
+        assert_eq!(repository_color_index(&path), repository_color_index(&path));
+        assert_ne!(
+            repository_color_index(&path),
+            repository_color_index(&PathBuf::from("/home/user/other"))
+        );
+    }
+
+    #[test]
+    fn add_repository_dedupes_and_marks_active() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert!(state.add_repository(PathBuf::from("/a")));
+        assert!(!state.add_repository(PathBuf::from("/a")));
+        assert_eq!(state.repositories, vec![PathBuf::from("/a")]);
+        assert_eq!(state.active_repository, Some(PathBuf::from("/a")));
+    }
+
+    #[test]
+    fn remove_active_repository_falls_back_to_neighbor() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.add_repository(PathBuf::from("/a"));
+        state.add_repository(PathBuf::from("/b"));
+        state.add_repository(PathBuf::from("/c"));
+        state.active_repository = Some(PathBuf::from("/b"));
+        // Removing the active middle entry activates its successor.
+        assert_eq!(
+            state.remove_repository(Path::new("/b")),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(state.active_repository, Some(PathBuf::from("/c")));
+        // Removing a non-active entry keeps the active one.
+        assert_eq!(state.remove_repository(Path::new("/a")), None);
+        assert_eq!(state.active_repository, Some(PathBuf::from("/c")));
+        // Removing the last entry leaves no active repository.
+        assert_eq!(state.remove_repository(Path::new("/c")), None);
+        assert_eq!(state.active_repository, None);
+        assert!(state.repositories.is_empty());
+    }
+
+    #[test]
+    fn unsaved_work_covers_dirty_tabs_and_drafts() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert!(!state.has_unsaved_work());
+        state.commit_title = "draft".to_string();
+        assert!(state.has_unsaved_work());
+        state.commit_title.clear();
+        state.commit_body = "body".to_string();
+        assert!(state.has_unsaved_work());
+        state.commit_body.clear();
+        let mut tab = DiffTab::new(PathBuf::from("demo.txt"));
+        tab.base_lines = vec!["one".to_string()];
+        tab.insert_extra_at(1, 0, "new".to_string());
+        state.tabs.push(tab);
+        assert!(state.has_unsaved_work());
+    }
+
+    #[test]
+    fn sidebar_toggle_flips_visibility() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        assert!(!state.repo_sidebar_open);
+        state.toggle_repo_sidebar();
+        assert!(state.repo_sidebar_open);
+        state.toggle_repo_sidebar();
+        assert!(!state.repo_sidebar_open);
     }
 }

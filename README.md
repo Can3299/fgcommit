@@ -23,8 +23,22 @@ never invoked.
 cargo run
 ```
 
-The app opens the repository containing the current working directory.
-Use **Open repo...** to switch to another repository.
+The app opens the repository containing the current working directory,
+falling back to the last active repository from the previous session
+when the working directory is not inside one. Use **Open repo...** to
+add a repository to the sidebar and open it, or click the panel icon to
+the right of **Open repo...** to reveal the repositories sidebar on the
+right edge of the window. The sidebar lists every added repository as a
+monogram box (the project initials); click a box to switch, use the
+**+** button at the bottom to add another repository, and right-click a
+box to remove it from the list (its files on disk are never changed).
+The list, the active repository, and the sidebar visibility persist in
+`repositories.json` under your config directory
+(`$XDG_CONFIG_HOME/fgcommit/`, or `~/.config/fgcommit/`), so repositories
+stay available across restarts. Only the active repository is polled;
+switching resets the open diff tabs and the commit draft (a confirmation
+is shown first when there is unsaved work). Repositories whose path is
+not valid UTF-8 work for the current session but are not persisted.
 
 ## Install
 
@@ -83,6 +97,9 @@ Optional: `xdg-desktop-portal` enables native file picker dialogs.
   clicking a file opens its diff. "← Back to changes" returns.
 - **Right:** closable tabs showing the diff (green/red rows with line
   numbers) plus a collapsible file editor with Save.
+- **Far right:** the repositories sidebar (toggle it with the panel icon
+  next to **Open repo...**) — one initials box per repository, a **+**
+  button pinned at the bottom to add more, persisted across runs.
 
 The whole left column scrolls as one page. Status is polled every 2 seconds; diffs run on background threads and are
 cached per file.

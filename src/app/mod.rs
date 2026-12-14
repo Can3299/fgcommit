@@ -13,6 +13,7 @@
 //! polling loop, whose handle is kept in the entity.
 
 pub mod diff_view;
+pub mod repository_store;
 pub mod state;
 
 pub use state::{AppState, ToastKind};
@@ -20,6 +21,7 @@ pub use state::{AppState, ToastKind};
 use crate::app::diff_view::{
     DiffViewItem, InlineItem, build_inline_items, collapse_diff_lines, inline_gap_range,
 };
+use crate::app::repository_store::RepositoryStore;
 use crate::app::state::{DiffTab, HistoricCommitView, RowKey};
 use crate::git::{
     CommitDetails, DiffLine, DiffLineKind, FileStatus, HistoricFile, is_binary_diff,
@@ -73,6 +75,50 @@ const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦
 /// Background content-load outcome plus the disk fingerprint captured
 /// inside the job before reading (mtime, size).
 type ContentLoadResult = Result<(Result<String, String>, Option<(SystemTime, u64)>), String>;
+
+/// Decide the repository to show at startup.
+///
+/// Precedence: the repository containing the working directory (when
+/// discovered) always wins and is added to the list if missing; else
+/// the persisted active repository when it still exists; else the
+/// first persisted repository that exists; else the first persisted
+/// entry (its load will surface the error empty state), or `fallback`
+/// when the list is empty. Returns the initial path, the active list
+/// entry, and whether the persisted data changed (discovered repo
+/// added, or active fell back to an existing entry) so the caller can
+/// re-save. `exists` is injected so the decision is testable without
+/// touching the filesystem.
+fn resolve_startup_repository(
+    discovered_cwd: Option<PathBuf>,
+    repositories: &[PathBuf],
+    stored_active: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+    fallback: &Path,
+) -> (PathBuf, Option<PathBuf>, bool) {
+    if let Some(discovered) = discovered_cwd {
+        let added = !repositories.contains(&discovered);
+        let changed = added || stored_active != Some(discovered.as_path());
+        return (discovered.clone(), Some(discovered), changed);
+    }
+    if let Some(active) = stored_active
+        && repositories.iter().any(|repo| repo == active)
+    {
+        if exists(active) {
+            return (active.to_path_buf(), Some(active.to_path_buf()), false);
+        }
+        if let Some(existing) = repositories.iter().find(|repo| exists(repo)) {
+            return (existing.clone(), Some(existing.clone()), true);
+        }
+        return (active.to_path_buf(), Some(active.to_path_buf()), false);
+    }
+    if let Some(first_existing) = repositories.iter().find(|repo| exists(repo)) {
+        return (first_existing.clone(), Some(first_existing.clone()), true);
+    }
+    match repositories.first() {
+        Some(first) => (first.clone(), Some(first.clone()), true),
+        None => (fallback.to_path_buf(), None, false),
+    }
+}
 
 /// Folder name shown after `Repo: ` in the header.
 fn repo_folder_name(path: &Path) -> String {
@@ -342,11 +388,71 @@ pub struct AppView {
     changes_scroll: ScrollHandle,
     /// Active drag of the Changes scrollbar thumb, if any.
     changes_scroll_drag: Option<ChangesScrollDrag>,
+    /// Persisted repository-list file; `None` when no config directory
+    /// could be resolved (the list then lives only for this session).
+    repo_store_path: Option<PathBuf>,
+    /// Scroll handle of the repositories rail list.
+    repo_scroll: ScrollHandle,
 }
 
 impl AppView {
     fn new(cx: &mut Context<Self>) -> Self {
-        let repo_path = crate::git::default_repo_path();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let discovered_cwd = crate::git::discover_repo(&cwd)
+            .ok()
+            .map(|workdir| std::fs::canonicalize(&workdir).unwrap_or(workdir));
+        let repo_store_path = crate::app::repository_store::config_file_path();
+        let stored = match &repo_store_path {
+            Some(path) => match RepositoryStore::load_from(path) {
+                Ok(stored) => stored,
+                Err(err) => {
+                    log::error!(
+                        "failed to load repositories list {}: {err:#}",
+                        path.display()
+                    );
+                    match crate::app::repository_store::quarantine(path) {
+                        Ok(backup) => log::warn!(
+                            "moved unreadable repositories list aside to {}",
+                            backup.display()
+                        ),
+                        Err(backup_err) => log::warn!(
+                            "could not move unreadable repositories list aside: {backup_err:#}"
+                        ),
+                    }
+                    None
+                }
+            },
+            None => {
+                log::warn!("no config directory available; repositories list will not persist");
+                None
+            }
+        };
+        let mut repositories: Vec<PathBuf> = Vec::new();
+        if let Some(stored) = &stored {
+            for entry in &stored.repositories {
+                let path = PathBuf::from(entry);
+                if !path.as_os_str().is_empty() && !repositories.contains(&path) {
+                    repositories.push(path);
+                }
+            }
+        }
+        let stored_active = stored
+            .as_ref()
+            .and_then(|store| store.active.as_deref())
+            .map(Path::new);
+        let (repo_path, active_repository, store_changed) = resolve_startup_repository(
+            discovered_cwd.clone(),
+            &repositories,
+            stored_active,
+            |candidate| candidate.exists(),
+            &cwd,
+        );
+        if let Some(discovered) = &discovered_cwd
+            && !repositories.contains(discovered)
+        {
+            repositories.push(discovered.clone());
+        }
+        let sidebar_open = stored.as_ref().is_some_and(|store| store.sidebar_open);
         log::info!("starting with repository {}", repo_path.display());
         let title_input = cx.new(|cx| TextFieldView::new(cx, "Commit title (required)..."));
         let body_input = cx.new(|cx| TextAreaView::new(cx, "Extended description (optional)..."));
@@ -384,8 +490,12 @@ impl AppView {
             view.state.new_branch_name = text;
         })
         .detach();
+        let mut initial_state = AppState::new(repo_path);
+        initial_state.repositories = repositories;
+        initial_state.active_repository = active_repository;
+        initial_state.repo_sidebar_open = sidebar_open;
         let mut view = Self {
-            state: AppState::new(repo_path),
+            state: initial_state,
             title_input,
             body_input,
             stash_message_input,
@@ -409,7 +519,12 @@ impl AppView {
             detail_scroll: ScrollHandle::new(),
             changes_scroll: ScrollHandle::new(),
             changes_scroll_drag: None,
+            repo_store_path,
+            repo_scroll: ScrollHandle::new(),
         };
+        if store_changed {
+            view.persist_repositories(cx, false);
+        }
         view.refresh_status(cx, true);
         view.load_history(cx, false);
         view.start_poll_loop(cx);
@@ -624,6 +739,244 @@ impl AppView {
         self.stash_message_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.state.stash_message.clear();
+    }
+
+    // -- Repository list -----------------------------------------------------
+
+    /// Save the repository list model to the persisted store. Failures
+    /// are logged and (when `report_errors`) shown as a toast; the
+    /// in-memory list keeps working either way.
+    fn persist_repositories(&mut self, cx: &mut Context<Self>, report_errors: bool) {
+        let Some(path) = self.repo_store_path.clone() else {
+            return;
+        };
+        let mut skipped_non_utf8 = false;
+        let repositories: Vec<String> = self
+            .state
+            .repositories
+            .iter()
+            .filter_map(|repo| match repo.to_str() {
+                Some(text) => Some(text.to_string()),
+                None => {
+                    skipped_non_utf8 = true;
+                    None
+                }
+            })
+            .collect();
+        if skipped_non_utf8 {
+            log::warn!("a repository path is not valid UTF-8 and will not persist across restarts");
+        }
+        let store = RepositoryStore {
+            version: crate::app::repository_store::STORE_VERSION,
+            sidebar_open: self.state.repo_sidebar_open,
+            active: self
+                .state
+                .active_repository
+                .as_ref()
+                .and_then(|repo| repo.to_str())
+                .map(str::to_string),
+            repositories,
+        };
+        match RepositoryStore::save_to(&path, &store) {
+            Ok(()) => {}
+            Err(err) => {
+                log::warn!(
+                    "failed to save repositories list {}: {err:#}",
+                    path.display()
+                );
+                if report_errors {
+                    self.show_error(format!("Could not save the repositories list: {err:#}"), cx);
+                }
+            }
+        }
+    }
+
+    /// Reset every per-repository session value (tabs, caches, history,
+    /// editors keyed by row, scroll positions) and invalidate in-flight
+    /// loads from the outgoing repository. The repository list model
+    /// itself (`repositories`, `active_repository`, sidebar visibility)
+    /// is preserved; `repo_path` is left to the caller.
+    fn reset_repository_session(&mut self) {
+        self.repo_gen = self.repo_gen.wrapping_add(1);
+        self.diff_loads.clear();
+        self.content_loads.clear();
+        self.details_loads.clear();
+        self.history_diff_loads.clear();
+        self.left_scroll = ScrollHandle::new();
+        self.working_scroll = ScrollHandle::new();
+        self.detail_scroll = ScrollHandle::new();
+        self.changes_scroll = ScrollHandle::new();
+        self.changes_scroll_drag = None;
+        self.row_editors.clear();
+        self.pending_focus = None;
+        let state = &mut self.state;
+        state.repo_error = None;
+        state.repo_info = None;
+        state.template_prefilled = false;
+        state.amending = false;
+        state.sign_off = false;
+        state.sign_commit = None;
+        state.clear_busy();
+        state.files.clear();
+        state.tabs.clear();
+        state.active_tab = None;
+        state.diff_cache.clear();
+        state.history.clear();
+        state.history_cache.clear();
+        state.history_tabs.clear();
+        state.show_working_copy();
+        state.clear_toast();
+        state.commit_options_open = false;
+        state.history_context_menu = None;
+        state.new_branch_name.clear();
+        state.stash_editor_open = false;
+        state.stash_message.clear();
+        state.stash_list_open = false;
+        state.stash_list_loading = false;
+        state.stash_list.clear();
+        state.force_tab_refresh = false;
+        state.invalidate_changes_stats();
+        state.changes_stats_loading = false;
+        state.hide_changes_stats();
+    }
+
+    /// Switch the session to a repository that is (or becomes) part of
+    /// the sidebar list: reset the session, persist the list with the
+    /// new active entry, and reload status and history.
+    fn activate_repository(&mut self, workdir: PathBuf, cx: &mut Context<Self>) {
+        log::info!("switching repository to {}", workdir.display());
+        self.state.add_repository(workdir.clone());
+        self.reset_repository_session();
+        self.state.repo_path = workdir;
+        self.set_commit_inputs("", "", cx);
+        self.clear_branch_input(cx);
+        self.clear_stash_message_input(cx);
+        cx.notify();
+        self.persist_repositories(cx, true);
+        self.refresh_status(cx, true);
+        self.load_history(cx, false);
+    }
+
+    /// Activate a freshly picked repository, canonicalizing the path
+    /// so symlink spellings of a listed repository dedupe instead of
+    /// creating a second entry. Picking the visible repository is a
+    /// no-op beyond ensuring it is listed.
+    fn activate_added_repository(&mut self, workdir: PathBuf, cx: &mut Context<Self>) {
+        let canonical = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+        if canonical == self.state.repo_path {
+            self.state.add_repository(canonical);
+            self.persist_repositories(cx, true);
+            cx.notify();
+            return;
+        }
+        self.activate_repository(canonical, cx);
+    }
+
+    /// Sidebar avatar click: switch to the clicked repository, with
+    /// the busy guard and an unsaved-work confirmation shared with the
+    /// folder picker flow.
+    fn request_repository_switch(
+        &mut self,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target == self.state.repo_path {
+            self.state.active_repository = Some(target);
+            cx.notify();
+            return;
+        }
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before switching repositories."
+                    .to_string(),
+                cx,
+            );
+            return;
+        }
+        if self.state.has_unsaved_work() {
+            self.prompt_confirm(
+                window,
+                PromptLevel::Warning,
+                "Switch repository?",
+                Some(
+                    "Unsaved inline edits and the current commit draft will be discarded. \
+                     Staged changes inside the repository will not be changed.",
+                ),
+                &["Cancel", "Switch"],
+                cx,
+                move |view, answer, cx| {
+                    if answer == 1 {
+                        view.activate_repository(target, cx);
+                    }
+                },
+            );
+            return;
+        }
+        self.activate_repository(target, cx);
+    }
+
+    /// Sidebar avatar right-click: confirm, then remove the repository
+    /// from the list (never its files). Removing the showing
+    /// repository activates the fallback entry, or leaves the empty
+    /// state when the list becomes empty.
+    fn remove_repository_requested(
+        &mut self,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before removing repositories."
+                    .to_string(),
+                cx,
+            );
+            return;
+        }
+        let name = repo_folder_name(&target);
+        let detail = format!(
+            "{} will be removed from the repositories list. Its files on disk will not be changed.",
+            target.display()
+        );
+        self.prompt_confirm(
+            window,
+            PromptLevel::Warning,
+            &format!("Remove \"{name}\" from the repositories list?"),
+            Some(&detail),
+            &["Cancel", "Remove"],
+            cx,
+            move |view, answer, cx| {
+                if answer != 1 {
+                    return;
+                }
+                let was_showing = view.state.repo_path == target
+                    || view.state.active_repository.as_deref() == Some(target.as_path());
+                let fallback = view.state.remove_repository(&target);
+                match (was_showing, fallback) {
+                    (true, Some(next)) => view.activate_repository(next, cx),
+                    (true, None) => {
+                        view.reset_repository_session();
+                        view.state.repo_path = PathBuf::new();
+                        view.state.active_repository = None;
+                        view.state.repo_error = Some(
+                            "No repository is selected. Use the + button in the \
+                             repositories sidebar to add one."
+                                .to_string(),
+                        );
+                        view.set_commit_inputs("", "", cx);
+                        view.clear_branch_input(cx);
+                        view.clear_stash_message_input(cx);
+                        view.persist_repositories(cx, true);
+                        cx.notify();
+                    }
+                    _ => {
+                        view.persist_repositories(cx, true);
+                        cx.notify();
+                    }
+                }
+            },
+        );
     }
 
     // -- Status ------------------------------------------------------------
@@ -1497,9 +1850,45 @@ impl AppView {
 
     // -- Folder picker ---------------------------------------------------------
 
-    fn pick_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Switching repositories while a git operation is running would
         // let the operation's result land in the new repository's state.
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before switching repositories."
+                    .to_string(),
+                cx,
+            );
+            return;
+        }
+        // Prompt before the picker opens: once a folder is picked the
+        // switch is immediate, so unsaved work must be confirmed here.
+        // Cancelling the picker afterwards stays a harmless no-op.
+        if self.state.has_unsaved_work() {
+            self.prompt_confirm(
+                window,
+                PromptLevel::Warning,
+                "Open another repository?",
+                Some(
+                    "Unsaved inline edits and the current commit draft will be discarded if you \
+                     open another repository. Staged changes inside a repository will not be changed.",
+                ),
+                &["Cancel", "Continue"],
+                cx,
+                move |view, answer, cx| {
+                    if answer == 1 {
+                        view.open_repository_picker(cx);
+                    }
+                },
+            );
+            return;
+        }
+        self.open_repository_picker(cx);
+    }
+
+    /// Open the native folder picker and, on a successful pick, add
+    /// the discovered repository to the sidebar list and activate it.
+    fn open_repository_picker(&mut self, cx: &mut Context<Self>) {
         if self.state.busy {
             self.show_info(
                 "Wait for the current operation to finish before switching repositories."
@@ -1536,56 +1925,7 @@ impl AppView {
                             return;
                         };
                         match crate::git::discover_repo(&picked) {
-                            Ok(workdir) => {
-                                log::info!("switching repository to {}", workdir.display());
-                                // Invalidate every in-flight load from the old
-                                // repository and reset scroll positions.
-                                view.repo_gen = view.repo_gen.wrapping_add(1);
-                                view.diff_loads.clear();
-                                view.content_loads.clear();
-                                view.details_loads.clear();
-                                view.history_diff_loads.clear();
-                                view.left_scroll = ScrollHandle::new();
-                                view.working_scroll = ScrollHandle::new();
-                                view.detail_scroll = ScrollHandle::new();
-                                view.changes_scroll = ScrollHandle::new();
-                                view.changes_scroll_drag = None;
-                                let state = &mut view.state;
-                                state.repo_path = workdir;
-                                state.repo_error = None;
-                                state.repo_info = None;
-                                state.template_prefilled = false;
-                                state.amending = false;
-                                state.sign_off = false;
-                                state.sign_commit = None;
-                                state.clear_busy();
-                                state.files.clear();
-                                state.tabs.clear();
-                                state.active_tab = None;
-                                view.row_editors.clear();
-                                view.pending_focus = None;
-                                state.diff_cache.clear();
-                                state.history.clear();
-                                state.history_cache.clear();
-                                state.history_tabs.clear();
-                                state.show_working_copy();
-                                state.clear_toast();
-                                state.commit_options_open = false;
-                                state.history_context_menu = None;
-                                state.new_branch_name.clear();
-                                state.stash_editor_open = false;
-                                state.stash_message.clear();
-                                state.stash_list_open = false;
-                                state.stash_list_loading = false;
-                                state.stash_list.clear();
-                                state.force_tab_refresh = false;
-                                state.invalidate_changes_stats();
-                                state.changes_stats_loading = false;
-                                state.hide_changes_stats();
-                                cx.notify();
-                                view.refresh_status(cx, true);
-                                view.load_history(cx, false);
-                            }
+                            Ok(workdir) => view.activate_added_repository(workdir, cx),
                             Err(err) => {
                                 let message = format!("{err:#}");
                                 log::error!("opening repository failed: {message}");
@@ -3300,6 +3640,17 @@ impl AppView {
         self.pick_folder(window, cx);
     }
 
+    fn on_toggle_repo_sidebar_clicked(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_repo_sidebar();
+        self.persist_repositories(cx, true);
+        cx.notify();
+    }
+
     fn on_refresh_status_clicked(
         &mut self,
         _event: &ClickEvent,
@@ -3705,6 +4056,42 @@ fn open_button() -> gpui::Stateful<gpui::Div> {
                 .text_color(theme::text_on_light_accent()),
         )
         .child("Open repo...")
+}
+
+/// Header toggle for the repositories sidebar, shown right of the
+/// Open repo button. Accent-filled while the sidebar is open.
+fn repo_sidebar_toggle_button(open: bool) -> gpui::Stateful<gpui::Div> {
+    let foreground = if open {
+        theme::text_on_light_accent()
+    } else {
+        theme::text_primary()
+    };
+    div()
+        .id("toggle-repo-sidebar")
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(theme::BUTTON_HEIGHT_PRIMARY))
+        .h(px(theme::BUTTON_HEIGHT_PRIMARY))
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(if open {
+            theme::accent()
+        } else {
+            theme::soft_button_color(false, false, false)
+        })
+        .border_1()
+        .border_color(if open {
+            theme::accent()
+        } else {
+            theme::border_color()
+        })
+        .text_color(foreground)
+        .child(
+            svg()
+                .path("icons/repo-sidebar.svg")
+                .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                .text_color(foreground),
+        )
 }
 
 /// Refresh icon button (changes/history headers); dimmed while busy.
@@ -4264,6 +4651,119 @@ impl AppView {
         }
 
         div().into_any_element()
+    }
+
+    /// Right-hand repositories rail: one monogram box per repository
+    /// (active entry ringed in the accent color, missing paths dimmed),
+    /// with the add button pinned at the bottom. Empty while hidden.
+    /// Left-click switches, right-click offers removal from the list.
+    fn render_repository_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.repo_sidebar_open {
+            return div().into_any_element();
+        }
+        let entity = cx.entity();
+        let mut list = div()
+            .id("repo-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .items_center()
+            .p_2()
+            .overflow_scroll()
+            .track_scroll(&self.repo_scroll);
+        for (index, repo) in self.state.repositories.iter().enumerate() {
+            let is_active = self.state.active_repository.as_deref() == Some(repo.as_path());
+            let exists = repo.exists();
+            let (background, foreground) = if exists {
+                theme::repo_avatar_colors(repo)
+            } else {
+                (theme::disabled_surface(), theme::text_muted())
+            };
+            let name = repo_folder_name(repo);
+            let tooltip = if exists {
+                format!("{name} — {}", repo.display())
+            } else {
+                format!("{name} — {} (not found)", repo.display())
+            };
+            let click_target = repo.clone();
+            let remove_target = repo.clone();
+            let avatar = div()
+                .id(("repo-avatar", index))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(theme::REPO_AVATAR_SIZE))
+                .h(px(theme::REPO_AVATAR_SIZE))
+                .rounded(px(theme::RADIUS_AVATAR))
+                .bg(background)
+                .border_1()
+                .border_color(if is_active {
+                    theme::accent()
+                } else {
+                    theme::border_color()
+                })
+                .text_color(foreground)
+                .text_size(px(theme::TEXT_SIZE_TITLE))
+                .child(crate::app::state::repository_initials(repo))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    entity_handler(entity.clone(), move |view, _event, window, cx| {
+                        view.remove_repository_requested(remove_target.clone(), window, cx);
+                    }),
+                );
+            let avatar = finish_button(
+                avatar,
+                false,
+                theme::repo_avatar_hover_color(background),
+                theme::repo_avatar_pressed_color(background),
+                entity_handler(entity.clone(), move |view, _event, window, cx| {
+                    view.request_repository_switch(click_target.clone(), window, cx);
+                }),
+            );
+            list = list.child(with_button_tooltip(avatar, &tooltip));
+        }
+        let add_button = finish_button(
+            div()
+                .id("add-repository")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(theme::REPO_AVATAR_SIZE))
+                .h(px(theme::REPO_AVATAR_SIZE))
+                .rounded(px(theme::RADIUS_AVATAR))
+                .bg(theme::soft_button_color(false, false, false))
+                .border_1()
+                .border_color(theme::border_color())
+                .text_color(theme::text_primary())
+                .text_size(px(theme::TEXT_SIZE_TITLE))
+                .child("+"),
+            false,
+            theme::soft_button_color(true, false, false),
+            theme::soft_button_color(false, true, false),
+            cx.listener(Self::on_open_clicked),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .w(px(theme::REPO_SIDEBAR_WIDTH))
+            .h_full()
+            .min_h_0()
+            .border_l_1()
+            .border_color(theme::border_color())
+            .bg(theme::repo_sidebar_background())
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(theme::border_color())
+                    .child(with_button_tooltip(add_button, "Add repository...")),
+            )
+            .into_any_element()
     }
 
     fn render_commit_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -7121,10 +7621,29 @@ impl Render for AppView {
                         theme::accent_hover(),
                         theme::accent_pressed(),
                         cx.listener(Self::on_open_clicked),
+                    ))
+                    .child(with_button_tooltip(
+                        finish_button(
+                            repo_sidebar_toggle_button(self.state.repo_sidebar_open),
+                            false,
+                            if self.state.repo_sidebar_open {
+                                theme::accent_hover()
+                            } else {
+                                theme::soft_button_color(true, false, false)
+                            },
+                            if self.state.repo_sidebar_open {
+                                theme::accent_pressed()
+                            } else {
+                                theme::soft_button_color(false, true, false)
+                            },
+                            cx.listener(Self::on_toggle_repo_sidebar_clicked),
+                        ),
+                        "Repositories",
                     )),
             )
             .child(self.render_repo_banner(cx))
-            // Body: two panes. The whole left column scrolls as one page.
+            // Body: left pane, diff pane, and the repositories rail on
+            // the right edge. The whole left column scrolls as one page.
             .child(
                 div()
                     .flex()
@@ -7158,7 +7677,8 @@ impl Render for AppView {
                                     .child(self.render_history_panel(cx)),
                             ),
                     )
-                    .child(right_pane),
+                    .child(right_pane)
+                    .child(self.render_repository_sidebar(cx)),
             )
             .child(toast_element)
             .child(self.render_changes_stats_overlay(cx, window_size))
@@ -7177,6 +7697,9 @@ const FGCOMMIT_SVG: &[u8] = include_bytes!("../../packaging/common/fgcommit.svg"
 /// Folder-open icon SVG served to `svg().path("icons/folder-open.svg")`
 /// in the Open repo button.
 const FOLDER_OPEN_SVG: &[u8] = include_bytes!("../../assets/icons/folder-open.svg");
+/// Panel-right icon SVG served to `svg().path("icons/repo-sidebar.svg")`
+/// in the repositories-sidebar toggle button.
+const REPO_SIDEBAR_SVG: &[u8] = include_bytes!("../../assets/icons/repo-sidebar.svg");
 
 /// Asset source for the embedded header SVGs.
 struct EmbeddedAssets;
@@ -7186,12 +7709,17 @@ impl AssetSource for EmbeddedAssets {
         Ok(match path {
             "icons/fgcommit.svg" => Some(Cow::Borrowed(FGCOMMIT_SVG)),
             "icons/folder-open.svg" => Some(Cow::Borrowed(FOLDER_OPEN_SVG)),
+            "icons/repo-sidebar.svg" => Some(Cow::Borrowed(REPO_SIDEBAR_SVG)),
             _ => None,
         })
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        let paths = ["icons/fgcommit.svg", "icons/folder-open.svg"];
+        let paths = [
+            "icons/fgcommit.svg",
+            "icons/folder-open.svg",
+            "icons/repo-sidebar.svg",
+        ];
         Ok(paths
             .iter()
             .filter(|candidate| candidate.starts_with(path))
@@ -7286,11 +7814,11 @@ pub fn run() {
 mod tests {
     use super::{
         EmbeddedAssets, SPINNER_FRAMES, changes_content_height, changes_scrollbar_geometry,
-        menu_offset, open_tab_refresh_paths, repo_folder_name, should_close_menu, spinner_glyph,
-        stats_offset,
+        menu_offset, open_tab_refresh_paths, repo_folder_name, resolve_startup_repository,
+        should_close_menu, spinner_glyph, stats_offset,
     };
     use crate::app::state::{AppState, DiffTab};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn loaded_tab(repo: &std::path::Path, name: &str) -> DiffTab {
         let mut tab = DiffTab::new(PathBuf::from(name));
@@ -7354,6 +7882,61 @@ mod tests {
     }
 
     #[test]
+    fn startup_discovered_cwd_repo_wins_and_reports_change() {
+        let repos = vec![PathBuf::from("/stored")];
+        let (initial, active, changed) = resolve_startup_repository(
+            Some(PathBuf::from("/cwd-repo")),
+            &repos,
+            Some(Path::new("/stored")),
+            |_| true,
+            Path::new("/fallback"),
+        );
+        assert_eq!(initial, PathBuf::from("/cwd-repo"));
+        assert_eq!(active, Some(PathBuf::from("/cwd-repo")));
+        assert!(changed);
+    }
+
+    #[test]
+    fn startup_restores_persisted_active_without_change() {
+        let repos = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let (initial, active, changed) = resolve_startup_repository(
+            None,
+            &repos,
+            Some(Path::new("/b")),
+            |_| true,
+            Path::new("/fallback"),
+        );
+        assert_eq!(initial, PathBuf::from("/b"));
+        assert_eq!(active, Some(PathBuf::from("/b")));
+        assert!(!changed);
+    }
+
+    #[test]
+    fn startup_missing_active_falls_back_to_first_existing() {
+        let repos = vec![PathBuf::from("/missing"), PathBuf::from("/a")];
+        let exists = |candidate: &Path| candidate == Path::new("/a");
+        let (initial, active, changed) = resolve_startup_repository(
+            None,
+            &repos,
+            Some(Path::new("/missing")),
+            exists,
+            Path::new("/fallback"),
+        );
+        assert_eq!(initial, PathBuf::from("/a"));
+        assert_eq!(active, Some(PathBuf::from("/a")));
+        assert!(changed);
+    }
+
+    #[test]
+    fn startup_empty_list_uses_fallback_without_active() {
+        let (initial, active, changed) =
+            resolve_startup_repository(None, &[], None, |_| true, Path::new("/fallback"));
+        assert_eq!(initial, PathBuf::from("/fallback"));
+        assert_eq!(active, None);
+        assert!(!changed);
+    }
+
+    #[test]
     fn embedded_assets_serve_the_header_svgs() {
         use gpui::AssetSource as _;
         let assets = EmbeddedAssets;
@@ -7367,6 +7950,11 @@ mod tests {
             .expect("folder icon load must succeed")
             .expect("folder icon asset must exist");
         assert!(folder.starts_with(b"<svg"));
+        let sidebar = assets
+            .load("icons/repo-sidebar.svg")
+            .expect("sidebar icon load must succeed")
+            .expect("sidebar icon asset must exist");
+        assert!(sidebar.starts_with(b"<svg"));
         assert!(
             assets
                 .load("icons/missing.svg")
@@ -7378,7 +7966,7 @@ mod tests {
                 .list("icons/")
                 .expect("asset list must succeed")
                 .len(),
-            2
+            3
         );
     }
 
