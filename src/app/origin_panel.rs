@@ -2759,6 +2759,24 @@ fn sync_detail_row(label: &str, value: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// Display label of the tracked remote branch (`<remote>/<branch>`),
+/// taken from the sync graph's remote ref so a branch tracking a
+/// differently named upstream branch reads correctly.
+fn sync_remote_label(sync: &crate::git::remote::SyncGraph) -> String {
+    if let Some(short) = sync
+        .remote_ref
+        .as_deref()
+        .and_then(|remote_ref| remote_ref.strip_prefix("refs/remotes/"))
+    {
+        return short.to_string();
+    }
+    match (&sync.remote_name, &sync.local_branch) {
+        (Some(remote), Some(branch)) => format!("{remote}/{branch}"),
+        (Some(remote), None) => remote.clone(),
+        _ => "(no remote branch)".to_string(),
+    }
+}
+
 fn sync_status_text(sync: &crate::git::remote::SyncGraph) -> String {
     match sync.state {
         SyncStateKind::NoRemotes => {
@@ -2767,15 +2785,10 @@ fn sync_status_text(sync: &crate::git::remote::SyncGraph) -> String {
         SyncStateKind::Detached => "Detached HEAD: switch to a branch to synchronize.".to_string(),
         SyncStateKind::Unborn => "Unborn branch: make a first commit to synchronize.".to_string(),
         SyncStateKind::NoRemoteBranch => format!(
-            "No remote branch {}/{} yet. Push to create it and set the upstream.",
-            sync.remote_name.as_deref().unwrap_or("origin"),
-            sync.local_branch.as_deref().unwrap_or("?")
+            "No remote branch {} yet. Push to create it and set the upstream.",
+            sync_remote_label(sync)
         ),
-        SyncStateKind::UpToDate => format!(
-            "Up to date with {}/{}.",
-            sync.remote_name.as_deref().unwrap_or("origin"),
-            sync.local_branch.as_deref().unwrap_or("?")
-        ),
+        SyncStateKind::UpToDate => format!("Up to date with {}.", sync_remote_label(sync)),
         SyncStateKind::Ahead => format!(
             "Ahead by {} commit{} ({}).",
             sync.ahead,
@@ -2895,11 +2908,7 @@ fn render_sync_graph(
         .local_branch
         .clone()
         .unwrap_or_else(|| "(detached)".to_string());
-    let remote_label = match (&sync.remote_name, &sync.local_branch) {
-        (Some(remote), Some(branch)) => format!("{remote}/{branch}"),
-        (Some(remote), None) => remote.clone(),
-        _ => "(no remote branch)".to_string(),
-    };
+    let remote_label = sync_remote_label(sync);
     let mut graph = div()
         .flex()
         .flex_col()

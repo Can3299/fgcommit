@@ -3,9 +3,9 @@
 
 use crate::git::create_commit;
 use crate::git::remote::{
-    SyncStateKind, add_remote, fetch_remote, list_remotes, load_identity, origin_snapshot,
-    prepare_force_push, pull_remote, push_remote, remove_remote, rename_remote, set_identity,
-    sync_graph, update_remote, validate_identity,
+    PullOutcomeKind, SyncStateKind, add_remote, branch_upstream, fetch_remote, list_remotes,
+    load_identity, origin_snapshot, prepare_force_push, pull_remote, push_remote, remove_remote,
+    rename_remote, set_identity, sync_graph, update_remote, validate_identity,
 };
 use crate::git::stage::stage_file;
 use std::fs;
@@ -67,6 +67,48 @@ fn bare_tip(bare: &Path, branch: &str) -> String {
         .target()
         .expect("bare branch must have a tip")
         .to_string()
+}
+
+/// Seeded repo plus a second bare `upstream` remote whose `develop`
+/// branch holds the first commit, with the local branch configured to
+/// track `upstream/develop` in local git config
+/// (`branch.<name>.remote` / `.merge`) even though `origin` exists.
+/// Returns (keepalive tempdir, upstream bare path, work path, first oid).
+fn seed_upstream_repo() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let (dir, _origin_bare, work) = seed_pushed_repo();
+    let upstream_bare = dir.path().join("upstream.git");
+    git2::Repository::init_bare(&upstream_bare).expect("upstream bare must init");
+    add_remote(&work, "upstream", &upstream_bare.to_string_lossy(), None)
+        .expect("upstream must add");
+    let repo = git2::Repository::open(&work).expect("work repo must open");
+    let branch = branch_name(&repo);
+    let first = repo
+        .head()
+        .expect("head must resolve")
+        .target()
+        .expect("head must have a tip")
+        .to_string();
+    let mut remote = repo.find_remote("upstream").expect("upstream must exist");
+    remote
+        .push(&[&format!("refs/heads/{branch}:refs/heads/develop")], None)
+        .expect("seed push to upstream/develop must work");
+    drop(remote);
+    let mut config = repo.config().expect("config must open");
+    config
+        .set_str(&format!("branch.{branch}.remote"), "upstream")
+        .expect("upstream remote config must set");
+    config
+        .set_str(&format!("branch.{branch}.merge"), "refs/heads/develop")
+        .expect("upstream merge config must set");
+    drop(config);
+    repo.reference(
+        "refs/remotes/upstream/develop",
+        git2::Oid::from_str(&first).expect("first oid must parse"),
+        true,
+        "test seed tracking ref",
+    )
+    .expect("tracking ref must create");
+    (dir, upstream_bare, work, first)
 }
 
 fn second_clone(dir: &Path, bare: &Path, name: &str) -> PathBuf {
@@ -415,5 +457,99 @@ fn validate_identity_rejects_empty_and_malformed_values() {
     assert_eq!(
         validate_identity("  Jane Doe ", " jane@example.com ").expect("valid must pass"),
         ("Jane Doe".to_string(), "jane@example.com".to_string())
+    );
+}
+
+#[test]
+fn snapshot_and_graph_follow_branch_upstream_config() {
+    let (_dir, _upstream_bare, work, _first) = seed_upstream_repo();
+    let upstream = branch_upstream(&work)
+        .expect("upstream lookup must work")
+        .expect("upstream must be configured");
+    assert_eq!(upstream.remote_name, "upstream");
+    assert_eq!(upstream.remote_branch, "develop");
+
+    // No explicit selection: the configured upstream wins over `origin`.
+    let snapshot = origin_snapshot(&work, None).expect("snapshot must load");
+    assert_eq!(snapshot.effective_remote.as_deref(), Some("upstream"));
+    assert_eq!(
+        snapshot.sync.remote_ref.as_deref(),
+        Some("refs/remotes/upstream/develop")
+    );
+    assert_eq!(snapshot.sync.state, SyncStateKind::UpToDate);
+
+    // An explicit selection still wins over the configured upstream.
+    let snapshot = origin_snapshot(&work, Some("origin")).expect("snapshot must load");
+    assert_eq!(snapshot.effective_remote.as_deref(), Some("origin"));
+
+    let graph = sync_graph(&work, Some("upstream")).expect("graph must load");
+    assert_eq!(
+        graph.remote_ref.as_deref(),
+        Some("refs/remotes/upstream/develop")
+    );
+}
+
+#[test]
+fn push_uses_upstream_remote_branch_from_local_config() {
+    let (_dir, upstream_bare, work, _first) = seed_upstream_repo();
+    let second = commit_file(&work, "a.txt", "two\n", "second");
+    push_remote(&work, "upstream", None, None, false, None).expect("push must work");
+    // The tip landed on upstream's `develop`, not a same-named branch.
+    assert_eq!(bare_tip(&upstream_bare, "develop"), second);
+    let bare = git2::Repository::open_bare(&upstream_bare).expect("upstream bare must open");
+    assert!(
+        bare.find_reference("refs/heads/main").is_err(),
+        "no same-named branch may be created on upstream"
+    );
+    let repo = git2::Repository::open(&work).expect("work repo must open");
+    let tracking = repo
+        .find_reference("refs/remotes/upstream/develop")
+        .expect("tracking ref must exist")
+        .target()
+        .expect("tracking ref must have a tip")
+        .to_string();
+    assert_eq!(tracking, second);
+}
+
+#[test]
+fn pull_fetches_upstream_branch_from_local_config() {
+    let (_dir, upstream_bare, work, first) = seed_upstream_repo();
+    let second = commit_file(&work, "a.txt", "two\n", "second");
+    // Advance only upstream/develop to the second commit...
+    let bare = git2::Repository::open_bare(&upstream_bare).expect("upstream bare must open");
+    bare.find_reference("refs/heads/develop")
+        .expect("develop must exist")
+        .set_target(
+            git2::Oid::from_str(&second).expect("second oid must parse"),
+            "test advance",
+        )
+        .expect("develop must move");
+    drop(bare);
+    // ...and rewind the local branch to the first commit, clean.
+    let repo = git2::Repository::open(&work).expect("work repo must open");
+    let first_commit = repo
+        .find_commit(git2::Oid::from_str(&first).expect("first oid must parse"))
+        .expect("first commit must resolve");
+    repo.reset(
+        first_commit.as_object(),
+        git2::ResetType::Hard,
+        None,
+    )
+    .expect("local reset must work");
+    drop(repo);
+
+    let outcome = pull_remote(&work, "upstream", None, None).expect("pull must work");
+    assert_eq!(outcome.kind, PullOutcomeKind::FastForward);
+    let repo = git2::Repository::open(&work).expect("work repo must open");
+    let head = repo
+        .head()
+        .expect("head must resolve")
+        .target()
+        .expect("head must have a tip")
+        .to_string();
+    assert_eq!(head, second);
+    assert_eq!(
+        fs::read_to_string(work.join("a.txt")).expect("worktree file must read"),
+        "two\n"
     );
 }

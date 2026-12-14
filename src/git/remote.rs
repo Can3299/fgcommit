@@ -610,6 +610,87 @@ pub fn effective_remote_name(remotes: &[RemoteInfo], selected: Option<&str>) -> 
     default_remote_name(remotes)
 }
 
+/// Upstream tracking configured for a branch in local git config
+/// (`branch.<name>.remote` + `branch.<name>.merge`): the remote a
+/// plain pull from, and push to, that branch uses by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchUpstream {
+    pub remote_name: String,
+    pub remote_branch: String,
+}
+
+/// Read the configured upstream for `branch` from an opened repository.
+/// Returns `None` when no upstream is configured, when it tracks a
+/// local branch (`branch.<name>.remote = "."`), when the merge ref is
+/// not a branch, or when the remote no longer exists.
+fn branch_upstream_in_repo(repo: &Repository, branch: &str) -> Option<BranchUpstream> {
+    let remote_name = crate::git::config_string(repo, &format!("branch.{branch}.remote"))?;
+    let remote_name = remote_name.trim();
+    if remote_name.is_empty() || remote_name == "." {
+        return None;
+    }
+    let merge = crate::git::config_string(repo, &format!("branch.{branch}.merge"))?;
+    let remote_branch = merge.trim().strip_prefix("refs/heads/")?;
+    if remote_branch.is_empty() || repo.find_remote(remote_name).is_err() {
+        return None;
+    }
+    Some(BranchUpstream {
+        remote_name: remote_name.to_string(),
+        remote_branch: remote_branch.to_string(),
+    })
+}
+
+/// The configured upstream of the current branch, if any. Detached or
+/// unborn HEAD has no upstream.
+pub fn branch_upstream(repo_path: &Path) -> Result<Option<BranchUpstream>> {
+    let repo = open_repo(repo_path)?;
+    if repo.head_detached().unwrap_or(false) {
+        return Ok(None);
+    }
+    let Some(branch) = repo
+        .head()
+        .ok()
+        .and_then(|head| head.shorthand().ok().map(str::to_string))
+    else {
+        return Ok(None);
+    };
+    Ok(branch_upstream_in_repo(&repo, &branch))
+}
+
+/// Effective remote for a snapshot, upstream-aware: an explicit user
+/// selection wins, then the current branch's configured upstream
+/// remote (when it still exists), then the plain default.
+pub fn effective_remote_name_with_upstream(
+    remotes: &[RemoteInfo],
+    selected: Option<&str>,
+    upstream: Option<&BranchUpstream>,
+) -> Option<String> {
+    if let Some(selected) = selected
+        && remotes.iter().any(|remote| remote.name == selected)
+    {
+        return Some(selected.to_string());
+    }
+    if let Some(upstream) = upstream
+        && remotes
+            .iter()
+            .any(|remote| remote.name == upstream.remote_name)
+    {
+        return Some(upstream.remote_name.clone());
+    }
+    default_remote_name(remotes)
+}
+
+/// The remote-tracking branch name to compare/pull/push against for
+/// `remote_name`: the configured upstream's merge branch when this
+/// remote is the branch's upstream remote, else the branch's own name
+/// (pushing to a manually selected remote keeps the same-name rule).
+fn tracked_remote_branch(repo: &Repository, remote_name: &str, branch: &str) -> String {
+    match branch_upstream_in_repo(repo, branch) {
+        Some(upstream) if upstream.remote_name == remote_name => upstream.remote_branch,
+        _ => branch.to_string(),
+    }
+}
+
 fn commit_row(repo: &Repository, oid: git2::Oid) -> Option<SyncCommit> {
     let commit = repo.find_commit(oid).ok()?;
     let oid_string = oid.to_string();
@@ -653,8 +734,10 @@ fn collect_lane(
     Ok((rows, total))
 }
 
-/// Compute the sync graph of the current branch versus
-/// `<remote_name>/<branch>` from local refs only.
+/// Compute the sync graph of the current branch versus its tracked
+/// remote branch on `remote_name` (the configured upstream's merge
+/// branch when that remote is the upstream remote, else the local
+/// branch name) from local refs only.
 pub fn sync_graph(repo_path: &Path, remote_name: Option<&str>) -> Result<SyncGraph> {
     let repo = open_repo(repo_path)?;
     let remotes = list_remotes(repo_path).unwrap_or_default();
@@ -690,7 +773,8 @@ pub fn sync_graph(repo_path: &Path, remote_name: Option<&str>) -> Result<SyncGra
         return Ok(graph);
     };
     graph.local_branch = Some(branch.clone());
-    let remote_ref = format!("refs/remotes/{remote_name}/{branch}");
+    let remote_branch = tracked_remote_branch(&repo, remote_name, &branch);
+    let remote_ref = format!("refs/remotes/{remote_name}/{remote_branch}");
     graph.remote_ref = Some(remote_ref.clone());
     let remote_oid = repo
         .find_reference(&remote_ref)
@@ -726,7 +810,8 @@ pub fn sync_graph(repo_path: &Path, remote_name: Option<&str>) -> Result<SyncGra
 /// Load the full Origin snapshot without touching the network.
 pub fn origin_snapshot(repo_path: &Path, selected: Option<&str>) -> Result<OriginSnapshot> {
     let remotes = list_remotes(repo_path)?;
-    let effective = effective_remote_name(&remotes, selected);
+    let upstream = branch_upstream(repo_path).unwrap_or_default();
+    let effective = effective_remote_name_with_upstream(&remotes, selected, upstream.as_ref());
     let sync = sync_graph(repo_path, effective.as_deref())?;
     Ok(OriginSnapshot {
         remotes,
@@ -1179,20 +1264,22 @@ pub fn pull_remote(
         .map_err(|err| anyhow::anyhow!(redact_text(&format!("{err:#}"), &secret_refs)))?;
     let (branch, local_oid) = check_pull_allowed(repo_path)?;
     let repo = open_repo(repo_path)?;
-    let remote_ref_name = remote_branch_ref(remote_name, &branch);
+    let remote_branch = tracked_remote_branch(&repo, remote_name, &branch);
+    let remote_short = format!("{remote_name}/{remote_branch}");
+    let remote_ref_name = remote_branch_ref(remote_name, &remote_branch);
     let Some(remote_oid) = repo
         .find_reference(&remote_ref_name)
         .ok()
         .and_then(|reference| reference.target())
     else {
         return Err(anyhow::anyhow!(
-            "pull refused: remote branch {remote_name}/{branch} does not exist yet; push first to create it"
+            "pull refused: remote branch {remote_short} does not exist yet; push first to create it"
         ));
     };
     if local_oid == remote_oid {
         return Ok(PullOutcome {
             kind: PullOutcomeKind::UpToDate,
-            message: format!("Already up to date with {remote_name}/{branch}."),
+            message: format!("Already up to date with {remote_short}."),
             oid: Some(remote_oid.to_string()),
         });
     }
@@ -1203,7 +1290,7 @@ pub fn pull_remote(
         return Ok(PullOutcome {
             kind: PullOutcomeKind::AheadOnly,
             message: format!(
-                "Already up to date; local branch {branch} is ahead of {remote_name}/{branch}."
+                "Already up to date; local branch {branch} is ahead of {remote_short}."
             ),
             oid: Some(local_oid.to_string()),
         });
@@ -1237,7 +1324,7 @@ pub fn pull_remote(
             .context("failed to check out pulled commits")?;
         return Ok(PullOutcome {
             kind: PullOutcomeKind::FastForward,
-            message: format!("Fast-forwarded {branch} to {remote_name}/{branch}."),
+            message: format!("Fast-forwarded {branch} to {remote_short}."),
             oid: Some(remote_oid.to_string()),
         });
     }
@@ -1248,7 +1335,7 @@ pub fn pull_remote(
         .context("failed to merge remote changes")?;
     if index.has_conflicts() {
         return Err(anyhow::anyhow!(
-            "pull merge stopped: {branch} and {remote_name}/{branch} conflict. \
+            "pull merge stopped: {branch} and {remote_short} conflict. \
              No merge commit was created; resolve the conflict with a manual merge, then commit."
         ));
     }
@@ -1260,7 +1347,7 @@ pub fn pull_remote(
         .context("failed to resolve merged tree")?;
     check_untracked_collisions(&repo, repo_path, local_commit.tree_id(), tree_oid)?;
     let signature = local_signature(&repo)?;
-    let message = format!("Merge remote-tracking branch '{remote_name}/{branch}' into {branch}");
+    let message = format!("Merge remote-tracking branch '{remote_short}' into {branch}");
     let merge_oid = repo
         .commit(
             Some(&format!("refs/heads/{branch}")),
@@ -1277,7 +1364,7 @@ pub fn pull_remote(
         .context("failed to check out merge result")?;
     Ok(PullOutcome {
         kind: PullOutcomeKind::MergeCommit,
-        message: format!("Merged {remote_name}/{branch} into {branch}."),
+        message: format!("Merged {remote_short} into {branch}."),
         oid: Some(merge_oid.to_string()),
     })
 }
@@ -1350,16 +1437,17 @@ pub fn prepare_force_push(
     fetch_remote(repo_path, remote_name, session.clone(), pref.clone())?;
     let repo = open_repo(repo_path)?;
     let (branch, local_oid) = current_branch(&repo)?;
+    let remote_branch = tracked_remote_branch(&repo, remote_name, &branch);
     let tip = remote_tip(
         &repo,
         remote_name,
-        &branch,
+        &remote_branch,
         session.as_ref(),
         pref.as_ref(),
         repo_path,
     );
     Ok(ForcePushPlan {
-        refspec: format!("+refs/heads/{branch}:refs/heads/{branch}"),
+        refspec: format!("+refs/heads/{branch}:refs/heads/{remote_branch}"),
         branch,
         remote_name: remote_name.to_string(),
         local_oid: local_oid.to_string(),
@@ -1372,8 +1460,11 @@ pub fn prepare_force_push(
 /// `expected_remote_tip` is the force-push lease: `Some(Some(oid))`
 /// (or `Some(None)` for "must not exist") requires the remote tip,
 /// freshly fetched and listed, to still match; `None` skips the check
-/// for a normal push. When the branch has no upstream yet, one is set
-/// to `<remote>/<branch>` after a successful push.
+/// for a normal push. The destination branch is the configured
+/// upstream's merge branch when `remote_name` is the branch's
+/// upstream remote, else the local branch name. When the branch has
+/// no upstream yet, one is set to `<remote>/<destination>` after a
+/// successful push.
 pub fn push_remote(
     repo_path: &Path,
     remote_name: &str,
@@ -1386,10 +1477,11 @@ pub fn push_remote(
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let repo = open_repo(repo_path)?;
     let (branch, local_oid) = current_branch(&repo)?;
+    let remote_branch = tracked_remote_branch(&repo, remote_name, &branch);
     let refspec = if force {
-        format!("+refs/heads/{branch}:refs/heads/{branch}")
+        format!("+refs/heads/{branch}:refs/heads/{remote_branch}")
     } else {
-        format!("refs/heads/{branch}:refs/heads/{branch}")
+        format!("refs/heads/{branch}:refs/heads/{remote_branch}")
     };
     let mut remote_tip_before: Option<String> = None;
     if force {
@@ -1403,7 +1495,7 @@ pub fn push_remote(
         let actual = remote_tip(
             &repo,
             remote_name,
-            &branch,
+            &remote_branch,
             session.as_ref(),
             pref.as_ref(),
             repo_path,
@@ -1458,7 +1550,7 @@ pub fn push_remote(
     }
     // Record the pushed tip locally and set upstream when missing.
     let repo = open_repo(repo_path)?;
-    let tracking_ref = remote_branch_ref(remote_name, &branch);
+    let tracking_ref = remote_branch_ref(remote_name, &remote_branch);
     match repo.find_reference(&tracking_ref) {
         Ok(mut reference) => {
             let _ = reference.set_target(local_oid, "FGCommit push");
@@ -1471,7 +1563,7 @@ pub fn push_remote(
     if let Ok(mut local_branch) = repo.find_branch(&branch, BranchType::Local)
         && local_branch.upstream().is_err()
     {
-        let upstream_name = format!("{remote_name}/{branch}");
+        let upstream_name = format!("{remote_name}/{remote_branch}");
         local_branch
             .set_upstream(Some(&upstream_name))
             .with_context(|| format!("failed to set upstream {tracking_ref}"))?;
@@ -1489,9 +1581,9 @@ pub fn push_remote(
 #[cfg(test)]
 mod tests {
     use super::{
-        CredentialKind, RemoteInfo, credential_attempt_order, default_remote_name,
-        effective_remote_name, is_ssh_url, parse_remote_host_user, redact_text, redact_url,
-        verify_force_push_guard,
+        BranchUpstream, CredentialKind, RemoteInfo, credential_attempt_order, default_remote_name,
+        effective_remote_name, effective_remote_name_with_upstream, is_ssh_url,
+        parse_remote_host_user, redact_text, redact_url, verify_force_push_guard,
     };
     use std::path::Path;
 
@@ -1521,6 +1613,43 @@ mod tests {
         assert_eq!(
             effective_remote_name(&[remote("a"), remote("b")], Some("gone")),
             Some("a".to_string())
+        );
+    }
+
+    #[test]
+    fn effective_remote_prefers_selection_then_upstream_then_default() {
+        let remotes = vec![remote("origin"), remote("upstream")];
+        let upstream = BranchUpstream {
+            remote_name: "upstream".to_string(),
+            remote_branch: "develop".to_string(),
+        };
+        // No manual selection: the configured upstream wins over `origin`.
+        assert_eq!(
+            effective_remote_name_with_upstream(&remotes, None, Some(&upstream)),
+            Some("upstream".to_string())
+        );
+        // An explicit selection still wins over the upstream.
+        assert_eq!(
+            effective_remote_name_with_upstream(&remotes, Some("origin"), Some(&upstream)),
+            Some("origin".to_string())
+        );
+        // A stale selection falls back to the upstream, not the default.
+        assert_eq!(
+            effective_remote_name_with_upstream(&remotes, Some("gone"), Some(&upstream)),
+            Some("upstream".to_string())
+        );
+        // An upstream remote that no longer exists is ignored.
+        let stale = BranchUpstream {
+            remote_name: "gone".to_string(),
+            remote_branch: "main".to_string(),
+        };
+        assert_eq!(
+            effective_remote_name_with_upstream(&remotes, None, Some(&stale)),
+            Some("origin".to_string())
+        );
+        assert_eq!(
+            effective_remote_name_with_upstream(&remotes, None, None),
+            Some("origin".to_string())
         );
     }
 
