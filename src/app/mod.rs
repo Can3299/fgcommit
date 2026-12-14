@@ -29,11 +29,13 @@ use crate::theme;
 use crate::widgets::text_area::TextAreaView;
 use crate::widgets::text_field::{TextFieldEvent, TextFieldView};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, PromptLevel,
-    PromptResponse, ScrollHandle, Size, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    actions, div, prelude::*, px, size,
+    AnyElement, App, AssetSource, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, PromptLevel, PromptResponse, ScrollHandle, SharedString, Size, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, img, prelude::*, px, size,
+    svg,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -71,6 +73,62 @@ const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦
 /// Background content-load outcome plus the disk fingerprint captured
 /// inside the job before reading (mtime, size).
 type ContentLoadResult = Result<(Result<String, String>, Option<(SystemTime, u64)>), String>;
+
+/// Folder name shown after `Repo: ` in the header.
+fn repo_folder_name(path: &Path) -> String {
+    match path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => name,
+        None => path.display().to_string(),
+    }
+}
+
+/// Total height of the Changes rows (fixed row height plus gaps), used
+/// for the custom scrollbar geometry.
+fn changes_content_height(file_count: usize) -> f32 {
+    if file_count == 0 {
+        0.0
+    } else {
+        file_count as f32 * theme::CHANGES_ROW_HEIGHT
+            + (file_count - 1) as f32 * theme::CHANGES_ROW_GAP
+    }
+}
+
+/// Scrollbar thumb `(height, top)` for a viewport of `viewport_height`
+/// showing `content_height` of content scrolled by `scroll_offset_y`
+/// (a GPUI scroll offset: `0` at the top, increasingly negative).
+fn changes_scrollbar_geometry(
+    viewport_height: f32,
+    content_height: f32,
+    scroll_offset_y: f32,
+) -> (f32, f32) {
+    if viewport_height <= 0.0 || content_height <= viewport_height {
+        return (viewport_height.max(0.0), 0.0);
+    }
+    let thumb_height = (viewport_height * viewport_height / content_height)
+        .max(theme::SCROLLBAR_MIN_THUMB_HEIGHT)
+        .min(viewport_height);
+    let max_offset = content_height - viewport_height;
+    let fraction = if max_offset > 0.0 {
+        (-scroll_offset_y / max_offset).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_top = fraction * (viewport_height - thumb_height);
+    (thumb_height, thumb_top)
+}
+
+/// In-progress drag of the Changes scrollbar thumb: the cursor's
+/// absolute Y at drag start and the scrolled amount (positive pixels
+/// past the top) at that moment.
+#[derive(Debug, Clone, Copy)]
+struct ChangesScrollDrag {
+    start_y: f32,
+    start_offset: f32,
+}
 
 /// Current spinner glyph for the working indicator.
 fn spinner_glyph(frame: usize) -> char {
@@ -266,6 +324,8 @@ pub struct AppView {
     /// Scroll handle of the Changes file list, which scrolls on its own
     /// once more than `theme::CHANGES_VISIBLE_ROWS` files are present.
     changes_scroll: ScrollHandle,
+    /// Active drag of the Changes scrollbar thumb, if any.
+    changes_scroll_drag: Option<ChangesScrollDrag>,
 }
 
 impl AppView {
@@ -333,6 +393,7 @@ impl AppView {
             working_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             changes_scroll: ScrollHandle::new(),
+            changes_scroll_drag: None,
         };
         view.refresh_status(cx, true);
         view.load_history(cx, false);
@@ -1391,6 +1452,7 @@ impl AppView {
                                 view.working_scroll = ScrollHandle::new();
                                 view.detail_scroll = ScrollHandle::new();
                                 view.changes_scroll = ScrollHandle::new();
+                                view.changes_scroll_drag = None;
                                 let state = &mut view.state;
                                 state.repo_path = workdir;
                                 state.repo_error = None;
@@ -3525,16 +3587,26 @@ fn overlay_backdrop(
         .into_any_element()
 }
 
-/// Accent "Open repo..." header button.
+/// Accent "Open repo..." header button with a folder icon.
 fn open_button() -> gpui::Stateful<gpui::Div> {
     div()
         .id("open-repo")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
         .px_3()
         .py_1()
         .rounded(px(theme::RADIUS_BUTTON))
         .bg(theme::accent())
         .text_color(theme::text_on_light_accent())
         .text_size(px(theme::TEXT_SIZE_BUTTON))
+        .child(
+            svg()
+                .path("icons/folder-open.svg")
+                .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                .text_color(theme::text_on_light_accent()),
+        )
         .child("Open repo...")
 }
 
@@ -4799,20 +4871,113 @@ impl AppView {
             );
         }
         // Past five files the list scrolls in its own viewport (the
-        // header above stays fixed); at five or fewer it renders at its
-        // natural height with no scrollbar, as before.
+        // header above stays fixed) with a visible scrollbar; at five
+        // or fewer it renders at its natural height with no scrollbar.
+        // The inner viewport stops scroll-event propagation so wheel
+        // gestures over the list never move the outer left pane.
         if !files_empty {
             let file_list: AnyElement = if self.state.files.len() > theme::CHANGES_VISIBLE_ROWS {
-                div()
+                let viewport_height = theme::CHANGES_MAX_HEIGHT;
+                let content_height = changes_content_height(self.state.files.len());
+                let scroll_offset_y = f32::from(self.changes_scroll.offset().y);
+                let (thumb_height, thumb_top) =
+                    changes_scrollbar_geometry(viewport_height, content_height, scroll_offset_y);
+                let scroll_view = div()
                     .id("changes-file-list")
                     .flex()
                     .flex_col()
                     .gap_1()
                     .w_full()
-                    .max_h(px(theme::CHANGES_MAX_HEIGHT))
-                    .overflow_scroll()
+                    .max_h(px(viewport_height))
+                    .overflow_y_scroll()
+                    .scrollbar_width(px(theme::SCROLLBAR_WIDTH))
                     .track_scroll(&self.changes_scroll)
-                    .children(rows)
+                    .on_scroll(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .children(rows);
+                let drag_move = move |view: &mut Self,
+                                      ev: &MouseMoveEvent,
+                                      _window: &mut Window,
+                                      cx: &mut Context<Self>| {
+                    let Some(drag) = view.changes_scroll_drag else {
+                        return;
+                    };
+                    let viewport_height = theme::CHANGES_MAX_HEIGHT;
+                    let content_height = changes_content_height(view.state.files.len());
+                    let max_offset = (content_height - viewport_height).max(0.0);
+                    let scale = if viewport_height > 0.0 {
+                        content_height / viewport_height
+                    } else {
+                        1.0
+                    };
+                    let delta = (f32::from(ev.position.y) - drag.start_y) * scale;
+                    let new_offset = (drag.start_offset + delta).clamp(0.0, max_offset);
+                    view.changes_scroll
+                        .set_offset(Point::new(px(0.0), px(-new_offset)));
+                    cx.notify();
+                };
+                div()
+                    .id("changes-file-list-viewport")
+                    .relative()
+                    .w_full()
+                    .on_mouse_move(entity_handler(entity.clone(), drag_move))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        entity_handler(
+                            entity.clone(),
+                            |view: &mut Self,
+                             _ev: &MouseUpEvent,
+                             _window: &mut Window,
+                             cx: &mut Context<Self>| {
+                                if view.changes_scroll_drag.is_some() {
+                                    view.changes_scroll_drag = None;
+                                    cx.notify();
+                                }
+                            },
+                        ),
+                    )
+                    .child(scroll_view)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(theme::SCROLLBAR_WIDTH))
+                            .rounded(px(theme::RADIUS_ICON_BUTTON))
+                            .bg(theme::scrollbar_track_color())
+                            .child(
+                                div()
+                                    .id("changes-scroll-thumb")
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(px(thumb_top))
+                                    .h(px(thumb_height))
+                                    .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                    .bg(theme::scrollbar_thumb_color())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        entity_handler(
+                                            entity.clone(),
+                                            |view: &mut Self,
+                                             ev: &MouseDownEvent,
+                                             _window: &mut Window,
+                                             _cx: &mut Context<Self>| {
+                                                view.changes_scroll_drag =
+                                                    Some(ChangesScrollDrag {
+                                                        start_y: f32::from(ev.position.y),
+                                                        start_offset: -f32::from(
+                                                            view.changes_scroll.offset().y,
+                                                        ),
+                                                    });
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -6794,23 +6959,17 @@ impl Render for AppView {
                     .border_b_1()
                     .border_color(theme::border_color())
                     .bg(theme::surface_raised())
+                    .child(img("icons/fgcommit.svg").size(px(theme::HEADER_ICON_SIZE)))
                     .child(
                         div()
                             .text_size(px(theme::TEXT_SIZE_TITLE))
                             .text_color(theme::accent())
                             .child("FGCommit"),
                     )
-                    .child(finish_button(
-                        open_button(),
-                        false,
-                        theme::accent_hover(),
-                        theme::accent_pressed(),
-                        cx.listener(Self::on_open_clicked),
-                    ))
                     .child(
                         div()
                             .text_color(theme::text_muted())
-                            .child(format!("Repo: {}", self.state.repo_path.display())),
+                            .child(format!("Repo: {}", repo_folder_name(&self.state.repo_path))),
                     )
                     .child(
                         div()
@@ -6825,7 +6984,14 @@ impl Render for AppView {
                             } else {
                                 String::new()
                             }),
-                    ),
+                    )
+                    .child(finish_button(
+                        open_button(),
+                        false,
+                        theme::accent_hover(),
+                        theme::accent_pressed(),
+                        cx.listener(Self::on_open_clicked),
+                    )),
             )
             .child(self.render_repo_banner(cx))
             // Body: two panes. The whole left column scrolls as one page.
@@ -6875,6 +7041,34 @@ impl Render for AppView {
 /// `packaging/common/fgcommit.svg` into `assets/fgcommit.png`.
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../assets/fgcommit.png");
 
+/// Logo SVG served to `img("icons/fgcommit.svg")` in the header.
+const FGCOMMIT_SVG: &[u8] = include_bytes!("../../packaging/common/fgcommit.svg");
+/// Folder-open icon SVG served to `svg().path("icons/folder-open.svg")`
+/// in the Open repo button.
+const FOLDER_OPEN_SVG: &[u8] = include_bytes!("../../assets/icons/folder-open.svg");
+
+/// Asset source for the embedded header SVGs.
+struct EmbeddedAssets;
+
+impl AssetSource for EmbeddedAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "icons/fgcommit.svg" => Some(Cow::Borrowed(FGCOMMIT_SVG)),
+            "icons/folder-open.svg" => Some(Cow::Borrowed(FOLDER_OPEN_SVG)),
+            _ => None,
+        })
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        let paths = ["icons/fgcommit.svg", "icons/folder-open.svg"];
+        Ok(paths
+            .iter()
+            .filter(|candidate| candidate.starts_with(path))
+            .map(|candidate| SharedString::from(*candidate))
+            .collect())
+    }
+}
+
 /// Decode the embedded PNG into the window icon (X11; Wayland uses the
 /// `fgcommit` app_id + desktop file). `None` (with a warning log) when
 /// undecodable, so the app still starts without an icon.
@@ -6890,75 +7084,78 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 
 /// Build and run the GPUI application.
 pub fn run() {
-    gpui_platform::application().run(|cx: &mut App| {
-        crate::widgets::text_field::init(cx);
-        crate::widgets::text_area::init(cx);
-        // GPUI's static Keystroke::parse rejects the secondary modifier
-        // alias (it needs parse_with_os); use platform literals instead:
-        // Ctrl elsewhere, Cmd on macOS.
-        #[cfg(not(target_os = "macos"))]
-        let quit_key = KeyBinding::new("ctrl-q", QuitApp, None);
-        #[cfg(target_os = "macos")]
-        let quit_key = KeyBinding::new("cmd-q", QuitApp, None);
-        cx.bind_keys([
-            quit_key,
-            KeyBinding::new("escape", CloseOverlays, None),
-            KeyBinding::new("escape", PromptCancel, Some("FgPrompt")),
-        ]);
-        // Render modal confirmations with the dark theme instead of
-        // GPUI's default light fallback prompt.
-        cx.set_prompt_builder(|_level, message, detail, answers, handle, window, cx| {
-            let view = cx.new(|cx| ThemePromptView {
-                message: message.to_string(),
-                detail: detail.map(str::to_string),
-                actions: answers.iter().map(|a| a.label().clone()).collect(),
-                focus: cx.focus_handle(),
+    gpui_platform::application()
+        .with_assets(EmbeddedAssets)
+        .run(|cx: &mut App| {
+            crate::widgets::text_field::init(cx);
+            crate::widgets::text_area::init(cx);
+            // GPUI's static Keystroke::parse rejects the secondary modifier
+            // alias (it needs parse_with_os); use platform literals instead:
+            // Ctrl elsewhere, Cmd on macOS.
+            #[cfg(not(target_os = "macos"))]
+            let quit_key = KeyBinding::new("ctrl-q", QuitApp, None);
+            #[cfg(target_os = "macos")]
+            let quit_key = KeyBinding::new("cmd-q", QuitApp, None);
+            cx.bind_keys([
+                quit_key,
+                KeyBinding::new("escape", CloseOverlays, None),
+                KeyBinding::new("escape", PromptCancel, Some("FgPrompt")),
+            ]);
+            // Render modal confirmations with the dark theme instead of
+            // GPUI's default light fallback prompt.
+            cx.set_prompt_builder(|_level, message, detail, answers, handle, window, cx| {
+                let view = cx.new(|cx| ThemePromptView {
+                    message: message.to_string(),
+                    detail: detail.map(str::to_string),
+                    actions: answers.iter().map(|a| a.label().clone()).collect(),
+                    focus: cx.focus_handle(),
+                });
+                handle.with_view(view, window, cx)
             });
-            handle.with_view(view, window, cx)
-        });
-        // QuitApp is handled on the root view (see `on_quit_pressed`) so a
-        // background git operation can never be interrupted mid-sequence
-        // by an unconditional app-level quit.
+            // QuitApp is handled on the root view (see `on_quit_pressed`) so a
+            // background git operation can never be interrupted mid-sequence
+            // by an unconditional app-level quit.
 
-        let bounds = Bounds::centered(
-            None,
-            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-            cx,
-        );
-        let opening = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("FGCommit — Git Commit GUI".into()),
+            let bounds = Bounds::centered(
+                None,
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                cx,
+            );
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("FGCommit — Git Commit GUI".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some("fgcommit".to_string()),
+                    icon: window_icon(),
                     ..Default::default()
-                }),
-                app_id: Some("fgcommit".to_string()),
-                icon: window_icon(),
-                ..Default::default()
-            },
-            |_, cx| cx.new(AppView::new),
-        );
-        cx.spawn(async move |cx| match opening.await {
-            Ok(window) => {
-                if let Err(err) = window.update(cx, |view, window, cx| {
-                    let focus_handle = view.title_input.focus_handle(cx);
-                    window.focus(&focus_handle, cx);
-                    cx.activate(true);
-                }) {
-                    log::error!("failed to focus commit title field: {err:#}");
+                },
+                |_, cx| cx.new(AppView::new),
+            );
+            cx.spawn(async move |cx| match opening.await {
+                Ok(window) => {
+                    if let Err(err) = window.update(cx, |view, window, cx| {
+                        let focus_handle = view.title_input.focus_handle(cx);
+                        window.focus(&focus_handle, cx);
+                        cx.activate(true);
+                    }) {
+                        log::error!("failed to focus commit title field: {err:#}");
+                    }
                 }
-            }
-            Err(err) => log::error!("failed to open window: {err:#}"),
-        })
-        .detach();
-    });
+                Err(err) => log::error!("failed to open window: {err:#}"),
+            })
+            .detach();
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SPINNER_FRAMES, menu_offset, open_tab_refresh_paths, should_close_menu, spinner_glyph,
+        EmbeddedAssets, SPINNER_FRAMES, changes_content_height, changes_scrollbar_geometry,
+        menu_offset, open_tab_refresh_paths, repo_folder_name, should_close_menu, spinner_glyph,
     };
     use crate::app::state::{AppState, DiffTab};
     use std::path::PathBuf;
@@ -6981,6 +7178,76 @@ mod tests {
     #[test]
     fn window_icon_decodes_for_taskbar() {
         assert!(super::window_icon().is_some());
+    }
+
+    #[test]
+    fn repo_folder_name_shows_only_the_last_component() {
+        assert_eq!(
+            repo_folder_name(std::path::Path::new("/home/user/projects/fgcommit")),
+            "fgcommit"
+        );
+        assert_eq!(repo_folder_name(std::path::Path::new("/tmp/demo/")), "demo");
+        assert_eq!(repo_folder_name(std::path::Path::new("/")), "/");
+        assert_eq!(repo_folder_name(std::path::Path::new("repo")), "repo");
+    }
+
+    #[test]
+    fn changes_content_height_counts_rows_and_gaps() {
+        assert_eq!(changes_content_height(0), 0.0);
+        assert_eq!(changes_content_height(1), 32.0);
+        assert_eq!(
+            changes_content_height(crate::theme::CHANGES_VISIBLE_ROWS),
+            crate::theme::CHANGES_MAX_HEIGHT
+        );
+        assert_eq!(changes_content_height(6), 212.0);
+    }
+
+    #[test]
+    fn changes_scrollbar_geometry_tracks_the_scroll_offset() {
+        let viewport = crate::theme::CHANGES_MAX_HEIGHT;
+        let content = changes_content_height(6);
+        let (thumb_height, thumb_top) = changes_scrollbar_geometry(viewport, content, 0.0);
+        assert!((thumb_height - viewport * viewport / content).abs() < 0.01);
+        assert_eq!(thumb_top, 0.0);
+
+        let max_offset = content - viewport;
+        let (thumb_height, thumb_top) = changes_scrollbar_geometry(viewport, content, -max_offset);
+        assert!((thumb_top + thumb_height - viewport).abs() < 0.01);
+
+        // Content that fits the viewport fills the track.
+        assert_eq!(
+            changes_scrollbar_geometry(viewport, viewport, -10.0),
+            (viewport, 0.0)
+        );
+    }
+
+    #[test]
+    fn embedded_assets_serve_the_header_svgs() {
+        use gpui::AssetSource as _;
+        let assets = EmbeddedAssets;
+        let logo = assets
+            .load("icons/fgcommit.svg")
+            .expect("logo load must succeed")
+            .expect("logo asset must exist");
+        assert!(logo.starts_with(b"<svg"));
+        let folder = assets
+            .load("icons/folder-open.svg")
+            .expect("folder icon load must succeed")
+            .expect("folder icon asset must exist");
+        assert!(folder.starts_with(b"<svg"));
+        assert!(
+            assets
+                .load("icons/missing.svg")
+                .expect("missing load must succeed")
+                .is_none()
+        );
+        assert_eq!(
+            assets
+                .list("icons/")
+                .expect("asset list must succeed")
+                .len(),
+            2
+        );
     }
 
     #[test]

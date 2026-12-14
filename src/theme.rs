@@ -279,6 +279,16 @@ pub fn hunk_gap_border() -> Rgba {
     rgba(0.616, 0.737, 0.980, 0.40)
 }
 
+/// Scrollbar track background (Changes list when it overflows).
+pub fn scrollbar_track_color() -> Rgba {
+    rgba(1.0, 1.0, 1.0, 0.04)
+}
+
+/// Scrollbar thumb color: the accent at reduced alpha.
+pub fn scrollbar_thumb_color() -> Rgba {
+    rgba(0.616, 0.737, 0.980, 0.55)
+}
+
 /// Row background for file entries.
 pub fn row_background() -> Rgba {
     rgba(1.0, 1.0, 1.0, 0.03)
@@ -355,6 +365,15 @@ pub const CHANGES_ROW_GAP: f32 = 4.0;
 /// Scroll viewport height showing exactly `CHANGES_VISIBLE_ROWS` rows.
 pub const CHANGES_MAX_HEIGHT: f32 = CHANGES_VISIBLE_ROWS as f32 * CHANGES_ROW_HEIGHT
     + (CHANGES_VISIBLE_ROWS - 1) as f32 * CHANGES_ROW_GAP;
+/// Width of the Changes-list scrollbar gutter (track and thumb).
+pub const SCROLLBAR_WIDTH: f32 = 8.0;
+/// Minimum scrollbar thumb height, so the thumb stays grabbable for
+/// very long change lists.
+pub const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 24.0;
+/// Side length of the logo shown left of the `FGCommit` header label.
+pub const HEADER_ICON_SIZE: f32 = 22.0;
+/// Side length of the icon inside the header's Open repo button.
+pub const HEADER_BUTTON_ICON_SIZE: f32 = 16.0;
 
 /// Width of the left-hand pane (file list + commit panel).
 pub const PANE_WIDTH: f32 = 400.0;
