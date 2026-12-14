@@ -10,10 +10,14 @@
 //! executor via the existing `spawn_bg` pattern with repo-generation
 //! guards, exactly like the other panels.
 
-use super::{AppView, entity_handler, finish_button, menu_button};
-use crate::app::state::{OriginForm, OriginOpKind};
+use super::{
+    AppView, entity_handler, finish_button, menu_button, overlay_backdrop, with_button_tooltip,
+};
+use crate::app::repository_store::RemoteOrderPreference;
+use crate::app::state::{OriginForm, OriginOpKind, OriginState, identity_initials, move_remote};
 use crate::git::remote::{
-    ForcePushPlan, RemoteCredentialPreference, SessionCredential, SyncCommit, SyncStateKind,
+    ForcePushPlan, IdentityProfile, RemoteCredentialPreference, SessionCredential, SyncCommit,
+    SyncStateKind,
 };
 use crate::theme;
 use crate::widgets::text_field::TextFieldView;
@@ -40,6 +44,9 @@ pub struct OriginInputs {
     pub cred_username: Entity<TextFieldView>,
     pub cred_password: Entity<TextFieldView>,
     pub cred_ssh_key: Entity<TextFieldView>,
+    /// Git identity editor fields used by the profile settings popup.
+    pub profile_name: Entity<TextFieldView>,
+    pub profile_email: Entity<TextFieldView>,
 }
 
 impl OriginInputs {
@@ -55,6 +62,8 @@ impl OriginInputs {
                 TextFieldView::new_masked(cx, "Password or token (session only, never saved)")
             }),
             cred_ssh_key: cx.new(|cx| TextFieldView::new(cx, "SSH private key path (optional)")),
+            profile_name: cx.new(|cx| TextFieldView::new(cx, "Full name")),
+            profile_email: cx.new(|cx| TextFieldView::new(cx, "Email address")),
         }
     }
 
@@ -76,6 +85,8 @@ impl OriginInputs {
         self.set(&self.cred_username, "", cx);
         self.clear_password(cx);
         self.set(&self.cred_ssh_key, "", cx);
+        self.set(&self.profile_name, "", cx);
+        self.set(&self.profile_email, "", cx);
     }
 
     pub fn text_of(&self, entity: &Entity<TextFieldView>, cx: &App) -> String {
@@ -226,6 +237,7 @@ impl AppView {
             return;
         }
         self.state.origin.selected_remote = Some(name);
+        self.state.origin.remote_dropdown_open = false;
         self.state.origin.form = OriginForm::None;
         self.state.origin.pending_op = None;
         self.state.origin.auth_reprompted = false;
@@ -697,6 +709,7 @@ impl AppView {
                     Ok(new_name) => {
                         view.state.origin.form = OriginForm::None;
                         view.state.origin.selected_remote = Some(new_name.clone());
+                        view.append_remote_order(&new_name, cx);
                         view.show_success(format!("Added remote \"{new_name}\"."), cx);
                         view.refresh_status(cx, false);
                         view.load_history(cx, false);
@@ -810,6 +823,7 @@ impl AppView {
                             view.state.origin.selected_remote = Some(name.clone());
                         }
                         view.rename_origin_preference(&old_for_apply, &name, cx);
+                        view.rename_remote_order(&old_for_apply, &name, cx);
                         view.show_success(format!("Renamed remote to \"{name}\"."), cx);
                         view.refresh_status(cx, false);
                         view.load_history(cx, false);
@@ -887,6 +901,7 @@ impl AppView {
                                     view.state.origin.selected_remote = None;
                                 }
                                 view.remove_origin_preference(&removed, cx);
+                                view.remove_remote_order(&removed, cx);
                                 view.show_success(format!("Removed remote \"{removed}\"."), cx);
                                 view.refresh_status(cx, false);
                                 view.load_history(cx, false);
@@ -969,6 +984,371 @@ impl AppView {
         self.origin_inputs.clear_all(cx);
     }
 
+    // -- Popover / settings lifecycle -----------------------------------------
+
+    pub(crate) fn toggle_remote_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.state.origin.toggle_remote_dropdown();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_profile_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.state.origin.toggle_profile_dropdown();
+        cx.notify();
+    }
+
+    pub(crate) fn open_origin_settings(&mut self, cx: &mut Context<Self>) {
+        self.state.origin.open_origin_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn close_origin_settings(&mut self, cx: &mut Context<Self>) {
+        self.state.origin.origin_settings_open = false;
+        self.state.origin.form = OriginForm::None;
+        cx.notify();
+    }
+
+    pub(crate) fn close_profile_settings(&mut self, cx: &mut Context<Self>) {
+        self.state.origin.profile_settings_open = false;
+        cx.notify();
+    }
+
+    // -- Remote display order ---------------------------------------------------
+
+    fn current_repo_key(&self) -> String {
+        self.state.repo_path.to_string_lossy().into_owned()
+    }
+
+    /// Persist the current in-memory remote order for this repository.
+    fn persist_current_remote_order(&mut self, cx: &mut Context<Self>) {
+        let repo = self.current_repo_key();
+        let names: Vec<String> = self
+            .state
+            .origin
+            .remotes
+            .iter()
+            .map(|remote| remote.name.clone())
+            .collect();
+        self.remote_orders.retain(|order| order.repo != repo);
+        self.remote_orders
+            .push(RemoteOrderPreference { repo, names });
+        self.persist_repositories(cx, true);
+    }
+
+    /// Append a newly added remote to the saved order (when one exists
+    /// for this repository; otherwise snapshots keep alphabetical order).
+    fn append_remote_order(&mut self, name: &str, cx: &mut Context<Self>) {
+        let repo = self.current_repo_key();
+        let Some(order) = self.remote_orders.iter_mut().find(|o| o.repo == repo) else {
+            return;
+        };
+        if !order.names.iter().any(|existing| existing == name) {
+            order.names.push(name.to_string());
+        }
+        self.persist_repositories(cx, true);
+    }
+
+    fn rename_remote_order(&mut self, old_name: &str, new_name: &str, cx: &mut Context<Self>) {
+        let repo = self.current_repo_key();
+        let Some(order) = self.remote_orders.iter_mut().find(|o| o.repo == repo) else {
+            return;
+        };
+        for existing in &mut order.names {
+            if existing == old_name {
+                *existing = new_name.to_string();
+            }
+        }
+        self.persist_repositories(cx, true);
+    }
+
+    fn remove_remote_order(&mut self, name: &str, cx: &mut Context<Self>) {
+        let repo = self.current_repo_key();
+        let Some(order) = self.remote_orders.iter_mut().find(|o| o.repo == repo) else {
+            return;
+        };
+        order.names.retain(|existing| existing != name);
+        self.persist_repositories(cx, true);
+    }
+
+    /// Move the remote at `index` one step up or down in the Settings
+    /// list and persist the new display order for this repository.
+    pub(crate) fn move_remote_by(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        let len = self.state.origin.remotes.len();
+        let target = if up {
+            index.checked_sub(1)
+        } else {
+            (index + 1 < len).then_some(index + 1)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        if move_remote(&mut self.state.origin.remotes, index, target) {
+            self.persist_current_remote_order(cx);
+            cx.notify();
+        }
+    }
+
+    /// Select `name` and open its URL edit form (Settings popup rows).
+    pub(crate) fn open_edit_remote_named(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.select_origin_remote(name, cx);
+        self.open_edit_remote_form(cx);
+    }
+
+    /// Select `name` and open its rename form (Settings popup rows).
+    pub(crate) fn open_rename_remote_named(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.select_origin_remote(name, cx);
+        self.open_rename_remote_form(cx);
+    }
+
+    // -- Identity profiles -------------------------------------------------------
+
+    fn matching_identity_profile(&self) -> Option<IdentityProfile> {
+        OriginState::matching_profile(&self.state.origin.identity, &self.identity_profiles).cloned()
+    }
+
+    /// Insert `profile`, replacing `original` in place when editing one.
+    fn upsert_identity_profile(
+        &mut self,
+        profile: &IdentityProfile,
+        original: Option<&IdentityProfile>,
+    ) {
+        if let Some(old) = original
+            && let Some(position) = self
+                .identity_profiles
+                .iter()
+                .position(|existing| existing == old)
+        {
+            self.identity_profiles[position] = profile.clone();
+            return;
+        }
+        if !self.identity_profiles.contains(profile) {
+            self.identity_profiles.push(profile.clone());
+        }
+    }
+
+    /// Load the current repository identity into the profile editor
+    /// fields and set the draft to editing it.
+    fn load_current_identity_into_editor(&mut self, cx: &mut Context<Self>) {
+        let identity = &self.state.origin.identity;
+        let name = identity.name.clone().unwrap_or_default();
+        let email = identity.email.clone().unwrap_or_default();
+        self.origin_inputs
+            .set(&self.origin_inputs.profile_name, &name, cx);
+        self.origin_inputs
+            .set(&self.origin_inputs.profile_email, &email, cx);
+        self.state.origin.profile_draft_is_new = false;
+        self.state.origin.profile_draft_original = self.matching_identity_profile();
+        self.pending_focus = Some(self.origin_inputs.profile_name.clone());
+    }
+
+    /// Open the profile settings popup editing the current identity.
+    pub(crate) fn open_profile_settings_current(&mut self, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.state.origin.close_popups();
+        self.state.origin.profile_settings_open = true;
+        self.load_current_identity_into_editor(cx);
+        cx.notify();
+    }
+
+    /// Open the profile settings popup with a blank new-account draft.
+    pub(crate) fn open_profile_settings_add(&mut self, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.state.origin.close_popups();
+        self.state.origin.profile_settings_open = true;
+        self.state.origin.profile_draft_is_new = true;
+        self.state.origin.profile_draft_original = None;
+        self.origin_inputs
+            .set(&self.origin_inputs.profile_name, "", cx);
+        self.origin_inputs
+            .set(&self.origin_inputs.profile_email, "", cx);
+        self.pending_focus = Some(self.origin_inputs.profile_name.clone());
+        cx.notify();
+    }
+
+    /// Load a saved preset into the profile editor fields for editing.
+    pub(crate) fn edit_identity_profile(
+        &mut self,
+        profile: IdentityProfile,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.origin_inputs
+            .set(&self.origin_inputs.profile_name, &profile.name, cx);
+        self.origin_inputs
+            .set(&self.origin_inputs.profile_email, &profile.email, cx);
+        self.state.origin.profile_draft_is_new = false;
+        self.state.origin.profile_draft_original = Some(profile);
+        self.pending_focus = Some(self.origin_inputs.profile_name.clone());
+        cx.notify();
+    }
+
+    /// Switch the current repository identity to `profile`. When
+    /// `preset_original` is `Some`, the preset is also upserted
+    /// (replacing the inner original, or inserted when it is `None`)
+    /// after the identity write succeeds.
+    fn apply_identity(
+        &mut self,
+        profile: IdentityProfile,
+        preset_original: Option<Option<IdentityProfile>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        let repo_path = self.state.repo_path.clone();
+        let generation = self.repo_gen;
+        let write_name = profile.name.clone();
+        let write_email = profile.email.clone();
+        self.begin_busy(cx);
+        self.spawn_bg(
+            cx,
+            move || {
+                crate::git::remote::set_identity(&repo_path, &write_name, &write_email)
+                    .map_err(|e| format!("{e:#}"))
+            },
+            move |view, result, cx| {
+                if generation != view.repo_gen {
+                    log::debug!("dropping stale identity switch result");
+                    return;
+                }
+                view.state.clear_busy();
+                match result {
+                    Ok(identity) => {
+                        view.state.origin.identity = identity;
+                        if let Some(original) = &preset_original {
+                            view.upsert_identity_profile(&profile, original.as_ref());
+                            view.persist_repositories(cx, true);
+                        }
+                        view.state.origin.profile_dropdown_open = false;
+                        view.state.origin.profile_settings_open = false;
+                        view.show_success(
+                            format!(
+                                "Switched git identity to {} <{}> for this repository.",
+                                profile.name, profile.email
+                            ),
+                            cx,
+                        );
+                        view.refresh_status(cx, false);
+                    }
+                    Err(message) => view.show_error(message, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Switch to an existing saved preset from the profile dropdown.
+    pub(crate) fn switch_identity_profile(
+        &mut self,
+        profile: IdentityProfile,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        if self.state.origin.identity.as_profile() == Some(profile.clone()) {
+            self.state.origin.profile_dropdown_open = false;
+            cx.notify();
+            return;
+        }
+        self.apply_identity(profile, None, cx);
+    }
+
+    /// Save the profile editor fields as a preset and apply them to
+    /// this repository ("Save and use").
+    pub(crate) fn save_identity_from_editor(&mut self, cx: &mut Context<Self>) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        let name = self
+            .origin_inputs
+            .text_of(&self.origin_inputs.profile_name, cx);
+        let email = self
+            .origin_inputs
+            .text_of(&self.origin_inputs.profile_email, cx);
+        let (name, email) = match crate::git::remote::validate_identity(&name, &email) {
+            Ok(validated) => validated,
+            Err(err) => {
+                self.show_error(format!("{err:#}"), cx);
+                return;
+            }
+        };
+        let profile = IdentityProfile { name, email };
+        let original = if self.state.origin.profile_draft_is_new {
+            None
+        } else {
+            self.state.origin.profile_draft_original.clone()
+        };
+        if self.identity_profiles.contains(&profile) && original.as_ref() != Some(&profile) {
+            self.show_error(
+                "A saved account with this name and email already exists.".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.apply_identity(profile, Some(original), cx);
+    }
+
+    /// Delete a saved preset after confirmation. The current
+    /// repository identity is never changed by deleting a preset.
+    pub(crate) fn delete_identity_profile(
+        &mut self,
+        profile: IdentityProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.origin.op_running.is_some() || self.state.busy {
+            return;
+        }
+        let is_current = self.state.origin.identity.as_profile().as_ref() == Some(&profile);
+        let detail = if is_current {
+            "This preset matches the identity currently used by this repository. \
+             Deleting it only removes the saved preset; the repository identity stays unchanged."
+        } else {
+            "Only the saved preset is removed. No repository identity is changed."
+        };
+        self.prompt_confirm(
+            window,
+            PromptLevel::Warning,
+            &format!("Delete saved account {} <{}>?", profile.name, profile.email),
+            Some(detail),
+            &["Cancel", "Delete account"],
+            cx,
+            move |view, answer, cx| {
+                if answer != 1 {
+                    return;
+                }
+                view.identity_profiles.retain(|p| p != &profile);
+                if view.state.origin.profile_draft_original.as_ref() == Some(&profile) {
+                    view.load_current_identity_into_editor(cx);
+                }
+                view.persist_repositories(cx, true);
+                view.show_success("Saved account deleted.".to_string(), cx);
+                cx.notify();
+            },
+        );
+    }
+
     // -- Rendering ------------------------------------------------------------
 
     pub(crate) fn render_origin_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -989,319 +1369,132 @@ impl AppView {
         let actions_disabled = busy || !has_remote;
         let branch_actions_disabled = actions_disabled || detached_or_unborn;
 
-        // Remote selector -------------------------------------------------
-        let mut selector = div().flex().flex_col().gap_1();
-        if origin.remotes.is_empty() {
-            selector = selector.child(
-                div()
-                    .text_size(px(theme::TEXT_SIZE_BODY))
-                    .text_color(theme::text_muted())
-                    .child("No remotes configured. Add one to fetch, pull and push."),
-            );
-        } else {
-            for (index, remote) in origin.remotes.iter().enumerate() {
-                let is_selected = origin.selected_remote.as_deref() == Some(remote.name.as_str());
-                let name = remote.name.clone();
-                let row = div()
-                    .id(("origin-remote", index))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(theme::RADIUS_BUTTON))
-                    .bg(if is_selected {
-                        theme::accent_badge_tint()
-                    } else {
-                        theme::soft_button_color(false, false, false)
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        theme::accent()
-                    } else {
-                        theme::border_color()
-                    })
-                    .text_color(if is_selected {
-                        theme::text_primary()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .text_size(px(theme::TEXT_SIZE_BODY))
-                    .child(remote.name.clone());
-                let row = finish_button(
-                    row,
-                    busy,
-                    theme::accent_badge_tint(),
-                    theme::hunk_background(),
-                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                        view.select_origin_remote(name.clone(), cx);
-                    }),
-                );
-                selector = selector.child(row);
-            }
-        }
-
-        // Selected remote details ---------------------------------------
-        let mut details = div().flex().flex_col().gap_1();
-        if let Some(info) = &selected {
-            let url_text = info
+        // Header: remote selector dropdown trigger ----------------------
+        let trigger_name = origin
+            .selected_remote
+            .clone()
+            .unwrap_or_else(|| "No remote selected".to_string());
+        let trigger_subtitle = match &selected {
+            Some(info) => info
                 .url
                 .as_deref()
-                .map(crate::git::remote::redact_url)
-                .unwrap_or_else(|| "(no fetch URL)".to_string());
-            details = details.child(sync_detail_row("Fetch URL", &url_text));
-            if let Some(push) = info.push_url.as_deref() {
-                details = details.child(sync_detail_row(
-                    "Push URL",
-                    &crate::git::remote::redact_url(push),
-                ));
-            }
-        }
+                .map(crate::git::remote::parse_remote_host_user)
+                .and_then(|(host, _user)| host)
+                .unwrap_or_else(|| "Local path".to_string()),
+            None => "Add a remote in Settings".to_string(),
+        };
+        let dropdown_open = origin.remote_dropdown_open;
+        let trigger = finish_button(
+            div()
+                .id("origin-remote-trigger")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .h(px(theme::ORIGIN_DROPDOWN_TRIGGER_HEIGHT))
+                .px_2()
+                .rounded(px(theme::RADIUS_BUTTON))
+                .bg(theme::soft_button_color(false, false, busy))
+                .border_1()
+                .border_color(if dropdown_open {
+                    theme::accent()
+                } else {
+                    theme::border_color()
+                })
+                .child(
+                    svg()
+                        .path("icons/origin.svg")
+                        .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                        .text_color(theme::accent()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .text_color(theme::text_primary())
+                                .child(trigger_name),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                                .text_color(theme::text_muted())
+                                .child(trigger_subtitle),
+                        ),
+                )
+                .child(
+                    svg()
+                        .path("icons/chevron-down.svg")
+                        .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                        .text_color(theme::text_muted()),
+                ),
+            busy,
+            theme::soft_button_color(true, false, busy),
+            theme::soft_button_color(false, true, busy),
+            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.toggle_remote_dropdown(cx);
+                cx.stop_propagation();
+            }),
+        );
+        let header = div()
+            .p_2()
+            .border_b_1()
+            .border_color(theme::border_color())
+            .child(with_button_tooltip(trigger, "Select remote"));
 
-        // Action buttons --------------------------------------------------
+        // Sync action row -------------------------------------------------
         let running_label = op_running.map(|op| format!("{}…", op.label()));
         let buttons = div()
             .flex()
             .flex_row()
             .gap_1()
             .flex_wrap()
-            .child(menu_button(
+            .child(compact_button(
                 "origin-fetch",
                 "Fetch".to_string(),
                 actions_disabled,
                 false,
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.request_origin_op(OriginOpKind::Fetch, cx);
-                }),
+                entity.clone(),
+                |view, _w, cx| view.request_origin_op(OriginOpKind::Fetch, cx),
             ))
-            .child(menu_button(
+            .child(compact_button(
                 "origin-pull",
                 "Pull".to_string(),
                 branch_actions_disabled,
                 false,
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.request_origin_op(OriginOpKind::Pull, cx);
-                }),
+                entity.clone(),
+                |view, _w, cx| view.request_origin_op(OriginOpKind::Pull, cx),
             ))
-            .child(menu_button(
+            .child(compact_button(
                 "origin-push",
                 "Push".to_string(),
                 branch_actions_disabled,
                 false,
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.request_origin_op(OriginOpKind::Push, cx);
-                }),
+                entity.clone(),
+                |view, _w, cx| view.request_origin_op(OriginOpKind::Push, cx),
             ))
-            .child(menu_button_if_enabled(
+            .child(compact_button(
                 "origin-force-push",
                 "Force Push".to_string(),
                 branch_actions_disabled,
-                entity.clone(),
-            ));
-
-        // Sync graph --------------------------------------------------------
-        let graph_element = render_sync_graph(sync.as_ref(), origin.selected_remote.as_deref());
-
-        // Remote management buttons --------------------------------------
-        let manage = div()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .flex_wrap()
-            .child(menu_button(
-                "origin-add-remote",
-                "Add remote".to_string(),
-                busy,
-                false,
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.open_add_remote_form(cx);
-                }),
-            ))
-            .child(menu_button(
-                "origin-edit-remote",
-                "Edit".to_string(),
-                actions_disabled,
-                false,
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.open_edit_remote_form(cx);
-                }),
-            ))
-            .child(menu_button(
-                "origin-rename-remote",
-                "Rename".to_string(),
-                actions_disabled,
-                false,
-                entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                    view.open_rename_remote_form(cx);
-                }),
-            ))
-            .child(menu_button(
-                "origin-remove-remote",
-                "Remove".to_string(),
-                actions_disabled,
                 true,
-                entity_handler(entity.clone(), |view, _ev, window, cx| {
-                    view.remove_selected_remote(window, cx);
-                }),
+                entity.clone(),
+                |view, window, cx| {
+                    let handle = window_handle_of(window);
+                    view.request_force_push(handle, cx, true);
+                },
             ));
-
-        // Inline forms -------------------------------------------------------
-        let forms = render_origin_forms(self, cx, &entity);
-
-        // Credentials ---------------------------------------------------------
-        let pref = self.origin_preference();
-        let selected_url = selected
-            .as_ref()
-            .and_then(|info| info.url.clone())
-            .unwrap_or_default();
-        let auth_label = crate::git::remote::auth_kind_label(
-            &selected_url,
-            origin.has_credential_helper,
-            pref.as_ref(),
-        );
-        let prompt_banner = if origin.pending_op.is_some() && origin.form == OriginForm::Credentials
-        {
-            let kind = origin
-                .pending_op
-                .map(|op| op.label())
-                .unwrap_or("operation");
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .w_full()
-                .p_2()
-                .rounded(px(theme::RADIUS_BUTTON))
-                .bg(theme::hunk_background())
-                .border_1()
-                .border_color(theme::accent())
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SIZE_BODY))
-                        .text_color(theme::text_primary())
-                        .child(format!(
-                            "Credentials required to {kind}. They stay in memory for this session only."
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_1()
-                        .child(menu_button(
-                            "origin-cred-continue",
-                            "Continue".to_string(),
-                            busy,
-                            false,
-                            entity_handler(entity.clone(), |view, _ev, window, cx| {
-                                let handle = window_handle_of(window);
-                                view.resume_pending_origin_op(handle, cx);
-                            }),
-                        ))
-                        .child(menu_button(
-                            "origin-cred-cancel",
-                            "Cancel".to_string(),
-                            false,
-                            false,
-                            entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                                view.cancel_pending_origin_op(cx);
-                            }),
-                        )),
-                )
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
-        let credentials = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(prompt_banner)
-            .child(sync_detail_row("Authentication", auth_label))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(field_label("Username"))
-                    .child(self.origin_inputs.cred_username.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(field_label("Password or token (session only)"))
-                    .child(self.origin_inputs.cred_password.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(field_label("SSH key path"))
-                    .child(self.origin_inputs.cred_ssh_key.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .child(menu_button(
-                        "origin-cred-save",
-                        "Save settings".to_string(),
-                        !has_remote || busy,
-                        false,
-                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                            view.save_credential_settings(cx);
-                        }),
-                    ))
-                    .child(menu_button(
-                        "origin-cred-clear",
-                        "Clear saved".to_string(),
-                        !has_remote || busy,
-                        false,
-                        entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                            view.clear_credential_settings(cx);
-                        }),
-                    )),
-            );
-
-        // Pinned bottom: identity + remote host/user ------------------------
-        let (host, user) = selected
-            .as_ref()
-            .and_then(|info| info.url.as_deref())
-            .map(crate::git::remote::parse_remote_host_user)
-            .unwrap_or((None, None));
-        let identity_name = origin
-            .identity
-            .name
-            .clone()
-            .unwrap_or_else(|| "(not configured)".to_string());
-        let identity_email = origin
-            .identity
-            .email
-            .clone()
-            .unwrap_or_else(|| "(not configured)".to_string());
-        let pinned = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .border_t_1()
-            .border_color(theme::border_color())
-            .p_2()
-            .child(section_label("Git identity"))
-            .child(sync_detail_row("Name", &identity_name))
-            .child(sync_detail_row("Email", &identity_email))
-            .child(section_label("Remote"))
-            .child(sync_detail_row(
-                "Host",
-                host.as_deref().unwrap_or("(local path)"),
-            ))
-            .child(sync_detail_row("User", user.as_deref().unwrap_or("—")));
-
         let error_banner = match &origin.error {
             Some(error) => div()
                 .w_full()
@@ -1324,8 +1517,115 @@ impl AppView {
                 .into_any_element(),
             None => div().into_any_element(),
         };
+        let actions = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(theme::border_color())
+            .child(error_banner)
+            .child(buttons)
+            .child(running_banner);
+
+        // Credential prompt (only while an operation waits for input;
+        // the fields move into Settings while that popup is open so
+        // each editor entity renders in exactly one place).
+        let prompt_banner = if origin.pending_op.is_some() && origin.form == OriginForm::Credentials
+        {
+            let kind = origin
+                .pending_op
+                .map(|op| op.label())
+                .unwrap_or("operation");
+            let mut banner = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .p_2()
+                .rounded(px(theme::RADIUS_BUTTON))
+                .bg(theme::hunk_background())
+                .border_1()
+                .border_color(theme::accent())
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SIZE_BODY))
+                        .text_color(theme::text_primary())
+                        .child(format!(
+                            "Credentials required to {kind}. They stay in memory for this session only."
+                        )),
+                );
+            if !origin.origin_settings_open {
+                banner = banner
+                    .child(form_field(
+                        "Username",
+                        self.origin_inputs.cred_username.clone(),
+                    ))
+                    .child(form_field(
+                        "Password or token (session only)",
+                        self.origin_inputs.cred_password.clone(),
+                    ))
+                    .child(form_field(
+                        "SSH key path",
+                        self.origin_inputs.cred_ssh_key.clone(),
+                    ));
+            }
+            banner
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(compact_button(
+                            "origin-cred-continue",
+                            "Continue".to_string(),
+                            busy,
+                            false,
+                            entity.clone(),
+                            |view, window, cx| {
+                                let handle = window_handle_of(window);
+                                view.resume_pending_origin_op(handle, cx);
+                            },
+                        ))
+                        .child(compact_button(
+                            "origin-cred-cancel",
+                            "Cancel".to_string(),
+                            busy,
+                            false,
+                            entity.clone(),
+                            |view, _w, cx| view.cancel_pending_origin_op(cx),
+                        )),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let prompt_active = origin.pending_op.is_some() && origin.form == OriginForm::Credentials;
+        let prompt_section = if prompt_active {
+            div().px_2().pt_2().child(prompt_banner).into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        // Sync graph: fills every spare pixel between the fixed header
+        // and footer and scrolls internally, so it stays visible at
+        // all times.
+        let graph_element = render_sync_graph(sync.as_ref(), origin.selected_remote.as_deref());
+        let graph = div()
+            .id("origin-graph-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .track_scroll(&self.origin_scroll)
+            .p_2()
+            .child(div().flex().flex_col().gap_3().child(graph_element));
+
+        let remote_dropdown = self.render_remote_dropdown(cx, &entity);
+        let profile_dropdown = self.render_profile_dropdown(cx, &entity);
+        let footer = self.render_profile_footer(cx, &entity);
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .w(px(theme::ORIGIN_SIDEBAR_WIDTH))
@@ -1334,93 +1634,1086 @@ impl AppView {
             .border_l_1()
             .border_color(theme::border_color())
             .bg(theme::surface())
-            .child(
-                div()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(theme::border_color())
-                    .text_size(px(theme::TEXT_SIZE_TITLE))
-                    .text_color(theme::text_primary())
-                    .child("Origin"),
-            )
-            .child(
-                div()
-                    .id("origin-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_3()
-                    .p_2()
-                    .overflow_scroll()
-                    .track_scroll(&self.origin_scroll)
-                    .child(error_banner)
-                    .child(running_banner)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(section_label("Remote"))
-                            .child(selector)
-                            .child(details),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(section_label("Synchronize"))
-                            .child(buttons),
-                    )
-                    .child(graph_element)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(section_label("Manage remote"))
-                            .child(manage)
-                            .child(forms),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(section_label("Credentials"))
-                            .child(credentials),
-                    ),
-            )
-            .child(pinned)
+            .child(header)
+            .child(actions)
+            .child(prompt_section)
+            .child(graph)
+            .child(remote_dropdown)
+            .child(profile_dropdown)
+            .child(footer)
             .into_any_element()
     }
+
+    /// Remote selector popover anchored under the header trigger.
+    /// Selecting a remote closes it; Settings opens the modal popup.
+    fn render_remote_dropdown(
+        &self,
+        _cx: &mut Context<Self>,
+        entity: &Entity<AppView>,
+    ) -> AnyElement {
+        if !self.state.origin.remote_dropdown_open {
+            return div().into_any_element();
+        }
+        let origin = &self.state.origin;
+        let busy = origin.op_running.is_some() || self.state.busy;
+        let mut card = popover_card()
+            .absolute()
+            .top(px(58.))
+            .left(px(8.))
+            .right(px(8.));
+        if origin.remotes.is_empty() {
+            card = card.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child("No remotes configured."),
+            );
+        } else {
+            for (index, remote) in origin.remotes.iter().enumerate() {
+                let is_selected = origin.selected_remote.as_deref() == Some(remote.name.as_str());
+                let subtitle = remote
+                    .url
+                    .as_deref()
+                    .map(crate::git::remote::redact_url)
+                    .unwrap_or_else(|| "(no fetch URL)".to_string());
+                let name = remote.name.clone();
+                let row = div()
+                    .id(("origin-dd-item", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .child(if is_selected {
+                        svg()
+                            .path("icons/check.svg")
+                            .size(px(14.))
+                            .text_color(theme::accent())
+                            .into_any_element()
+                    } else {
+                        div().w(px(14.)).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .text_color(theme::text_primary())
+                                    .child(remote.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                                    .text_color(theme::text_muted())
+                                    .child(subtitle),
+                            ),
+                    );
+                let row = finish_button(
+                    row,
+                    busy,
+                    theme::soft_button_color(true, false, busy),
+                    theme::soft_button_color(false, true, busy),
+                    entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                        view.select_origin_remote(name.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                );
+                card = card.child(row);
+            }
+        }
+        let settings_name = "origin-dd-settings".to_string();
+        let settings_row = div()
+            .id("origin-dd-settings")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded(px(theme::RADIUS_BUTTON))
+            .child(
+                svg()
+                    .path("icons/gear.svg")
+                    .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_primary())
+                    .child(settings_name),
+            );
+        let settings_row = finish_button(
+            settings_row,
+            busy,
+            theme::soft_button_color(true, false, busy),
+            theme::soft_button_color(false, true, busy),
+            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.open_origin_settings(cx);
+                cx.stop_propagation();
+            }),
+        );
+        card.child(div().h(px(1.)).w_full().bg(theme::menu_divider()))
+            .child(settings_row)
+            .into_any_element()
+    }
+
+    /// Profile footer pinned at the bottom of the Origin panel:
+    /// circular initials avatar, name + email, account switcher
+    /// chevron and the profile settings gear.
+    fn render_profile_footer(
+        &self,
+        _cx: &mut Context<Self>,
+        entity: &Entity<AppView>,
+    ) -> AnyElement {
+        let origin = &self.state.origin;
+        let busy = origin.op_running.is_some() || self.state.busy;
+        let identity = &origin.identity;
+        let name = identity
+            .name
+            .clone()
+            .unwrap_or_else(|| "Not configured".to_string());
+        let email = identity
+            .email
+            .clone()
+            .unwrap_or_else(|| "Add a git identity".to_string());
+        let initials = identity_initials(identity.name.as_deref(), identity.email.as_deref());
+        let (avatar_bg, avatar_fg) = match &identity.email {
+            Some(email) => theme::identity_avatar_colors(email),
+            None => (theme::disabled_surface(), theme::text_muted()),
+        };
+        let chevron = icon_button(
+            "origin-profile-toggle",
+            "icons/chevron-down.svg",
+            busy,
+            entity.clone(),
+            |view, _w, cx| {
+                view.toggle_profile_dropdown(cx);
+                cx.stop_propagation();
+            },
+        );
+        let gear = icon_button(
+            "origin-profile-settings",
+            "icons/gear.svg",
+            busy,
+            entity.clone(),
+            |view, _w, cx| {
+                view.open_profile_settings_current(cx);
+                cx.stop_propagation();
+            },
+        );
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .border_t_1()
+            .border_color(theme::border_color())
+            .child(identity_avatar(
+                &initials,
+                avatar_bg,
+                avatar_fg,
+                theme::PROFILE_AVATAR_SIZE,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::TEXT_SIZE_BODY))
+                            .text_color(theme::text_primary())
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::TEXT_SIZE_BUTTON))
+                            .text_color(theme::text_muted())
+                            .child(email),
+                    ),
+            )
+            .child(with_button_tooltip(chevron, "Switch account"))
+            .child(with_button_tooltip(gear, "Profile settings"))
+            .into_any_element()
+    }
+
+    /// Account switcher popover anchored above the profile footer.
+    fn render_profile_dropdown(
+        &self,
+        _cx: &mut Context<Self>,
+        entity: &Entity<AppView>,
+    ) -> AnyElement {
+        if !self.state.origin.profile_dropdown_open {
+            return div().into_any_element();
+        }
+        let origin = &self.state.origin;
+        let busy = origin.op_running.is_some() || self.state.busy;
+        let current = origin.identity.as_profile();
+        let matching =
+            OriginState::matching_profile(&origin.identity, &self.identity_profiles).cloned();
+        let mut card = popover_card()
+            .absolute()
+            .bottom(px(56.))
+            .left(px(8.))
+            .right(px(8.))
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_size(px(theme::TEXT_SIZE_SECTION))
+                    .text_color(theme::text_muted())
+                    .child("SWITCH ACCOUNT"),
+            );
+        // The current repository identity, when it is not a saved preset.
+        if let Some(current_profile) = &current
+            && matching.is_none()
+        {
+            let row = profile_dropdown_row(
+                ("origin-profile-current", 0usize),
+                current_profile,
+                true,
+                "Current repository",
+                busy,
+                entity,
+                |view, _w, cx| {
+                    view.state.origin.profile_dropdown_open = false;
+                    cx.notify();
+                },
+            );
+            card = card.child(row);
+        }
+        if self.identity_profiles.is_empty() && current.is_none() {
+            card = card.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child("No saved accounts yet."),
+            );
+        }
+        for (index, profile) in self.identity_profiles.iter().enumerate() {
+            let is_current = current.as_ref() == Some(profile);
+            let row_profile = profile.clone();
+            let click_profile = profile.clone();
+            let row = profile_dropdown_row(
+                ("origin-profile-item", index),
+                &row_profile,
+                is_current,
+                if is_current { "Current repository" } else { "" },
+                busy,
+                entity,
+                move |view, _w, cx| view.switch_identity_profile(click_profile.clone(), cx),
+            );
+            card = card.child(row);
+        }
+        card.child(div().h(px(1.)).w_full().bg(theme::menu_divider()))
+            .child(popover_action_row(
+                "origin-profile-add",
+                "Add account…",
+                busy,
+                entity,
+                |view, _w, cx| {
+                    view.open_profile_settings_add(cx);
+                    cx.stop_propagation();
+                },
+            ))
+            .child(popover_action_row(
+                "origin-profile-manage",
+                "Manage accounts…",
+                busy,
+                entity,
+                |view, _w, cx| {
+                    view.open_profile_settings_current(cx);
+                    cx.stop_propagation();
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// Remote Settings modal: reorderable remote list, add/edit/rename/
+    /// remove forms and the selected remote's credential settings.
+    pub(crate) fn render_origin_settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.origin.origin_settings_open {
+            return div().into_any_element();
+        }
+        let entity = cx.entity();
+        let origin = &self.state.origin;
+        let busy = origin.op_running.is_some() || self.state.busy;
+        let selected = origin.selected_info().cloned();
+
+        let mut rows = div().flex().flex_col().gap_1();
+        if origin.remotes.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child("No remotes configured yet. Add one below."),
+            );
+        }
+        let remote_count = origin.remotes.len();
+        for (index, remote) in origin.remotes.iter().enumerate() {
+            let is_selected = origin.selected_remote.as_deref() == Some(remote.name.as_str());
+            let url_text = remote
+                .url
+                .as_deref()
+                .map(crate::git::remote::redact_url)
+                .unwrap_or_else(|| "(no fetch URL)".to_string());
+            let mut details = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .text_color(theme::text_primary())
+                                .child(remote.name.clone()),
+                        )
+                        .when(is_selected, |this| {
+                            this.child(
+                                svg()
+                                    .path("icons/check.svg")
+                                    .size(px(14.))
+                                    .text_color(theme::accent()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::text_muted())
+                        .child(url_text),
+                );
+            if let Some(push_url) = remote.push_url.as_deref() {
+                details = details.child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::TEXT_SIZE_BUTTON))
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "Push: {}",
+                            crate::git::remote::redact_url(push_url)
+                        )),
+                );
+            }
+            let edit_name = remote.name.clone();
+            let rename_name = remote.name.clone();
+            let remove_name = remote.name.clone();
+            let row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .p_2()
+                .rounded(px(theme::RADIUS_ROW))
+                .bg(if is_selected {
+                    theme::accent_badge_tint()
+                } else {
+                    theme::row_background()
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme::accent()
+                } else {
+                    theme::row_border()
+                })
+                .child(details)
+                .child(icon_button(
+                    ("origin-move-up", index),
+                    "icons/arrow-up.svg",
+                    busy || index == 0,
+                    entity.clone(),
+                    move |view, _w, cx| view.move_remote_by(index, true, cx),
+                ))
+                .child(icon_button(
+                    ("origin-move-down", index),
+                    "icons/arrow-down.svg",
+                    busy || index + 1 >= remote_count,
+                    entity.clone(),
+                    move |view, _w, cx| view.move_remote_by(index, false, cx),
+                ))
+                .child(compact_button(
+                    ("origin-edit", index),
+                    "Edit".to_string(),
+                    busy,
+                    false,
+                    entity.clone(),
+                    move |view, _w, cx| view.open_edit_remote_named(edit_name.clone(), cx),
+                ))
+                .child(compact_button(
+                    ("origin-rename", index),
+                    "Rename".to_string(),
+                    busy,
+                    false,
+                    entity.clone(),
+                    move |view, _w, cx| view.open_rename_remote_named(rename_name.clone(), cx),
+                ))
+                .child(compact_button(
+                    ("origin-remove", index),
+                    "Remove".to_string(),
+                    busy,
+                    true,
+                    entity.clone(),
+                    move |view, window, cx| {
+                        view.select_origin_remote(remove_name.clone(), cx);
+                        view.remove_selected_remote(window, cx);
+                    },
+                ));
+            rows = rows.child(row);
+        }
+
+        let forms = render_origin_forms(self, cx, &entity);
+        let add_button = if origin.form != OriginForm::AddRemote {
+            compact_button(
+                "origin-add-remote",
+                "Add remote".to_string(),
+                busy,
+                false,
+                entity.clone(),
+                |view, _w, cx| view.open_add_remote_form(cx),
+            )
+            .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        // Credential settings for the selected remote. The password
+        // field lives here while this popup is open (and in the panel
+        // prompt banner otherwise) — never in both trees at once.
+        let credentials = if let Some(info) = &selected {
+            let pref = self.origin_preference();
+            let selected_url = info.url.clone().unwrap_or_default();
+            let auth_label = crate::git::remote::auth_kind_label(
+                &selected_url,
+                origin.has_credential_helper,
+                pref.as_ref(),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_label(&format!(
+                    "CREDENTIALS — {}",
+                    info.name.to_uppercase()
+                )))
+                .child(sync_detail_row("Authentication", auth_label))
+                .child(form_field(
+                    "Username",
+                    self.origin_inputs.cred_username.clone(),
+                ))
+                .child(form_field(
+                    "Password or token (session only)",
+                    self.origin_inputs.cred_password.clone(),
+                ))
+                .child(form_field(
+                    "SSH key path",
+                    self.origin_inputs.cred_ssh_key.clone(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(compact_button(
+                            "origin-cred-save",
+                            "Save settings".to_string(),
+                            busy,
+                            false,
+                            entity.clone(),
+                            |view, _w, cx| view.save_credential_settings(cx),
+                        ))
+                        .child(compact_button(
+                            "origin-cred-clear",
+                            "Clear saved".to_string(),
+                            busy,
+                            false,
+                            entity.clone(),
+                            |view, _w, cx| view.clear_credential_settings(cx),
+                        )),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(theme::TEXT_SIZE_BODY))
+                .text_color(theme::text_muted())
+                .child("Select a remote to configure credentials.")
+                .into_any_element()
+        };
+
+        let error_banner = match &origin.error {
+            Some(error) => div()
+                .w_full()
+                .p_2()
+                .rounded(px(theme::RADIUS_BUTTON))
+                .bg(theme::toast_colors(crate::app::state::ToastKind::Error).0)
+                .border_1()
+                .border_color(theme::toast_colors(crate::app::state::ToastKind::Error).1)
+                .text_color(theme::text_on_accent())
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child(error.clone())
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+
+        let body = div()
+            .id("origin-settings-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap_2()
+            .min_h_0()
+            .overflow_scroll()
+            .track_scroll(&self.origin_settings_scroll)
+            .child(error_banner)
+            .child(section_label("REMOTES"))
+            .child(rows)
+            .child(add_button)
+            .child(forms)
+            .child(credentials);
+        let card = popup_card(theme::ORIGIN_SETTINGS_WIDTH)
+            .max_h(px(theme::SETTINGS_POPUP_MAX_HEIGHT))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .text_color(theme::text_primary())
+                            .child("Remote settings"),
+                    )
+                    .child(compact_button(
+                        "origin-settings-close",
+                        "Close".to_string(),
+                        false,
+                        false,
+                        entity.clone(),
+                        |view, _w, cx| view.close_origin_settings(cx),
+                    )),
+            )
+            .child(body);
+        modal_overlay(entity, card.into_any_element(), |view, cx| {
+            view.close_origin_settings(cx);
+        })
+    }
+
+    /// Profile settings modal: edit the current identity, add new
+    /// accounts, edit or delete saved presets.
+    pub(crate) fn render_profile_settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.origin.profile_settings_open {
+            return div().into_any_element();
+        }
+        let entity = cx.entity();
+        let origin = &self.state.origin;
+        let busy = origin.op_running.is_some() || self.state.busy;
+        let current = origin.identity.as_profile();
+
+        let mut saved_rows = div().flex().flex_col().gap_1();
+        if self.identity_profiles.is_empty() {
+            saved_rows = saved_rows.child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BODY))
+                    .text_color(theme::text_muted())
+                    .child(
+                        "No saved accounts yet. Save the current identity or add a new account.",
+                    ),
+            );
+        }
+        for (index, profile) in self.identity_profiles.iter().enumerate() {
+            let is_current = current.as_ref() == Some(profile);
+            let initials = identity_initials(Some(&profile.name), Some(&profile.email));
+            let (avatar_bg, avatar_fg) = theme::identity_avatar_colors(&profile.email);
+            let edit_profile = profile.clone();
+            let delete_profile = profile.clone();
+            let row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .p_2()
+                .rounded(px(theme::RADIUS_ROW))
+                .bg(theme::row_background())
+                .border_1()
+                .border_color(theme::row_border())
+                .child(identity_avatar(&initials, avatar_bg, avatar_fg, 28.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(theme::TEXT_SIZE_BODY))
+                                        .text_color(theme::text_primary())
+                                        .child(profile.name.clone()),
+                                )
+                                .when(is_current, |this| {
+                                    this.child(
+                                        svg()
+                                            .path("icons/check.svg")
+                                            .size(px(14.))
+                                            .text_color(theme::accent()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                                .text_color(theme::text_muted())
+                                .child(profile.email.clone()),
+                        ),
+                )
+                .child(compact_button(
+                    ("origin-profile-edit", index),
+                    "Edit".to_string(),
+                    busy,
+                    false,
+                    entity.clone(),
+                    move |view, _w, cx| view.edit_identity_profile(edit_profile.clone(), cx),
+                ))
+                .child(compact_button(
+                    ("origin-profile-delete", index),
+                    "Delete".to_string(),
+                    busy,
+                    true,
+                    entity.clone(),
+                    move |view, window, cx| {
+                        view.delete_identity_profile(delete_profile.clone(), window, cx)
+                    },
+                ));
+            saved_rows = saved_rows.child(row);
+        }
+
+        let body = div()
+            .id("origin-profile-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap_2()
+            .min_h_0()
+            .overflow_scroll()
+            .track_scroll(&self.profile_settings_scroll)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .text_color(theme::text_muted())
+                    .child(
+                        "Accounts are saved only in FGCommit. Switching applies the name and email to this repository.",
+                    ),
+            )
+            .child(form_field("Name", self.origin_inputs.profile_name.clone()))
+            .child(form_field("Email", self.origin_inputs.profile_email.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(compact_button(
+                        "origin-profile-save",
+                        "Save and use".to_string(),
+                        busy,
+                        false,
+                        entity.clone(),
+                        |view, _w, cx| view.save_identity_from_editor(cx),
+                    ))
+                    .child(compact_button(
+                        "origin-profile-add-new",
+                        "Add account".to_string(),
+                        busy,
+                        false,
+                        entity.clone(),
+                        |view, _w, cx| view.open_profile_settings_add(cx),
+                    )),
+            )
+            .child(section_label("SAVED ACCOUNTS"))
+            .child(saved_rows);
+        let card = popup_card(theme::PROFILE_SETTINGS_WIDTH)
+            .max_h(px(theme::SETTINGS_POPUP_MAX_HEIGHT))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .text_color(theme::text_primary())
+                            .child("Profile settings"),
+                    )
+                    .child(compact_button(
+                        "origin-profile-close",
+                        "Close".to_string(),
+                        false,
+                        false,
+                        entity.clone(),
+                        |view, _w, cx| view.close_profile_settings(cx),
+                    )),
+            )
+            .child(body);
+        modal_overlay(entity, card.into_any_element(), |view, cx| {
+            view.close_profile_settings(cx);
+        })
+    }
+}
+
+/// Circular initials avatar used by the profile footer and presets.
+fn identity_avatar(
+    initials: &str,
+    background: gpui::Rgba,
+    foreground: gpui::Rgba,
+    size: f32,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(size))
+        .h(px(size))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(background)
+        .text_color(foreground)
+        .text_size(px(theme::TEXT_SIZE_BUTTON))
+        .child(initials.to_string())
+        .into_any_element()
+}
+
+/// Base style of the anchored popover cards (dropdowns).
+fn popover_card() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_1()
+        .rounded(px(theme::RADIUS_MENU))
+        .bg(theme::context_menu_surface())
+        .border_1()
+        .border_color(theme::border_color())
+        .shadow_md()
+}
+
+/// Base style of a centered modal settings card.
+fn popup_card(width: f32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w(px(width))
+        .p_3()
+        .rounded(px(theme::RADIUS_MENU))
+        .bg(theme::context_menu_surface())
+        .border_1()
+        .border_color(theme::border_color())
+        .shadow_md()
+}
+
+/// Full-window modal shell: invisible backdrop that dismisses on
+/// click, with the card centered above it (stash editor pattern).
+fn modal_overlay(
+    entity: Entity<AppView>,
+    card: AnyElement,
+    close: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .child(overlay_backdrop(entity.clone(), close))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card),
+        )
+        .into_any_element()
+}
+
+/// Compact auto-width button for the Origin header, rows and popups.
+fn compact_button<H>(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    disabled: bool,
+    danger: bool,
+    entity: Entity<AppView>,
+    on_click: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+{
+    let (bg, hover_bg, pressed_bg, fg) = if danger {
+        (
+            theme::danger_button_color(false, false, disabled),
+            theme::danger_button_color(true, false, disabled),
+            theme::danger_button_color(false, true, disabled),
+            theme::danger_button_text(false, false, disabled),
+        )
+    } else {
+        (
+            theme::soft_button_color(false, false, disabled),
+            theme::soft_button_color(true, false, disabled),
+            theme::soft_button_color(false, true, disabled),
+            if disabled {
+                theme::text_muted()
+            } else {
+                theme::text_primary()
+            },
+        )
+    };
+    let button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px_2()
+        .py_1()
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(bg)
+        .border_1()
+        .border_color(if danger {
+            theme::danger_button_border()
+        } else {
+            theme::border_color()
+        })
+        .text_color(fg)
+        .text_size(px(theme::TEXT_SIZE_BUTTON))
+        .child(label);
+    finish_button(
+        button,
+        disabled,
+        hover_bg,
+        pressed_bg,
+        entity_handler(entity, move |view, _ev, window, cx| {
+            on_click(view, window, cx)
+        }),
+    )
+}
+
+/// Square icon-only button for the Origin popups and footer.
+fn icon_button<H>(
+    id: impl Into<gpui::ElementId>,
+    icon: &'static str,
+    disabled: bool,
+    entity: Entity<AppView>,
+    on_click: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+{
+    let fg = if disabled {
+        theme::text_muted()
+    } else {
+        theme::text_primary()
+    };
+    let button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(theme::ICON_BUTTON_SIZE))
+        .h(px(theme::ICON_BUTTON_SIZE))
+        .rounded(px(theme::RADIUS_ICON_BUTTON))
+        .bg(theme::soft_button_color(false, false, disabled))
+        .text_color(fg)
+        .child(
+            svg()
+                .path(icon)
+                .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                .text_color(fg),
+        );
+    finish_button(
+        button,
+        disabled,
+        theme::soft_button_color(true, false, disabled),
+        theme::soft_button_color(false, true, disabled),
+        entity_handler(entity, move |view, _ev, window, cx| {
+            on_click(view, window, cx)
+        }),
+    )
+}
+
+/// One account row inside the profile switcher dropdown.
+fn profile_dropdown_row<H>(
+    id: impl Into<gpui::ElementId>,
+    profile: &IdentityProfile,
+    is_current: bool,
+    subtitle: &str,
+    disabled: bool,
+    entity: &Entity<AppView>,
+    on_click: H,
+) -> AnyElement
+where
+    H: Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+{
+    let initials = identity_initials(Some(&profile.name), Some(&profile.email));
+    let (avatar_bg, avatar_fg) = theme::identity_avatar_colors(&profile.email);
+    let mut text = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(theme::TEXT_SIZE_BODY))
+                .text_color(theme::text_primary())
+                .child(profile.name.clone()),
+        )
+        .child(
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .text_color(theme::text_muted())
+                .child(profile.email.clone()),
+        );
+    if !subtitle.is_empty() {
+        text = text.child(
+            div()
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .text_color(theme::text_muted())
+                .child(subtitle.to_string()),
+        );
+    }
+    let row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(px(theme::RADIUS_BUTTON))
+        .child(if is_current {
+            svg()
+                .path("icons/check.svg")
+                .size(px(14.))
+                .text_color(theme::accent())
+                .into_any_element()
+        } else {
+            div().w(px(14.)).into_any_element()
+        })
+        .child(identity_avatar(&initials, avatar_bg, avatar_fg, 28.))
+        .child(text);
+    finish_button(
+        row,
+        disabled,
+        theme::soft_button_color(true, false, disabled),
+        theme::soft_button_color(false, true, disabled),
+        entity_handler(entity.clone(), move |view, _ev, window, cx| {
+            on_click(view, window, cx)
+        }),
+    )
+    .into_any_element()
+}
+
+/// Simple text action row inside the profile switcher dropdown.
+fn popover_action_row<H>(
+    id: &'static str,
+    label: &str,
+    disabled: bool,
+    entity: &Entity<AppView>,
+    on_click: H,
+) -> AnyElement
+where
+    H: Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+{
+    let row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(px(theme::RADIUS_BUTTON))
+        .text_size(px(theme::TEXT_SIZE_BODY))
+        .text_color(theme::text_primary())
+        .child(label.to_string());
+    finish_button(
+        row,
+        disabled,
+        theme::soft_button_color(true, false, disabled),
+        theme::soft_button_color(false, true, disabled),
+        entity_handler(entity.clone(), move |view, _ev, window, cx| {
+            on_click(view, window, cx)
+        }),
+    )
+    .into_any_element()
 }
 
 fn window_handle_of(window: &mut Window) -> Option<WindowHandle<AppView>> {
     window.window_handle().downcast::<AppView>()
-}
-
-/// Danger-styled menu button used for Force Push. The click handler
-/// needs the window handle for the modal confirmation that follows
-/// the background fetch, so it is wired directly rather than through
-/// the shared soft-button finisher (which would double-register).
-fn menu_button_if_enabled(
-    id: &'static str,
-    label: String,
-    disabled: bool,
-    entity: Entity<AppView>,
-) -> Stateful<gpui::Div> {
-    menu_button(
-        id,
-        label,
-        disabled,
-        true,
-        entity_handler(entity, move |view, _ev, window, cx| {
-            let handle = window_handle_of(window);
-            view.request_force_push(handle, cx, true);
-        }),
-    )
 }
 
 fn section_label(text: &str) -> AnyElement {

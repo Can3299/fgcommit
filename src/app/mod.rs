@@ -23,12 +23,12 @@ use crate::app::diff_view::{
     DiffViewItem, InlineItem, build_inline_items, collapse_diff_lines, inline_gap_range,
 };
 use crate::app::origin_panel::OriginInputs;
-use crate::app::repository_store::RepositoryStore;
+use crate::app::repository_store::{RemoteOrderPreference, RepositoryStore};
 use crate::app::state::RightPanel;
-use crate::app::state::{DiffTab, HistoricCommitView, RowKey};
+use crate::app::state::{DiffTab, HistoricCommitView, RowKey, reorder_remotes};
 use crate::git::{
-    CommitDetails, DiffLine, DiffLineKind, FileStatus, HistoricFile, RemoteCredentialPreference,
-    is_binary_diff, is_truncated_diff,
+    CommitDetails, DiffLine, DiffLineKind, FileStatus, HistoricFile, IdentityProfile,
+    RemoteCredentialPreference, is_binary_diff, is_truncated_diff,
 };
 use crate::theme;
 use crate::widgets::text_area::TextAreaView;
@@ -362,6 +362,12 @@ pub struct AppView {
     /// Non-secret per-repo/remote credential preferences persisted in
     /// the repositories store (0600). Passwords never appear here.
     remote_credentials: Vec<RemoteCredentialPreference>,
+    /// Saved git identity presets (name + email only), persisted in
+    /// the repositories store and switched from the Origin footer.
+    identity_profiles: Vec<IdentityProfile>,
+    /// Per-repository remote display orders, persisted alongside the
+    /// credential preferences.
+    remote_orders: Vec<RemoteOrderPreference>,
     /// Focus handle of the root container, so Escape reaches the
     /// overlay-close action from any focused descendant.
     root_focus: FocusHandle,
@@ -411,6 +417,10 @@ pub struct AppView {
     repo_scroll: ScrollHandle,
     /// Scroll handle of the Origin panel content.
     origin_scroll: ScrollHandle,
+    /// Scroll handle of the remote Settings popup content.
+    origin_settings_scroll: ScrollHandle,
+    /// Scroll handle of the profile settings popup content.
+    profile_settings_scroll: ScrollHandle,
 }
 
 impl AppView {
@@ -476,6 +486,12 @@ impl AppView {
         let remote_credentials: Vec<RemoteCredentialPreference> = stored
             .as_ref()
             .map_or_else(Vec::new, |store| store.remote_credentials.clone());
+        let identity_profiles: Vec<IdentityProfile> = stored
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.identity_profiles.clone());
+        let remote_orders: Vec<RemoteOrderPreference> = stored
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.remote_orders.clone());
         log::info!("starting with repository {}", repo_path.display());
         let title_input = cx.new(|cx| TextFieldView::new(cx, "Commit title (required)..."));
         let body_input = cx.new(|cx| TextAreaView::new(cx, "Extended description (optional)..."));
@@ -539,6 +555,8 @@ impl AppView {
             branch_name_input,
             origin_inputs,
             remote_credentials,
+            identity_profiles,
+            remote_orders,
             root_focus: cx.focus_handle(),
             row_editors: HashMap::new(),
             pending_focus: None,
@@ -561,6 +579,8 @@ impl AppView {
             repo_store_path,
             repo_scroll: ScrollHandle::new(),
             origin_scroll: ScrollHandle::new(),
+            origin_settings_scroll: ScrollHandle::new(),
+            profile_settings_scroll: ScrollHandle::new(),
         };
         if store_changed {
             view.persist_repositories(cx, false);
@@ -817,6 +837,8 @@ impl AppView {
                 .map(str::to_string),
             repositories,
             remote_credentials: self.remote_credentials.clone(),
+            identity_profiles: self.identity_profiles.clone(),
+            remote_orders: self.remote_orders.clone(),
         };
         match RepositoryStore::save_to(&path, &store) {
             Ok(()) => {}
@@ -847,6 +869,8 @@ impl AppView {
         self.working_scroll = ScrollHandle::new();
         self.detail_scroll = ScrollHandle::new();
         self.origin_scroll = ScrollHandle::new();
+        self.origin_settings_scroll = ScrollHandle::new();
+        self.profile_settings_scroll = ScrollHandle::new();
         self.changes_scroll = ScrollHandle::new();
         self.changes_scroll_drag = None;
         self.row_editors.clear();
@@ -1126,6 +1150,16 @@ impl AppView {
                         view.state.repo_error = None;
                         if let Some(snapshot) = origin {
                             view.state.origin.apply_snapshot(snapshot);
+                            // Re-apply the saved per-repository remote
+                            // display order so polls never undo a
+                            // reorder made in the Settings popup.
+                            let repo_key = view.state.repo_path.to_string_lossy().into_owned();
+                            let ordered_names = view
+                                .remote_orders
+                                .iter()
+                                .find(|order| order.repo == repo_key)
+                                .map_or_else(Vec::new, |order| order.names.clone());
+                            reorder_remotes(&mut view.state.origin.remotes, &ordered_names);
                         }
                         if let Some(info) = info {
                             view.state.repo_info = Some(info);
@@ -2990,8 +3024,19 @@ impl AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
         if self.state.commit_options_open {
             self.state.close_commit_options();
+            changed = true;
+        }
+        // Origin dropdowns close on any click that reaches the root;
+        // their own toggle/item handlers stop propagation.
+        if self.state.origin.remote_dropdown_open || self.state.origin.profile_dropdown_open {
+            self.state.origin.remote_dropdown_open = false;
+            self.state.origin.profile_dropdown_open = false;
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -7876,6 +7921,8 @@ impl Render for AppView {
             .child(self.render_context_menu_overlay(cx, window_size))
             .child(self.render_stash_editor_overlay(cx))
             .child(self.render_stash_list_overlay(cx))
+            .child(self.render_origin_settings_overlay(cx))
+            .child(self.render_profile_settings_overlay(cx))
     }
 }
 
@@ -7894,6 +7941,16 @@ const REPO_SIDEBAR_SVG: &[u8] = include_bytes!("../../assets/icons/repo-sidebar.
 /// Globe icon SVG served to `svg().path("icons/origin.svg")` in the
 /// Origin toggle button.
 const ORIGIN_SVG: &[u8] = include_bytes!("../../assets/icons/origin.svg");
+/// Downward chevron SVG for the Origin dropdown triggers.
+const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down.svg");
+/// Settings gear SVG for the Origin panel entries.
+const GEAR_SVG: &[u8] = include_bytes!("../../assets/icons/gear.svg");
+/// Up arrow SVG for remote reorder buttons.
+const ARROW_UP_SVG: &[u8] = include_bytes!("../../assets/icons/arrow-up.svg");
+/// Down arrow SVG for remote reorder buttons.
+const ARROW_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/arrow-down.svg");
+/// Checkmark SVG marking the selected remote / active profile.
+const CHECK_SVG: &[u8] = include_bytes!("../../assets/icons/check.svg");
 
 /// Asset source for the embedded header SVGs.
 struct EmbeddedAssets;
@@ -7905,6 +7962,11 @@ impl AssetSource for EmbeddedAssets {
             "icons/folder-open.svg" => Some(Cow::Borrowed(FOLDER_OPEN_SVG)),
             "icons/repo-sidebar.svg" => Some(Cow::Borrowed(REPO_SIDEBAR_SVG)),
             "icons/origin.svg" => Some(Cow::Borrowed(ORIGIN_SVG)),
+            "icons/chevron-down.svg" => Some(Cow::Borrowed(CHEVRON_DOWN_SVG)),
+            "icons/gear.svg" => Some(Cow::Borrowed(GEAR_SVG)),
+            "icons/arrow-up.svg" => Some(Cow::Borrowed(ARROW_UP_SVG)),
+            "icons/arrow-down.svg" => Some(Cow::Borrowed(ARROW_DOWN_SVG)),
+            "icons/check.svg" => Some(Cow::Borrowed(CHECK_SVG)),
             _ => None,
         })
     }
@@ -7915,6 +7977,11 @@ impl AssetSource for EmbeddedAssets {
             "icons/folder-open.svg",
             "icons/repo-sidebar.svg",
             "icons/origin.svg",
+            "icons/chevron-down.svg",
+            "icons/gear.svg",
+            "icons/arrow-up.svg",
+            "icons/arrow-down.svg",
+            "icons/check.svg",
         ];
         Ok(paths
             .iter()
@@ -8162,12 +8229,25 @@ mod tests {
                 .expect("missing load must succeed")
                 .is_none()
         );
+        for icon in [
+            "icons/chevron-down.svg",
+            "icons/gear.svg",
+            "icons/arrow-up.svg",
+            "icons/arrow-down.svg",
+            "icons/check.svg",
+        ] {
+            let loaded = assets
+                .load(icon)
+                .expect("panel icon load must succeed")
+                .expect("panel icon asset must exist");
+            assert!(loaded.starts_with(b"<svg"), "icon {icon}");
+        }
         assert_eq!(
             assets
                 .list("icons/")
                 .expect("asset list must succeed")
                 .len(),
-            4
+            9
         );
     }
 

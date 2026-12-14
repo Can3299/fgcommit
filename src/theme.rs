@@ -164,22 +164,33 @@ pub fn repo_sidebar_background() -> Rgba {
     background()
 }
 
+/// Shared avatar palette: light tints paired with the dark canvas
+/// tone as text, matching the accent button pairing.
+const AVATAR_PALETTE: &[(f32, f32, f32)] = &[
+    (0.616, 0.737, 0.980), // accent blue
+    (0.420, 0.820, 0.550), // green
+    (0.920, 0.750, 0.360), // amber
+    (0.950, 0.580, 0.600), // rose
+    (0.720, 0.620, 0.900), // violet
+    (0.450, 0.680, 0.880), // sky
+    (0.950, 0.450, 0.350), // coral
+    (0.580, 0.780, 0.620), // mint
+];
+
 /// (background, text) colors for a repository avatar box, chosen by a
 /// stable hash of the canonical path so a repository keeps its color
-/// across runs and list reordering. Backgrounds are light tints with
-/// the dark canvas tone as text, matching the accent button pairing.
+/// across runs and list reordering.
 pub fn repo_avatar_colors(path: &Path) -> (Rgba, Rgba) {
-    const PALETTE: &[(f32, f32, f32)] = &[
-        (0.616, 0.737, 0.980), // accent blue
-        (0.420, 0.820, 0.550), // green
-        (0.920, 0.750, 0.360), // amber
-        (0.950, 0.580, 0.600), // rose
-        (0.720, 0.620, 0.900), // violet
-        (0.450, 0.680, 0.880), // sky
-        (0.950, 0.450, 0.350), // coral
-        (0.580, 0.780, 0.620), // mint
-    ];
-    let (r, g, b) = PALETTE[repository_color_index(path) % PALETTE.len()];
+    let (r, g, b) = AVATAR_PALETTE[repository_color_index(path) % AVATAR_PALETTE.len()];
+    (rgb(r, g, b), background())
+}
+
+/// (background, text) colors for a git identity avatar, chosen by a
+/// stable hash of the email so a person keeps their color across
+/// repositories and runs.
+pub fn identity_avatar_colors(email: &str) -> (Rgba, Rgba) {
+    let (r, g, b) =
+        AVATAR_PALETTE[crate::app::state::stable_color_index(email) % AVATAR_PALETTE.len()];
     (rgb(r, g, b), background())
 }
 
@@ -437,6 +448,16 @@ pub const REPO_SIDEBAR_WIDTH: f32 = 64.0;
 pub const ORIGIN_SIDEBAR_WIDTH: f32 = 336.0;
 /// Side length of one repository avatar box in the rail.
 pub const REPO_AVATAR_SIZE: f32 = 40.0;
+/// Diameter of the circular git identity avatar in the Origin footer.
+pub const PROFILE_AVATAR_SIZE: f32 = 32.0;
+/// Height of the remote selector dropdown trigger in the Origin header.
+pub const ORIGIN_DROPDOWN_TRIGGER_HEIGHT: f32 = 44.0;
+/// Width of the remote Settings modal popup.
+pub const ORIGIN_SETTINGS_WIDTH: f32 = 460.0;
+/// Width of the profile settings modal popup.
+pub const PROFILE_SETTINGS_WIDTH: f32 = 420.0;
+/// Maximum height of a settings modal popup before its content scrolls.
+pub const SETTINGS_POPUP_MAX_HEIGHT: f32 = 560.0;
 
 /// Section-label text size (for example `CHANGES`, `COMMIT ACTIONS`).
 pub const TEXT_SIZE_SECTION: f32 = 10.0;

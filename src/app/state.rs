@@ -2,8 +2,8 @@
 
 use crate::git::{
     ChangesStats, CommitDetails, CommitSummary, DiffLine, DiffMode, FileStatus, GitIdentity,
-    LineSelection, OriginSnapshot, RemoteInfo, RepoInfo, StashEntry, SyncGraph, build_inline_model,
-    diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
+    IdentityProfile, LineSelection, OriginSnapshot, RemoteInfo, RepoInfo, StashEntry, SyncGraph,
+    build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
 };
 use crate::widgets::text_field::TextState;
 use gpui::{Pixels, Point};
@@ -735,13 +735,81 @@ pub fn repository_initials(path: &Path) -> String {
 /// removals of other repositories. The caller reduces it modulo its
 /// palette size.
 pub fn repository_color_index(path: &Path) -> usize {
-    let text = path.to_string_lossy();
+    stable_color_index(&path.to_string_lossy())
+}
+
+/// Stable FNV-1a hash of arbitrary text, used to pick a stable avatar
+/// color for a git identity (keyed by email) across runs.
+pub fn stable_color_index(text: &str) -> usize {
     let mut hash: u32 = 0x811c9dc5;
     for byte in text.as_bytes() {
         hash ^= u32::from(*byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash as usize
+}
+
+/// Monogram shown in the Origin profile footer avatar: the initials
+/// of the first two words of the display name (`Jane Doe` -> `JD`;
+/// a single word keeps its first two letters, `jane` -> `JA`). Falls
+/// back to the email local part when the name has no letters, and to
+/// `"?"` when neither source has any.
+pub fn identity_initials(name: Option<&str>, email: Option<&str>) -> String {
+    fn initials_from(text: &str) -> String {
+        let segments = repository_word_segments(text);
+        let initials: Vec<char> = segments
+            .iter()
+            .filter_map(|segment| segment_initial(segment))
+            .take(2)
+            .collect();
+        if initials.len() >= 2 {
+            return initials.into_iter().collect();
+        }
+        text.chars()
+            .filter(|ch| ch.is_alphabetic())
+            .flat_map(char::to_uppercase)
+            .take(2)
+            .collect()
+    }
+    if let Some(name) = name {
+        let initials = initials_from(name);
+        if !initials.is_empty() {
+            return initials;
+        }
+    }
+    if let Some(email) = email {
+        let local = email.split('@').next().unwrap_or_default();
+        let initials = initials_from(local);
+        if !initials.is_empty() {
+            return initials;
+        }
+    }
+    "?".to_string()
+}
+
+/// Move the remote at `from` so it lands at original index `to`
+/// (same semantics as [`AppState::move_repository`], so adjacent
+/// up/down moves swap). Returns false for identity/out-of-range moves.
+pub fn move_remote(remotes: &mut Vec<RemoteInfo>, from: usize, to: usize) -> bool {
+    if from == to || from >= remotes.len() || to >= remotes.len() {
+        return false;
+    }
+    let remote = remotes.remove(from);
+    let insert_at = to.min(remotes.len());
+    remotes.insert(insert_at, remote);
+    true
+}
+
+/// Reorder `remotes` to match the saved display order `ordered_names`:
+/// listed remotes come first in list order, unlisted remotes keep
+/// their incoming relative order, and stale names are ignored.
+pub fn reorder_remotes(remotes: &mut [RemoteInfo], ordered_names: &[String]) {
+    remotes.sort_by_key(|remote| {
+        ordered_names
+            .iter()
+            .position(|name| name == &remote.name)
+            .unwrap_or(usize::MAX)
+    });
 }
 
 /// Which right-hand panel is open. Modelling the panels as one enum
@@ -838,6 +906,22 @@ pub struct OriginState {
     pub session_password: Option<String>,
     /// SSH key path typed into the credential fields (non-secret).
     pub credential_ssh_key: String,
+    /// Whether the remote selector dropdown (anchored under the panel
+    /// header) is open. Mutually exclusive with the profile dropdown.
+    pub remote_dropdown_open: bool,
+    /// Whether the remote Settings modal popup is open.
+    pub origin_settings_open: bool,
+    /// Whether the profile switcher dropdown (above the footer) is open.
+    pub profile_dropdown_open: bool,
+    /// Whether the profile settings modal popup is open.
+    pub profile_settings_open: bool,
+    /// Profile editor mode: true when the fields describe a brand-new
+    /// preset rather than an edit of an existing/current identity.
+    pub profile_draft_is_new: bool,
+    /// The saved preset the profile editor started from, when editing
+    /// one; `None` when adding a preset or editing the current
+    /// (not yet saved) repository identity.
+    pub profile_draft_original: Option<IdentityProfile>,
 }
 
 impl OriginState {
@@ -880,6 +964,49 @@ impl OriginState {
     /// may leak across repositories.
     pub fn reset_for_repo_switch(&mut self) {
         *self = OriginState::default();
+    }
+
+    /// Close every Origin dropdown and settings popup.
+    pub fn close_popups(&mut self) {
+        self.remote_dropdown_open = false;
+        self.origin_settings_open = false;
+        self.profile_dropdown_open = false;
+        self.profile_settings_open = false;
+    }
+
+    /// Toggle the remote selector dropdown, closing the profile
+    /// dropdown (only one popover may be open at a time).
+    pub fn toggle_remote_dropdown(&mut self) {
+        self.remote_dropdown_open = !self.remote_dropdown_open;
+        if self.remote_dropdown_open {
+            self.profile_dropdown_open = false;
+        }
+    }
+
+    /// Toggle the profile switcher dropdown, closing the remote
+    /// selector (only one popover may be open at a time).
+    pub fn toggle_profile_dropdown(&mut self) {
+        self.profile_dropdown_open = !self.profile_dropdown_open;
+        if self.profile_dropdown_open {
+            self.remote_dropdown_open = false;
+        }
+    }
+
+    /// Open the remote Settings popup, closing both dropdowns.
+    pub fn open_origin_settings(&mut self) {
+        self.remote_dropdown_open = false;
+        self.profile_dropdown_open = false;
+        self.origin_settings_open = true;
+    }
+
+    /// The saved preset matching the current repository identity, if
+    /// the caller passes the profile list to compare against.
+    pub fn matching_profile<'a>(
+        identity: &GitIdentity,
+        profiles: &'a [IdentityProfile],
+    ) -> Option<&'a IdentityProfile> {
+        let current = identity.as_profile()?;
+        profiles.iter().find(|profile| **profile == current)
     }
 }
 
@@ -1533,6 +1660,19 @@ impl AppState {
     /// `HistoryContextMenuClosed`): menu, stash editor and list, plus
     /// the pending reset, branch name and toast.
     pub fn close_overlays_escape(&mut self) {
+        // Origin popups close one layer at a time: a settings modal
+        // first (discarding any remote form it hosts), then a dropdown.
+        if self.origin.origin_settings_open || self.origin.profile_settings_open {
+            self.origin.origin_settings_open = false;
+            self.origin.profile_settings_open = false;
+            self.origin.form = OriginForm::None;
+            return;
+        }
+        if self.origin.remote_dropdown_open || self.origin.profile_dropdown_open {
+            self.origin.remote_dropdown_open = false;
+            self.origin.profile_dropdown_open = false;
+            return;
+        }
         self.hide_changes_stats();
         self.history_context_menu = None;
         self.menu_hovered = false;
@@ -1573,10 +1713,10 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, DiffTab, HistoricCommitView, RowKey, ToastKind, repository_color_index,
-        repository_initials,
+        AppState, DiffTab, HistoricCommitView, OriginState, RowKey, ToastKind, identity_initials,
+        move_remote, reorder_remotes, repository_color_index, repository_initials,
     };
-    use crate::git::{CommitDetails, CommitSummary};
+    use crate::git::{CommitDetails, CommitSummary, GitIdentity, IdentityProfile, RemoteInfo};
     use std::path::{Path, PathBuf};
 
     fn tab_with_lines(count: usize) -> DiffTab {
@@ -1935,6 +2075,110 @@ mod tests {
             repository_color_index(&path),
             repository_color_index(&PathBuf::from("/home/user/other"))
         );
+    }
+
+    #[test]
+    fn identity_initials_cover_name_and_email_fallbacks() {
+        assert_eq!(identity_initials(Some("Jane Doe"), None), "JD");
+        assert_eq!(
+            identity_initials(Some("Jane Marie Doe"), Some("jane@example.com")),
+            "JM"
+        );
+        assert_eq!(identity_initials(Some("jane"), None), "JA");
+        assert_eq!(
+            identity_initials(Some("  "), Some("jane.doe@example.com")),
+            "JD"
+        );
+        assert_eq!(identity_initials(None, Some("jd@example.com")), "JD");
+        assert_eq!(identity_initials(None, None), "?");
+        assert_eq!(identity_initials(Some("123 456"), Some("")), "?");
+    }
+
+    fn remote(name: &str) -> RemoteInfo {
+        RemoteInfo {
+            name: name.to_string(),
+            url: None,
+            push_url: None,
+        }
+    }
+
+    #[test]
+    fn reorder_remotes_applies_saved_order_and_keeps_unlisted() {
+        let mut remotes = vec![remote("origin"), remote("upstream"), remote("mirror")];
+        reorder_remotes(
+            &mut remotes,
+            &[
+                "mirror".to_string(),
+                "stale".to_string(),
+                "origin".to_string(),
+            ],
+        );
+        let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["mirror", "origin", "upstream"]);
+        // Empty order leaves the incoming order untouched.
+        reorder_remotes(&mut remotes, &[]);
+        let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["mirror", "origin", "upstream"]);
+    }
+
+    #[test]
+    fn move_remote_swaps_adjacent_and_rejects_out_of_range() {
+        let mut remotes = vec![remote("a"), remote("b"), remote("c")];
+        assert!(move_remote(&mut remotes, 2, 1));
+        assert_eq!(
+            remotes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "b"]
+        );
+        assert!(move_remote(&mut remotes, 0, 1));
+        assert_eq!(
+            remotes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["c", "a", "b"]
+        );
+        assert!(!move_remote(&mut remotes, 0, 0));
+        assert!(!move_remote(&mut remotes, 0, 3));
+        assert!(!move_remote(&mut remotes, 3, 0));
+    }
+
+    #[test]
+    fn origin_dropdowns_are_mutually_exclusive() {
+        let mut origin = OriginState::default();
+        origin.toggle_remote_dropdown();
+        assert!(origin.remote_dropdown_open);
+        origin.toggle_profile_dropdown();
+        assert!(origin.profile_dropdown_open);
+        assert!(!origin.remote_dropdown_open);
+        origin.open_origin_settings();
+        assert!(origin.origin_settings_open);
+        assert!(!origin.profile_dropdown_open);
+        origin.close_popups();
+        assert!(!origin.origin_settings_open);
+    }
+
+    #[test]
+    fn matching_profile_finds_saved_current_identity() {
+        let identity = GitIdentity {
+            name: Some("Jane Doe".to_string()),
+            email: Some("jane@example.com".to_string()),
+        };
+        let profiles = vec![
+            IdentityProfile {
+                name: "John Smith".to_string(),
+                email: "john@example.com".to_string(),
+            },
+            IdentityProfile {
+                name: "Jane Doe".to_string(),
+                email: "jane@example.com".to_string(),
+            },
+        ];
+        assert_eq!(
+            OriginState::matching_profile(&identity, &profiles),
+            Some(&profiles[1])
+        );
+        let other = GitIdentity {
+            name: Some("Nobody".to_string()),
+            email: Some("nobody@example.com".to_string()),
+        };
+        assert_eq!(OriginState::matching_profile(&other, &profiles), None);
     }
 
     #[test]

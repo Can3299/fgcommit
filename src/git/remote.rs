@@ -134,6 +134,40 @@ pub struct GitIdentity {
     pub email: Option<String>,
 }
 
+/// One saved identity preset (display name + email) the user can switch
+/// between. Presets are application preferences persisted in the local
+/// store; they never carry passwords or tokens. Switching a preset
+/// writes its name/email to the current repository's local git config
+/// (see [`set_identity`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityProfile {
+    pub name: String,
+    pub email: String,
+}
+
+impl IdentityProfile {
+    /// The preset as a fully populated [`GitIdentity`].
+    pub fn as_identity(&self) -> GitIdentity {
+        GitIdentity {
+            name: Some(self.name.clone()),
+            email: Some(self.email.clone()),
+        }
+    }
+}
+
+impl GitIdentity {
+    /// This identity as a saved preset, when both fields are set.
+    pub fn as_profile(&self) -> Option<IdentityProfile> {
+        match (&self.name, &self.email) {
+            (Some(name), Some(email)) => Some(IdentityProfile {
+                name: name.clone(),
+                email: email.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Everything the Origin panel renders in one local snapshot: the
 /// remote list, the effective remote (selected or default), the sync
 /// graph for it, the git identity and whether a credential helper is
@@ -474,6 +508,57 @@ pub fn load_identity(repo_path: &Path) -> Result<GitIdentity> {
     Ok(GitIdentity {
         name: crate::git::config_string(&repo, "user.name"),
         email: crate::git::config_string(&repo, "user.email"),
+    })
+}
+
+/// Validate and normalize an identity preset for storage: both fields
+/// are trimmed and must be non-empty and free of whitespace/control
+/// characters (the name may contain internal spaces). An email
+/// containing `@` must have text on both sides; git itself accepts
+/// addresses without one, so none is required. Pure and unit tested.
+pub fn validate_identity(name: &str, email: &str) -> Result<(String, String)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow::anyhow!("name must not be empty"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(anyhow::anyhow!("name must not contain control characters"));
+    }
+    let email = email.trim();
+    if email.is_empty() {
+        return Err(anyhow::anyhow!("email must not be empty"));
+    }
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow::anyhow!(
+            "email must not contain whitespace or control characters"
+        ));
+    }
+    if let Some((local, domain)) = email.split_once('@')
+        && (local.is_empty() || domain.is_empty())
+    {
+        return Err(anyhow::anyhow!("email must have text on both sides of '@'"));
+    }
+    Ok((name.to_string(), email.to_string()))
+}
+
+/// Write `user.name` / `user.email` to the repository's local config
+/// and return the identity as stored. Only the current repository is
+/// touched; global configuration is never modified.
+pub fn set_identity(repo_path: &Path, name: &str, email: &str) -> Result<GitIdentity> {
+    let (name, email) = validate_identity(name, email)?;
+    let repo = open_repo(repo_path)?;
+    let mut config = repo
+        .config()
+        .context("failed to open repository configuration")?;
+    config
+        .set_str("user.name", &name)
+        .context("failed to save user.name")?;
+    config
+        .set_str("user.email", &email)
+        .context("failed to save user.email")?;
+    Ok(GitIdentity {
+        name: Some(name),
+        email: Some(email),
     })
 }
 

@@ -10,14 +10,26 @@
 //! overwritten.
 
 use crate::app::state::RightPanel;
-use crate::git::remote::RemoteCredentialPreference;
+use crate::git::remote::{IdentityProfile, RemoteCredentialPreference};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// On-disk format version written by this build.
-pub const STORE_VERSION: u32 = 2;
+pub const STORE_VERSION: u32 = 3;
+
+/// Saved display order of a repository's remotes (remote names, first
+/// = first in the UI). Git itself has no remote ordering, so this is
+/// an application preference kept per repository; names that no
+/// longer exist are ignored when applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteOrderPreference {
+    /// Canonical repository workdir the order belongs to.
+    pub repo: String,
+    /// Remote names in display order.
+    pub names: Vec<String>,
+}
 
 /// Version 1 store shape, kept only so `load_from` can migrate it:
 /// `sidebar_open=true` meant the repositories sidebar was open.
@@ -29,6 +41,20 @@ struct RepositoryStoreV1 {
     active: Option<String>,
     #[serde(default)]
     repositories: Vec<String>,
+}
+
+/// Version 2 store shape, kept only so `load_from` can migrate it to
+/// v3 (which adds identity profiles and remote display orders).
+#[derive(Debug, Clone, Deserialize)]
+struct RepositoryStoreV2 {
+    #[serde(default)]
+    right_panel: String,
+    #[serde(default)]
+    active: Option<String>,
+    #[serde(default)]
+    repositories: Vec<String>,
+    #[serde(default)]
+    remote_credentials: Vec<RemoteCredentialPreference>,
 }
 
 /// File name of the persisted repository list inside the config dir.
@@ -58,6 +84,13 @@ pub struct RepositoryStore {
     /// are session-only and never written here.
     #[serde(default)]
     pub remote_credentials: Vec<RemoteCredentialPreference>,
+    /// Saved git identity presets (name + email only) the user can
+    /// switch between from the Origin panel footer.
+    #[serde(default)]
+    pub identity_profiles: Vec<IdentityProfile>,
+    /// Per-repository remote display orders.
+    #[serde(default)]
+    pub remote_orders: Vec<RemoteOrderPreference>,
 }
 
 impl Default for RepositoryStore {
@@ -68,6 +101,8 @@ impl Default for RepositoryStore {
             active: None,
             repositories: Vec::new(),
             remote_credentials: Vec::new(),
+            identity_profiles: Vec::new(),
+            remote_orders: Vec::new(),
         }
     }
 }
@@ -77,7 +112,6 @@ impl RepositoryStore {
     pub fn right_panel_open(&self) -> RightPanel {
         RightPanel::from_stored_str(&self.right_panel)
     }
-
 }
 
 impl RepositoryStore {
@@ -94,15 +128,29 @@ impl RepositoryStore {
             }
         };
         // Peek at the version first: v1 files migrate (`sidebar_open`
-        // becomes the Repositories panel), v2 loads directly, anything
-        // newer (or unversioned) is rejected so the caller quarantines
-        // it instead of silently discarding a newer build's data.
+        // becomes the Repositories panel), v2 files gain empty v3
+        // fields, v3 loads directly. Anything newer (or unversioned)
+        // is rejected so the caller quarantines it instead of silently
+        // discarding a newer build's data.
         let peek: serde_json::Value = serde_json::from_str(&contents)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         let version = peek.get("version").and_then(|v| v.as_u64());
         let mut store = match version {
             Some(v) if v == u64::from(STORE_VERSION) => serde_json::from_value::<Self>(peek)
                 .with_context(|| format!("failed to parse {}", path.display()))?,
+            Some(2) => {
+                let v2: RepositoryStoreV2 = serde_json::from_value(peek)
+                    .with_context(|| format!("failed to parse {}", path.display()))?;
+                Self {
+                    version: STORE_VERSION,
+                    right_panel: v2.right_panel,
+                    active: v2.active,
+                    repositories: v2.repositories,
+                    remote_credentials: v2.remote_credentials,
+                    identity_profiles: Vec::new(),
+                    remote_orders: Vec::new(),
+                }
+            }
             Some(1) => {
                 let v1: RepositoryStoreV1 = serde_json::from_value(peek)
                     .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -116,6 +164,8 @@ impl RepositoryStore {
                     active: v1.active,
                     repositories: v1.repositories,
                     remote_credentials: Vec::new(),
+                    identity_profiles: Vec::new(),
+                    remote_orders: Vec::new(),
                 }
             }
             other => {
@@ -135,6 +185,26 @@ impl RepositoryStore {
             ..store
         };
         deduped.retain(|repo| !repo.is_empty() && seen.insert(repo.clone()));
+        // Drop empty or duplicate identity presets (first wins).
+        let mut seen_profiles = std::collections::HashSet::new();
+        deduped.identity_profiles.retain(|profile| {
+            !profile.name.trim().is_empty()
+                && !profile.email.trim().is_empty()
+                && seen_profiles.insert((profile.name.clone(), profile.email.clone()))
+        });
+        // Keep the first display order per repository, with duplicate
+        // or empty remote names removed; drop orders that end up empty.
+        let mut seen_order_repos = std::collections::HashSet::new();
+        deduped.remote_orders.retain_mut(|order| {
+            if order.repo.trim().is_empty() || !seen_order_repos.insert(order.repo.clone()) {
+                return false;
+            }
+            let mut seen_names = std::collections::HashSet::new();
+            order
+                .names
+                .retain(|name| !name.trim().is_empty() && seen_names.insert(name.clone()));
+            !order.names.is_empty()
+        });
         Ok(Some(deduped))
     }
 
@@ -259,6 +329,8 @@ mod tests {
                 "/home/user/notes".to_string(),
             ],
             remote_credentials: Vec::new(),
+            identity_profiles: Vec::new(),
+            remote_orders: Vec::new(),
         }
     }
 
@@ -437,5 +509,57 @@ mod tests {
     fn no_environment_means_no_persistence() {
         assert!(config_file_path_from(None, None).is_none());
         assert!(config_file_path_from(Some(OsString::new()), Some(OsString::new())).is_none());
+    }
+
+    #[test]
+    fn v2_store_migrates_to_v3_with_empty_profile_fields() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let path = dir.path().join("repositories.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"right_panel":"origin","active":"/a","repositories":["/a"],
+               "remote_credentials":[{"repo":"/a","remote":"origin","username":"octocat",
+               "auth_kind":"ssh-agent","ssh_key_path":null}]}"#,
+        )
+        .expect("write must work");
+        let loaded = RepositoryStore::load_from(&path)
+            .expect("v2 load must migrate")
+            .expect("file must exist");
+        assert_eq!(loaded.version, 3);
+        assert_eq!(loaded.right_panel_open(), super::RightPanel::Origin);
+        assert_eq!(loaded.active.as_deref(), Some("/a"));
+        assert_eq!(loaded.remote_credentials.len(), 1);
+        assert!(loaded.identity_profiles.is_empty());
+        assert!(loaded.remote_orders.is_empty());
+    }
+
+    #[test]
+    fn profiles_and_remote_orders_round_trip_and_clean_up() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let path = dir.path().join("repositories.json");
+        std::fs::write(
+            &path,
+            r#"{"version":3,"right_panel":"origin","active":"/a","repositories":["/a"],
+               "remote_credentials":[],
+               "identity_profiles":[
+                 {"name":"Jane Doe","email":"jane@example.com"},
+                 {"name":"Jane Doe","email":"jane@example.com"},
+                 {"name":"","email":"nobody@example.com"}],
+               "remote_orders":[
+                 {"repo":"/a","names":["upstream","origin","origin",""]},
+                 {"repo":"/a","names":["other"]},
+                 {"repo":"","names":["origin"]}]}"#,
+        )
+        .expect("write must work");
+        let loaded = RepositoryStore::load_from(&path)
+            .expect("v3 load must work")
+            .expect("file must exist");
+        assert_eq!(loaded.identity_profiles.len(), 1);
+        assert_eq!(loaded.identity_profiles[0].name, "Jane Doe");
+        assert_eq!(loaded.remote_orders.len(), 1);
+        assert_eq!(
+            loaded.remote_orders[0].names,
+            vec!["upstream".to_string(), "origin".to_string()]
+        );
     }
 }

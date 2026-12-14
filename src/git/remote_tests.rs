@@ -3,8 +3,9 @@
 
 use crate::git::create_commit;
 use crate::git::remote::{
-    SyncStateKind, add_remote, fetch_remote, list_remotes, origin_snapshot, prepare_force_push,
-    pull_remote, push_remote, remove_remote, rename_remote, sync_graph, update_remote,
+    SyncStateKind, add_remote, fetch_remote, list_remotes, load_identity, origin_snapshot,
+    prepare_force_push, pull_remote, push_remote, remove_remote, rename_remote, set_identity,
+    sync_graph, update_remote, validate_identity,
 };
 use crate::git::stage::stage_file;
 use std::fs;
@@ -384,4 +385,35 @@ fn origin_snapshot_defaults_to_origin() {
     assert_eq!(snapshot.sync.state, SyncStateKind::UpToDate);
     assert_eq!(snapshot.identity.name.as_deref(), Some("Test User"));
     assert!(!snapshot.has_credential_helper);
+}
+
+#[test]
+fn set_identity_overwrites_repo_identity() {
+    let (_dir, _bare, work) = seed_pushed_repo();
+    let stored =
+        set_identity(&work, "  Jane Doe  ", "jane@example.com").expect("identity must save");
+    assert_eq!(stored.name.as_deref(), Some("Jane Doe"));
+    assert_eq!(stored.email.as_deref(), Some("jane@example.com"));
+    let loaded = load_identity(&work).expect("identity must load");
+    assert_eq!(loaded, stored);
+    // The second switch replaces the first.
+    set_identity(&work, "John Smith", "john@example.com").expect("second save must work");
+    let loaded = load_identity(&work).expect("identity must reload");
+    assert_eq!(loaded.name.as_deref(), Some("John Smith"));
+    assert_eq!(loaded.email.as_deref(), Some("john@example.com"));
+}
+
+#[test]
+fn validate_identity_rejects_empty_and_malformed_values() {
+    assert!(validate_identity("", "jane@example.com").is_err());
+    assert!(validate_identity("   ", "jane@example.com").is_err());
+    assert!(validate_identity("Jane", "").is_err());
+    assert!(validate_identity("Jane", "jane doe@example.com").is_err());
+    assert!(validate_identity("Jane", "@example.com").is_err());
+    assert!(validate_identity("Jane", "jane@").is_err());
+    assert!(validate_identity("Jane\tDoe", "jane@example.com").is_err());
+    assert_eq!(
+        validate_identity("  Jane Doe ", " jane@example.com ").expect("valid must pass"),
+        ("Jane Doe".to_string(), "jane@example.com".to_string())
+    );
 }
