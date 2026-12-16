@@ -515,16 +515,18 @@ fn push_uses_upstream_remote_branch_from_local_config() {
 fn pull_fetches_upstream_branch_from_local_config() {
     let (_dir, upstream_bare, work, first) = seed_upstream_repo();
     let second = commit_file(&work, "a.txt", "two\n", "second");
-    // Advance only upstream/develop to the second commit...
-    let bare = git2::Repository::open_bare(&upstream_bare).expect("upstream bare must open");
-    bare.find_reference("refs/heads/develop")
-        .expect("develop must exist")
-        .set_target(
-            git2::Oid::from_str(&second).expect("second oid must parse"),
-            "test advance",
-        )
-        .expect("develop must move");
-    drop(bare);
+    // Advance only upstream/develop to the second commit. Pushing from
+    // the work repo transfers the object to the bare upstream; setting
+    // the ref directly would fail because the bare repo does not have
+    // the second commit yet.
+    {
+        let repo = git2::Repository::open(&work).expect("work repo must open");
+        let branch = branch_name(&repo);
+        let mut remote = repo.find_remote("upstream").expect("upstream must exist");
+        remote
+            .push(&[&format!("refs/heads/{branch}:refs/heads/develop")], None)
+            .expect("advance upstream/develop must work");
+    }
     // ...and rewind the local branch to the first commit, clean.
     let repo = git2::Repository::open(&work).expect("work repo must open");
     let first_commit = repo
@@ -532,6 +534,7 @@ fn pull_fetches_upstream_branch_from_local_config() {
         .expect("first commit must resolve");
     repo.reset(first_commit.as_object(), git2::ResetType::Hard, None)
         .expect("local reset must work");
+    drop(first_commit);
     drop(repo);
 
     let outcome = pull_remote(&work, "upstream", None, None).expect("pull must work");

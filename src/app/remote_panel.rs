@@ -1671,8 +1671,9 @@ impl AppView {
                     .child("No remotes configured."),
             );
         } else {
+            let selected_name = remote.selected_remote.clone();
             for (index, remote) in remote.remotes.iter().enumerate() {
-                let is_selected = remote.selected_remote.as_deref() == Some(remote.name.as_str());
+                let is_selected = selected_name.as_deref() == Some(remote.name.as_str());
                 let subtitle = remote
                     .url
                     .as_deref()
@@ -1977,8 +1978,9 @@ impl AppView {
             );
         }
         let remote_count = remote.remotes.len();
+        let selected_name = remote.selected_remote.clone();
         for (index, remote) in remote.remotes.iter().enumerate() {
-            let is_selected = remote.selected_remote.as_deref() == Some(remote.name.as_str());
+            let is_selected = selected_name.as_deref() == Some(remote.name.as_str());
             let url_text = remote
                 .url
                 .as_deref()
