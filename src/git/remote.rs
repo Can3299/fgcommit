@@ -1,4 +1,4 @@
-//! Remote (Origin) operations: listing and editing remotes, fetch,
+//! Remote operations: listing and editing remotes, fetch,
 //! pull (fast-forward or merge commit), push and force push against a
 //! selected remote, plus the local-only sync graph comparing the
 //! current branch with `<remote>/<branch>`.
@@ -168,12 +168,12 @@ impl GitIdentity {
     }
 }
 
-/// Everything the Origin panel renders in one local snapshot: the
+/// Everything the Remote panel renders in one local snapshot: the
 /// remote list, the effective remote (selected or default), the sync
 /// graph for it, the git identity and whether a credential helper is
 /// configured. Loaded without any network access.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OriginSnapshot {
+pub struct RemoteSnapshot {
     pub remotes: Vec<RemoteInfo>,
     pub effective_remote: Option<String>,
     pub sync: SyncGraph,
@@ -807,13 +807,13 @@ pub fn sync_graph(repo_path: &Path, remote_name: Option<&str>) -> Result<SyncGra
     Ok(graph)
 }
 
-/// Load the full Origin snapshot without touching the network.
-pub fn origin_snapshot(repo_path: &Path, selected: Option<&str>) -> Result<OriginSnapshot> {
+/// Load the full Remote snapshot without touching the network.
+pub fn remote_snapshot(repo_path: &Path, selected: Option<&str>) -> Result<RemoteSnapshot> {
     let remotes = list_remotes(repo_path)?;
     let upstream = branch_upstream(repo_path).unwrap_or_default();
     let effective = effective_remote_name_with_upstream(&remotes, selected, upstream.as_ref());
     let sync = sync_graph(repo_path, effective.as_deref())?;
-    Ok(OriginSnapshot {
+    Ok(RemoteSnapshot {
         remotes,
         effective_remote: effective,
         sync,
@@ -1596,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn default_remote_prefers_origin_else_first() {
+    fn default_remote_prefers_remote_else_first() {
         assert_eq!(
             default_remote_name(&[remote("upstream"), remote("origin")]),
             Some("origin".to_string())

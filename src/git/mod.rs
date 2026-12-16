@@ -45,15 +45,15 @@ pub use message::{
 };
 pub use partial::{LineSelection, stage_lines, stage_selected_lines};
 pub use remote::{
-    BranchUpstream, CredentialKind, ForcePushPlan, GitIdentity, IdentityProfile, OriginSnapshot,
-    PullOutcome, PullOutcomeKind, PushOutcome, RemoteCredentialPreference, RemoteInfo,
+    BranchUpstream, CredentialKind, ForcePushPlan, GitIdentity, IdentityProfile, PullOutcome,
+    PullOutcomeKind, PushOutcome, RemoteCredentialPreference, RemoteInfo, RemoteSnapshot,
     SessionCredential, SyncCommit, SyncGraph, SyncStateKind, add_remote, auth_kind_label,
     branch_upstream, credential_attempt_order, default_remote_name, effective_remote_name,
     effective_remote_name_with_upstream, fetch_remote, has_credential_helper, is_auth_required,
-    is_https_url, is_ssh_url, list_remotes, load_identity, origin_snapshot, parse_remote_host_user,
-    prepare_force_push, pull_remote, push_remote, redact_text, redact_url, remove_remote,
-    rename_remote, set_identity, short_id, sync_graph, update_remote, validate_identity,
-    verify_force_push_guard,
+    is_https_url, is_ssh_url, list_remotes, load_identity, parse_remote_host_user,
+    prepare_force_push, pull_remote, push_remote, redact_text, redact_url, remote_snapshot,
+    remove_remote, rename_remote, set_identity, short_id, sync_graph, update_remote,
+    validate_identity, verify_force_push_guard,
 };
 pub use repository::{
     HeadKind, RepoInfo, RepoStateKind, abort_merge, create_branch_at_head, default_repo_path,

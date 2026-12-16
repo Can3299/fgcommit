@@ -2,7 +2,7 @@
 
 use crate::git::{
     ChangesStats, CommitDetails, CommitSummary, DiffLine, DiffMode, FileStatus, GitIdentity,
-    IdentityProfile, LineSelection, OriginSnapshot, RemoteInfo, RepoInfo, StashEntry, SyncGraph,
+    IdentityProfile, LineSelection, RemoteInfo, RemoteSnapshot, RepoInfo, StashEntry, SyncGraph,
     build_inline_model, diff_covers_base, is_binary_diff, is_truncated_diff, strip_trailing_cr,
 };
 use crate::widgets::text_field::TextState;
@@ -626,6 +626,17 @@ pub struct HistoryContextMenu {
     pub position: Point<Pixels>,
 }
 
+/// Open state of the repositories-sidebar right-click menu: the
+/// repository it acts on (custom initials / color, path change,
+/// removal from the list) and the cursor position it is anchored to.
+#[derive(Debug, Clone)]
+pub struct RepositoryContextMenu {
+    /// Canonical repository workdir the menu acts on.
+    pub repo: PathBuf,
+    /// Cursor position the menu is anchored to.
+    pub position: Point<Pixels>,
+}
+
 /// Severity of a floating toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -730,6 +741,26 @@ pub fn repository_initials(path: &Path) -> String {
     }
 }
 
+/// Validate user-entered avatar initials from the repository menu:
+/// blank text clears the override (`Ok(None)`, automatic initials),
+/// otherwise 1–3 letters are required and stored uppercased.
+pub fn validate_repository_initials(text: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let letters: Vec<char> = trimmed.chars().collect();
+    if letters.len() > 3 || !letters.iter().all(|ch| ch.is_alphabetic()) {
+        return Err("Initials must be 1-3 letters.");
+    }
+    Ok(Some(
+        trimmed
+            .chars()
+            .flat_map(char::to_uppercase)
+            .collect::<String>(),
+    ))
+}
+
 /// Stable index for avatar coloring: FNV-1a over the lossy path text,
 /// so a repository keeps its color across runs, reordering, and
 /// removals of other repositories. The caller reduces it modulo its
@@ -749,7 +780,7 @@ pub fn stable_color_index(text: &str) -> usize {
     hash as usize
 }
 
-/// Monogram shown in the Origin profile footer avatar: the initials
+/// Monogram shown in the Remote profile footer avatar: the initials
 /// of the first two words of the display name (`Jane Doe` -> `JD`;
 /// a single word keeps its first two letters, `jane` -> `JA`). Falls
 /// back to the email local part when the name has no letters, and to
@@ -820,7 +851,7 @@ pub enum RightPanel {
     #[default]
     None,
     Repositories,
-    Origin,
+    Remote,
 }
 
 impl RightPanel {
@@ -829,45 +860,47 @@ impl RightPanel {
         match self {
             RightPanel::None => "none",
             RightPanel::Repositories => "repositories",
-            RightPanel::Origin => "origin",
+            RightPanel::Remote => "remote",
         }
     }
 
-    /// Parse a persisted panel name; unknown values fall back to
-    /// [`RightPanel::None`] rather than failing the whole store load.
+    /// Parse a persisted panel name; the legacy `"origin"` spelling
+    /// (written before the panel was renamed to Remote) is still
+    /// accepted. Unknown values fall back to [`RightPanel::None`]
+    /// rather than failing the whole store load.
     pub fn from_stored_str(value: &str) -> Self {
         match value {
             "repositories" => RightPanel::Repositories,
-            "origin" => RightPanel::Origin,
+            "remote" | "origin" => RightPanel::Remote,
             _ => RightPanel::None,
         }
     }
 }
 
-/// A remote operation the Origin panel can run (or is collecting
+/// A remote operation the Remote panel can run (or is collecting
 /// credentials for).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OriginOpKind {
+pub enum RemoteOpKind {
     Fetch,
     Pull,
     Push,
     ForcePush,
 }
 
-impl OriginOpKind {
+impl RemoteOpKind {
     pub fn label(self) -> &'static str {
         match self {
-            OriginOpKind::Fetch => "Fetch",
-            OriginOpKind::Pull => "Pull",
-            OriginOpKind::Push => "Push",
-            OriginOpKind::ForcePush => "Force Push",
+            RemoteOpKind::Fetch => "Fetch",
+            RemoteOpKind::Pull => "Pull",
+            RemoteOpKind::Push => "Push",
+            RemoteOpKind::ForcePush => "Force Push",
         }
     }
 }
 
-/// Inline form currently shown in the Origin panel.
+/// Inline form currently shown in the Remote panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OriginForm {
+pub enum RemoteForm {
     #[default]
     None,
     AddRemote,
@@ -876,28 +909,28 @@ pub enum OriginForm {
     Credentials,
 }
 
-/// Origin (remotes) panel model: remote list + selection, sync graph,
+/// Remote panel model: remote list + selection, sync graph,
 /// identity, in-flight operation, inline forms and session-only
 /// credential state. Framework-agnostic (no GPUI types); text entry
 /// lives in `TextFieldView` entities owned by the view layer, which
 /// mirrors non-secret text in here.
 #[derive(Debug, Clone, Default)]
-pub struct OriginState {
+pub struct RemoteState {
     pub remotes: Vec<RemoteInfo>,
     pub selected_remote: Option<String>,
     pub sync: Option<SyncGraph>,
     pub identity: GitIdentity,
     pub has_credential_helper: bool,
     /// Remote operation currently running in the background, if any.
-    /// Origin actions stay disabled while this is set.
-    pub op_running: Option<OriginOpKind>,
-    pub form: OriginForm,
+    /// Remote actions stay disabled while this is set.
+    pub op_running: Option<RemoteOpKind>,
+    pub form: RemoteForm,
     /// Operation waiting for interactive credentials (collected on the
     /// foreground thread before the background task starts).
-    pub pending_op: Option<OriginOpKind>,
+    pub pending_op: Option<RemoteOpKind>,
     /// Whether this attempt already used its single auth re-prompt.
     pub auth_reprompted: bool,
-    /// Last origin-panel error, shown inline until the next success.
+    /// Last remote-panel error, shown inline until the next success.
     pub error: Option<String>,
     /// Session-only username (mirrored from the credential field).
     pub session_username: Option<String>,
@@ -910,7 +943,7 @@ pub struct OriginState {
     /// header) is open. Mutually exclusive with the profile dropdown.
     pub remote_dropdown_open: bool,
     /// Whether the remote Settings modal popup is open.
-    pub origin_settings_open: bool,
+    pub remote_settings_open: bool,
     /// Whether the profile switcher dropdown (above the footer) is open.
     pub profile_dropdown_open: bool,
     /// Whether the profile settings modal popup is open.
@@ -924,12 +957,12 @@ pub struct OriginState {
     pub profile_draft_original: Option<IdentityProfile>,
 }
 
-impl OriginState {
+impl RemoteState {
     /// Apply a freshly loaded local snapshot: refresh remotes, sync
     /// graph, identity and helper flag, keeping the selection when
     /// the selected remote still exists (the snapshot already fell
     /// back to the default remote when it does not).
-    pub fn apply_snapshot(&mut self, snapshot: OriginSnapshot) {
+    pub fn apply_snapshot(&mut self, snapshot: RemoteSnapshot) {
         let previous = self.selected_remote.clone();
         self.remotes = snapshot.remotes;
         self.selected_remote = snapshot.effective_remote;
@@ -939,8 +972,8 @@ impl OriginState {
         if previous != self.selected_remote && self.pending_op.is_none() {
             // Selection changed underneath us (remote removed or the
             // repository switched): drop stale form/prompt state.
-            if self.form == OriginForm::Credentials {
-                self.form = OriginForm::None;
+            if self.form == RemoteForm::Credentials {
+                self.form = RemoteForm::None;
             }
         }
     }
@@ -963,13 +996,13 @@ impl OriginState {
     /// by the next snapshot, and no credential or pending operation
     /// may leak across repositories.
     pub fn reset_for_repo_switch(&mut self) {
-        *self = OriginState::default();
+        *self = RemoteState::default();
     }
 
-    /// Close every Origin dropdown and settings popup.
+    /// Close every Remote dropdown and settings popup.
     pub fn close_popups(&mut self) {
         self.remote_dropdown_open = false;
-        self.origin_settings_open = false;
+        self.remote_settings_open = false;
         self.profile_dropdown_open = false;
         self.profile_settings_open = false;
     }
@@ -993,10 +1026,10 @@ impl OriginState {
     }
 
     /// Open the remote Settings popup, closing both dropdowns.
-    pub fn open_origin_settings(&mut self) {
+    pub fn open_remote_settings(&mut self) {
         self.remote_dropdown_open = false;
         self.profile_dropdown_open = false;
-        self.origin_settings_open = true;
+        self.remote_settings_open = true;
     }
 
     /// The saved preset matching the current repository identity, if
@@ -1022,11 +1055,11 @@ pub struct AppState {
     /// Canonical path of the repository shown in the sidebar as active.
     /// `None` only when the list is empty.
     pub active_repository: Option<PathBuf>,
-    /// Which right-hand panel is open (repositories rail or Origin).
+    /// Which right-hand panel is open (repositories rail or Remote).
     /// A single enum keeps the two panels mutually exclusive.
     pub right_panel: RightPanel,
-    /// Origin (remotes) panel model.
-    pub origin: OriginState,
+    /// Remote panel model.
+    pub remote: RemoteState,
     /// Set when a sidebar drag drop lands, so the mouse-up that ends
     /// the drag cannot also trigger the avatar click switch. Cleared
     /// on the next avatar mouse-down (a genuine new click gesture).
@@ -1100,6 +1133,8 @@ pub struct AppState {
     pub commit_options_open: bool,
     /// Open state of the history right-click context menu. `None` hides it.
     pub history_context_menu: Option<HistoryContextMenu>,
+    /// Open state of the repository right-click menu. `None` hides it.
+    pub repo_context_menu: Option<RepositoryContextMenu>,
     /// Last cursor position seen over a history row. Used to place the
     /// context menu next to the mouse.
     pub last_cursor: Option<Point<Pixels>>,
@@ -1166,7 +1201,7 @@ impl AppState {
             repositories: Vec::new(),
             active_repository,
             right_panel: RightPanel::None,
-            origin: OriginState::default(),
+            remote: RemoteState::default(),
             suppress_repo_avatar_click: false,
             repo_error: None,
             repo_info: None,
@@ -1194,6 +1229,7 @@ impl AppState {
             spinner_frame: 0,
             commit_options_open: false,
             history_context_menu: None,
+            repo_context_menu: None,
             last_cursor: None,
             menu_hovered: false,
             menu_close_seq: 0,
@@ -1222,9 +1258,9 @@ impl AppState {
         self.right_panel == RightPanel::Repositories
     }
 
-    /// Whether the Origin (remotes) panel is visible.
-    pub fn origin_open(&self) -> bool {
-        self.right_panel == RightPanel::Origin
+    /// Whether the Remote panel is visible.
+    pub fn remote_open(&self) -> bool {
+        self.right_panel == RightPanel::Remote
     }
 
     /// Open `panel`, or close it when it is already open. Opening one
@@ -1242,9 +1278,9 @@ impl AppState {
         self.toggle_right_panel(RightPanel::Repositories);
     }
 
-    /// Toggle visibility of the Origin panel.
-    pub fn toggle_origin_sidebar(&mut self) {
-        self.toggle_right_panel(RightPanel::Origin);
+    /// Toggle visibility of the Remote panel.
+    pub fn toggle_remote_sidebar(&mut self) {
+        self.toggle_right_panel(RightPanel::Remote);
     }
 
     /// Add a repository to the sidebar list (canonical workdir path,
@@ -1298,6 +1334,23 @@ impl AppState {
         let repo = self.repositories.remove(from);
         let insert_at = to.min(self.repositories.len());
         self.repositories.insert(insert_at, repo);
+        true
+    }
+
+    /// Replace the listed repository at `old` with `new`, keeping its
+    /// display position (sidebar menu path edit). When the replaced
+    /// entry is the active one, `active_repository` follows it; the
+    /// showing session path (`repo_path`) is left to the view layer,
+    /// which reloads the session when the showing repository moved.
+    /// Returns false when `old` is not listed.
+    pub fn replace_repository_path(&mut self, old: &Path, new: PathBuf) -> bool {
+        let Some(index) = self.repositories.iter().position(|repo| repo == old) else {
+            return false;
+        };
+        self.repositories[index] = new.clone();
+        if self.active_repository.as_deref() == Some(old) {
+            self.active_repository = Some(new);
+        }
         true
     }
 
@@ -1649,6 +1702,16 @@ impl AppState {
         self.menu_close_seq = self.menu_close_seq.wrapping_add(1);
     }
 
+    /// Open the repository context menu for `repo` at `position`.
+    pub fn open_repository_menu(&mut self, repo: PathBuf, position: Point<Pixels>) {
+        self.repo_context_menu = Some(RepositoryContextMenu { repo, position });
+    }
+
+    /// Close the repository context menu.
+    pub fn close_repository_menu(&mut self) {
+        self.repo_context_menu = None;
+    }
+
     /// Close the history context menu (action-style close).
     pub fn close_history_menu(&mut self) {
         self.history_context_menu = None;
@@ -1660,17 +1723,23 @@ impl AppState {
     /// `HistoryContextMenuClosed`): menu, stash editor and list, plus
     /// the pending reset, branch name and toast.
     pub fn close_overlays_escape(&mut self) {
-        // Origin popups close one layer at a time: a settings modal
-        // first (discarding any remote form it hosts), then a dropdown.
-        if self.origin.origin_settings_open || self.origin.profile_settings_open {
-            self.origin.origin_settings_open = false;
-            self.origin.profile_settings_open = false;
-            self.origin.form = OriginForm::None;
+        // The repository menu is the topmost layer: Escape closes it
+        // before anything underneath.
+        if self.repo_context_menu.is_some() {
+            self.repo_context_menu = None;
             return;
         }
-        if self.origin.remote_dropdown_open || self.origin.profile_dropdown_open {
-            self.origin.remote_dropdown_open = false;
-            self.origin.profile_dropdown_open = false;
+        // Remote popups close one layer at a time: a settings modal
+        // first (discarding any remote form it hosts), then a dropdown.
+        if self.remote.remote_settings_open || self.remote.profile_settings_open {
+            self.remote.remote_settings_open = false;
+            self.remote.profile_settings_open = false;
+            self.remote.form = RemoteForm::None;
+            return;
+        }
+        if self.remote.remote_dropdown_open || self.remote.profile_dropdown_open {
+            self.remote.remote_dropdown_open = false;
+            self.remote.profile_dropdown_open = false;
             return;
         }
         self.hide_changes_stats();
@@ -1681,10 +1750,10 @@ impl AppState {
         self.stash_editor_open = false;
         self.stash_list_open = false;
         self.stash_list_loading = false;
-        // Escape also abandons an open Origin inline form (including a
+        // Escape also abandons an open Remote inline form (including a
         // credential prompt); session credentials stay untouched.
-        self.origin.form = OriginForm::None;
-        self.origin.pending_op = None;
+        self.remote.form = RemoteForm::None;
+        self.remote.pending_op = None;
         self.clear_toast();
     }
 
@@ -1713,8 +1782,9 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, DiffTab, HistoricCommitView, OriginState, RowKey, ToastKind, identity_initials,
-        move_remote, reorder_remotes, repository_color_index, repository_initials,
+        AppState, DiffTab, HistoricCommitView, RemoteState, RightPanel, RowKey, ToastKind,
+        identity_initials, move_remote, reorder_remotes, repository_color_index,
+        repository_initials, validate_repository_initials,
     };
     use crate::git::{CommitDetails, CommitSummary, GitIdentity, IdentityProfile, RemoteInfo};
     use std::path::{Path, PathBuf};
@@ -2068,6 +2138,61 @@ mod tests {
     }
 
     #[test]
+    fn validate_repository_initials_rules() {
+        assert_eq!(validate_repository_initials(""), Ok(None));
+        assert_eq!(validate_repository_initials("   "), Ok(None));
+        assert_eq!(
+            validate_repository_initials(" fc "),
+            Ok(Some("FC".to_string()))
+        );
+        assert_eq!(validate_repository_initials("x"), Ok(Some("X".to_string())));
+        assert_eq!(
+            validate_repository_initials("abc"),
+            Ok(Some("ABC".to_string()))
+        );
+        assert!(validate_repository_initials("abcd").is_err());
+        assert!(validate_repository_initials("a1").is_err());
+        assert!(validate_repository_initials("a-").is_err());
+    }
+
+    #[test]
+    fn replace_repository_path_keeps_position_and_follows_active() {
+        let mut state = AppState::new(PathBuf::from("/a"));
+        state.repositories = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ];
+        state.active_repository = Some(PathBuf::from("/b"));
+        assert!(state.replace_repository_path(Path::new("/b"), PathBuf::from("/x")));
+        assert_eq!(
+            state.repositories,
+            vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/x"),
+                PathBuf::from("/c")
+            ]
+        );
+        assert_eq!(state.active_repository.as_deref(), Some(Path::new("/x")));
+        assert!(!state.replace_repository_path(Path::new("/missing"), PathBuf::from("/y")));
+    }
+
+    #[test]
+    fn repository_menu_escape_closes_top_layer_first() {
+        assert_eq!(RightPanel::from_stored_str("remote"), RightPanel::Remote);
+        assert_eq!(RightPanel::from_stored_str("origin"), RightPanel::Remote);
+        let mut state = AppState::new(PathBuf::from("/a"));
+        let position = gpui::Point::new(gpui::px(10.), gpui::px(20.));
+        state.open_repository_menu(PathBuf::from("/a"), position);
+        state.open_history_menu("abc123".to_string(), position);
+        state.close_overlays_escape();
+        assert!(state.repo_context_menu.is_none());
+        assert!(state.history_context_menu.is_some());
+        state.close_overlays_escape();
+        assert!(state.history_context_menu.is_none());
+    }
+
+    #[test]
     fn repository_color_index_is_stable_and_path_sensitive() {
         let path = PathBuf::from("/home/user/project");
         assert_eq!(repository_color_index(&path), repository_color_index(&path));
@@ -2140,18 +2265,18 @@ mod tests {
     }
 
     #[test]
-    fn origin_dropdowns_are_mutually_exclusive() {
-        let mut origin = OriginState::default();
-        origin.toggle_remote_dropdown();
-        assert!(origin.remote_dropdown_open);
-        origin.toggle_profile_dropdown();
-        assert!(origin.profile_dropdown_open);
-        assert!(!origin.remote_dropdown_open);
-        origin.open_origin_settings();
-        assert!(origin.origin_settings_open);
-        assert!(!origin.profile_dropdown_open);
-        origin.close_popups();
-        assert!(!origin.origin_settings_open);
+    fn remote_dropdowns_are_mutually_exclusive() {
+        let mut remote = RemoteState::default();
+        remote.toggle_remote_dropdown();
+        assert!(remote.remote_dropdown_open);
+        remote.toggle_profile_dropdown();
+        assert!(remote.profile_dropdown_open);
+        assert!(!remote.remote_dropdown_open);
+        remote.open_remote_settings();
+        assert!(remote.remote_settings_open);
+        assert!(!remote.profile_dropdown_open);
+        remote.close_popups();
+        assert!(!remote.remote_settings_open);
     }
 
     #[test]
@@ -2171,14 +2296,14 @@ mod tests {
             },
         ];
         assert_eq!(
-            OriginState::matching_profile(&identity, &profiles),
+            RemoteState::matching_profile(&identity, &profiles),
             Some(&profiles[1])
         );
         let other = GitIdentity {
             name: Some("Nobody".to_string()),
             email: Some("nobody@example.com".to_string()),
         };
-        assert_eq!(OriginState::matching_profile(&other, &profiles), None);
+        assert_eq!(RemoteState::matching_profile(&other, &profiles), None);
     }
 
     #[test]
@@ -2275,19 +2400,19 @@ mod tests {
         assert_eq!(state.right_panel, RightPanel::None);
         state.toggle_repo_sidebar();
         assert_eq!(state.right_panel, RightPanel::Repositories);
-        // Opening Origin replaces Repositories (never both open).
-        state.toggle_origin_sidebar();
-        assert_eq!(state.right_panel, RightPanel::Origin);
+        // Opening Remote replaces Repositories (never both open).
+        state.toggle_remote_sidebar();
+        assert_eq!(state.right_panel, RightPanel::Remote);
         assert!(!state.repo_sidebar_open());
-        assert!(state.origin_open());
+        assert!(state.remote_open());
         // Toggling the open panel closes it.
-        state.toggle_origin_sidebar();
+        state.toggle_remote_sidebar();
         assert_eq!(state.right_panel, RightPanel::None);
         // Direct toggle follows the same rule in the other direction.
-        state.toggle_right_panel(RightPanel::Origin);
+        state.toggle_right_panel(RightPanel::Remote);
         state.toggle_right_panel(RightPanel::Repositories);
         assert_eq!(state.right_panel, RightPanel::Repositories);
-        assert!(!state.origin_open());
+        assert!(!state.remote_open());
     }
 
     #[test]
@@ -2296,7 +2421,7 @@ mod tests {
         for panel in [
             RightPanel::None,
             RightPanel::Repositories,
-            RightPanel::Origin,
+            RightPanel::Remote,
         ] {
             assert_eq!(RightPanel::from_stored_str(panel.as_str()), panel);
         }
@@ -2304,14 +2429,14 @@ mod tests {
     }
 
     #[test]
-    fn origin_reset_clears_session_credentials() {
+    fn remote_reset_clears_session_credentials() {
         let mut state = AppState::new(PathBuf::from("/tmp"));
-        state.origin.session_password = Some("secret".to_string());
-        state.origin.session_username = Some("user".to_string());
-        state.origin.selected_remote = Some("origin".to_string());
-        state.origin.reset_for_repo_switch();
-        assert!(state.origin.session_password.is_none());
-        assert!(state.origin.session_username.is_none());
-        assert!(state.origin.selected_remote.is_none());
+        state.remote.session_password = Some("secret".to_string());
+        state.remote.session_username = Some("user".to_string());
+        state.remote.selected_remote = Some("origin".to_string());
+        state.remote.reset_for_repo_switch();
+        assert!(state.remote.session_password.is_none());
+        assert!(state.remote.session_username.is_none());
+        assert!(state.remote.selected_remote.is_none());
     }
 }

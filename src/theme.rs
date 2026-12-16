@@ -177,12 +177,32 @@ const AVATAR_PALETTE: &[(f32, f32, f32)] = &[
     (0.580, 0.780, 0.620), // mint
 ];
 
+/// Number of colors in the shared avatar palette (repository color
+/// overrides are stored as an index into this palette).
+pub const REPO_AVATAR_COLOR_COUNT: usize = AVATAR_PALETTE.len();
+
+/// (background, text) colors for the palette entry at `index`
+/// (reduced modulo the palette size).
+pub fn repo_avatar_color_at(index: usize) -> (Rgba, Rgba) {
+    let (r, g, b) = AVATAR_PALETTE[index % AVATAR_PALETTE.len()];
+    (rgb(r, g, b), background())
+}
+
 /// (background, text) colors for a repository avatar box, chosen by a
 /// stable hash of the canonical path so a repository keeps its color
 /// across runs and list reordering.
 pub fn repo_avatar_colors(path: &Path) -> (Rgba, Rgba) {
-    let (r, g, b) = AVATAR_PALETTE[repository_color_index(path) % AVATAR_PALETTE.len()];
-    (rgb(r, g, b), background())
+    repo_avatar_color_at(repository_color_index(path))
+}
+
+/// Repository avatar colors with an optional user-chosen palette
+/// override: `Some(index)` wins, `None` falls back to the stable
+/// path hash.
+pub fn repo_avatar_colors_with_override(path: &Path, color_index: Option<usize>) -> (Rgba, Rgba) {
+    match color_index {
+        Some(index) => repo_avatar_color_at(index),
+        None => repo_avatar_colors(path),
+    }
 }
 
 /// (background, text) colors for a git identity avatar, chosen by a
@@ -424,6 +444,16 @@ pub const CHANGES_ROW_GAP: f32 = 4.0;
 /// Scroll viewport height showing exactly `CHANGES_VISIBLE_ROWS` rows.
 pub const CHANGES_MAX_HEIGHT: f32 = CHANGES_VISIBLE_ROWS as f32 * CHANGES_ROW_HEIGHT
     + (CHANGES_VISIBLE_ROWS - 1) as f32 * CHANGES_ROW_GAP;
+/// Number of commit rows visible in the History list before it scrolls.
+pub const HISTORY_VISIBLE_ROWS: usize = 10;
+/// Fixed height of one commit row in the History list (two-line row:
+/// title plus author/time).
+pub const HISTORY_ROW_HEIGHT: f32 = 48.0;
+/// Gap between commit rows in the History list (`gap_1`).
+pub const HISTORY_ROW_GAP: f32 = 4.0;
+/// Scroll viewport height showing exactly `HISTORY_VISIBLE_ROWS` rows.
+pub const HISTORY_MAX_HEIGHT: f32 = HISTORY_VISIBLE_ROWS as f32 * HISTORY_ROW_HEIGHT
+    + (HISTORY_VISIBLE_ROWS - 1) as f32 * HISTORY_ROW_GAP;
 /// Width of the Changes statistics hover card.
 pub const CHANGES_STATS_CARD_WIDTH: f32 = 220.0;
 /// Height reserved for the Changes statistics card when clamping its
@@ -444,16 +474,21 @@ pub const HEADER_BUTTON_ICON_SIZE: f32 = 16.0;
 pub const PANE_WIDTH: f32 = 400.0;
 /// Width of the right-hand repositories rail.
 pub const REPO_SIDEBAR_WIDTH: f32 = 64.0;
-/// Width of the right-hand Origin (remotes) panel.
-pub const ORIGIN_SIDEBAR_WIDTH: f32 = 336.0;
+/// Width of the repository right-click menu popup in the sidebar rail.
+pub const REPO_CONTEXT_MENU_WIDTH: f32 = 320.0;
+/// Estimated height of the repository right-click menu popup, used to
+/// clamp its anchored position inside the window.
+pub const REPO_CONTEXT_MENU_HEIGHT: f32 = 440.0;
+/// Width of the right-hand Remote panel.
+pub const REMOTE_SIDEBAR_WIDTH: f32 = 336.0;
 /// Side length of one repository avatar box in the rail.
 pub const REPO_AVATAR_SIZE: f32 = 40.0;
-/// Diameter of the circular git identity avatar in the Origin footer.
+/// Diameter of the circular git identity avatar in the Remote footer.
 pub const PROFILE_AVATAR_SIZE: f32 = 32.0;
-/// Height of the remote selector dropdown trigger in the Origin header.
-pub const ORIGIN_DROPDOWN_TRIGGER_HEIGHT: f32 = 44.0;
+/// Height of the remote selector dropdown trigger in the Remote header.
+pub const REMOTE_DROPDOWN_TRIGGER_HEIGHT: f32 = 44.0;
 /// Width of the remote Settings modal popup.
-pub const ORIGIN_SETTINGS_WIDTH: f32 = 460.0;
+pub const REMOTE_SETTINGS_WIDTH: f32 = 460.0;
 /// Width of the profile settings modal popup.
 pub const PROFILE_SETTINGS_WIDTH: f32 = 420.0;
 /// Maximum height of a settings modal popup before its content scrolls.
@@ -469,5 +504,8 @@ pub const TEXT_SIZE_BUTTON: f32 = 12.0;
 pub const TEXT_SIZE_BODY: f32 = 13.0;
 /// Prominent row/title text size.
 pub const TEXT_SIZE_TITLE: f32 = 14.0;
+/// Header wordmark text size, matched to [`HEADER_ICON_SIZE`] so the
+/// `FGCommit` label beside the logo reads at the same size as the icon.
+pub const TEXT_SIZE_LOGO: f32 = 22.0;
 /// Large heading text size (historic commit title).
 pub const TEXT_SIZE_HEADING: f32 = 18.0;

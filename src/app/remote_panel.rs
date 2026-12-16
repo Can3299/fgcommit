@@ -1,4 +1,4 @@
-//! Origin (remotes) right-hand panel: remote selector, sync graph
+//! Remote right-hand panel: remote selector, sync graph
 //! (local branch vs `<remote>/<branch>`), Fetch/Pull/Push/Force Push,
 //! inline remote add/edit/rename/remove forms, per-repository
 //! credential settings and the pinned git identity / remote host.
@@ -14,7 +14,7 @@ use super::{
     AppView, entity_handler, finish_button, menu_button, overlay_backdrop, with_button_tooltip,
 };
 use crate::app::repository_store::RemoteOrderPreference;
-use crate::app::state::{OriginForm, OriginOpKind, OriginState, identity_initials, move_remote};
+use crate::app::state::{RemoteForm, RemoteOpKind, RemoteState, identity_initials, move_remote};
 use crate::git::remote::{
     ForcePushPlan, IdentityProfile, RemoteCredentialPreference, SessionCredential, SyncCommit,
     SyncStateKind,
@@ -32,11 +32,11 @@ use std::path::PathBuf;
 /// the `Result<T, String>` spawn_bg boundary).
 const AUTH_REQUIRED_PREFIX: &str = "AUTH_REQUIRED::";
 
-/// Text editors owned by the Origin panel. Entities persist across
+/// Text editors owned by the Remote panel. Entities persist across
 /// re-renders so caret/focus survive; values are read at submit time.
 /// The password field is masked and its text is never synced into
 /// long-lived model state beyond the session-only slot.
-pub struct OriginInputs {
+pub struct RemoteInputs {
     pub remote_name: Entity<TextFieldView>,
     pub remote_url: Entity<TextFieldView>,
     pub remote_push_url: Entity<TextFieldView>,
@@ -49,7 +49,7 @@ pub struct OriginInputs {
     pub profile_email: Entity<TextFieldView>,
 }
 
-impl OriginInputs {
+impl RemoteInputs {
     pub fn new(cx: &mut Context<AppView>) -> Self {
         Self {
             remote_name: cx.new(|cx| TextFieldView::new(cx, "Remote name (e.g. origin)")),
@@ -75,7 +75,7 @@ impl OriginInputs {
         self.set(&self.cred_password, "", cx);
     }
 
-    /// Clear every Origin editor (repository switch). Session secrets
+    /// Clear every Remote editor (repository switch). Session secrets
     /// in the model are cleared by the caller alongside this.
     pub fn clear_all(&self, cx: &mut Context<AppView>) {
         self.set(&self.remote_name, "", cx);
@@ -94,7 +94,7 @@ impl OriginInputs {
     }
 }
 
-fn origin_error_string(err: anyhow::Error, secrets: &[String]) -> String {
+fn remote_error_string(err: anyhow::Error, secrets: &[String]) -> String {
     let redacted = crate::git::remote::redact_text(
         &format!("{err:#}"),
         &secrets.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -116,16 +116,16 @@ fn is_auth_error(message: &str) -> (bool, String) {
 impl AppView {
     // -- Credential preferences (non-secrets only, 0600 store) --------------
 
-    fn origin_preference(&self) -> Option<RemoteCredentialPreference> {
+    fn remote_preference(&self) -> Option<RemoteCredentialPreference> {
         let repo = self.state.repo_path.to_string_lossy().into_owned();
-        let remote = self.state.origin.selected_remote.as_ref()?;
+        let remote = self.state.remote.selected_remote.as_ref()?;
         self.remote_credentials
             .iter()
             .find(|pref| pref.repo == repo && pref.remote == *remote)
             .cloned()
     }
 
-    fn upsert_origin_preference(
+    fn upsert_remote_preference(
         &mut self,
         pref: RemoteCredentialPreference,
         cx: &mut Context<Self>,
@@ -138,7 +138,7 @@ impl AppView {
         self.persist_repositories(cx, true);
     }
 
-    fn remove_origin_preference(&mut self, remote: &str, cx: &mut Context<Self>) {
+    fn remove_remote_preference(&mut self, remote: &str, cx: &mut Context<Self>) {
         let repo = self.state.repo_path.to_string_lossy().into_owned();
         self.remote_credentials
             .retain(|p| !(p.repo == repo && p.remote == remote));
@@ -148,26 +148,26 @@ impl AppView {
     /// Session credentials collected from the panel fields right now.
     /// The password is read from the masked entity at action time and
     /// held only in session state (never persisted, never logged).
-    fn origin_session_credential(&mut self, cx: &mut Context<Self>) -> Option<SessionCredential> {
-        let inputs = &self.origin_inputs;
+    fn remote_session_credential(&mut self, cx: &mut Context<Self>) -> Option<SessionCredential> {
+        let inputs = &self.remote_inputs;
         let username = inputs.text_of(&inputs.cred_username, cx).trim().to_string();
         let password = inputs.text_of(&inputs.cred_password, cx);
         let ssh_key = inputs.text_of(&inputs.cred_ssh_key, cx).trim().to_string();
-        let pref = self.origin_preference();
+        let pref = self.remote_preference();
         if !password.is_empty() {
-            self.state.origin.session_password = Some(password.clone());
+            self.state.remote.session_password = Some(password.clone());
         }
         if !username.is_empty() {
-            self.state.origin.session_username = Some(username.clone());
+            self.state.remote.session_username = Some(username.clone());
         }
         let credential = SessionCredential {
             username: (!username.is_empty())
                 .then_some(username)
-                .or_else(|| self.state.origin.session_username.clone())
+                .or_else(|| self.state.remote.session_username.clone())
                 .or_else(|| pref.as_ref().and_then(|p| p.username.clone())),
             password: (!password.is_empty())
                 .then_some(password)
-                .or_else(|| self.state.origin.session_password.clone()),
+                .or_else(|| self.state.remote.session_password.clone()),
             ssh_key_path: (!ssh_key.is_empty())
                 .then(|| PathBuf::from(&ssh_key))
                 .or_else(|| {
@@ -186,22 +186,22 @@ impl AppView {
         }
     }
 
-    fn origin_session_password_present(&self, cx: &App) -> bool {
+    fn remote_session_password_present(&self, cx: &App) -> bool {
         !self
-            .origin_inputs
-            .text_of(&self.origin_inputs.cred_password, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.cred_password, cx)
             .is_empty()
             || self
                 .state
-                .origin
+                .remote
                 .session_password
                 .as_ref()
                 .is_some_and(|p| !p.is_empty())
     }
 
     /// URL a remote operation would authenticate against.
-    fn origin_op_url(&self, push: bool) -> Option<String> {
-        let info = self.state.origin.selected_info()?;
+    fn remote_op_url(&self, push: bool) -> Option<String> {
+        let info = self.state.remote.selected_info()?;
         if push {
             info.push_url.clone().or_else(|| info.url.clone())
         } else {
@@ -213,38 +213,38 @@ impl AppView {
     /// background task starts: HTTPS without a credential helper and
     /// without a session secret. SSH tries agent/default keys first
     /// and only prompts after an authentication failure.
-    fn origin_needs_prompt(&self, cx: &App, push: bool) -> bool {
-        let Some(url) = self.origin_op_url(push) else {
+    fn remote_needs_prompt(&self, cx: &App, push: bool) -> bool {
+        let Some(url) = self.remote_op_url(push) else {
             return false;
         };
-        if self.origin_session_password_present(cx) {
+        if self.remote_session_password_present(cx) {
             return false;
         }
-        crate::git::remote::is_https_url(&url) && !self.state.origin.has_credential_helper
+        crate::git::remote::is_https_url(&url) && !self.state.remote.has_credential_helper
     }
 
-    fn clear_origin_password(&mut self, cx: &mut Context<Self>) {
-        self.origin_inputs.clear_password(cx);
-        self.state.origin.clear_session_credentials();
+    fn clear_remote_password(&mut self, cx: &mut Context<Self>) {
+        self.remote_inputs.clear_password(cx);
+        self.state.remote.clear_session_credentials();
     }
 
     // -- Selection ------------------------------------------------------------
 
     /// Select a remote and load its saved credential preferences into
     /// the fields (password is never saved, so it stays cleared).
-    pub(crate) fn select_origin_remote(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() {
+    pub(crate) fn select_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.state.remote.op_running.is_some() {
             return;
         }
-        self.state.origin.selected_remote = Some(name);
-        self.state.origin.remote_dropdown_open = false;
-        self.state.origin.form = OriginForm::None;
-        self.state.origin.pending_op = None;
-        self.state.origin.auth_reprompted = false;
-        self.state.origin.error = None;
-        self.clear_origin_password(cx);
-        self.state.origin.session_username = None;
-        let pref = self.origin_preference();
+        self.state.remote.selected_remote = Some(name);
+        self.state.remote.remote_dropdown_open = false;
+        self.state.remote.form = RemoteForm::None;
+        self.state.remote.pending_op = None;
+        self.state.remote.auth_reprompted = false;
+        self.state.remote.error = None;
+        self.clear_remote_password(cx);
+        self.state.remote.session_username = None;
+        let pref = self.remote_preference();
         let username = pref
             .as_ref()
             .and_then(|p| p.username.clone())
@@ -253,31 +253,31 @@ impl AppView {
             .as_ref()
             .and_then(|p| p.ssh_key_path.clone())
             .unwrap_or_default();
-        self.origin_inputs
-            .set(&self.origin_inputs.cred_username, &username, cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.cred_ssh_key, &ssh_key, cx);
-        self.state.origin.credential_ssh_key = ssh_key;
+        self.remote_inputs
+            .set(&self.remote_inputs.cred_username, &username, cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.cred_ssh_key, &ssh_key, cx);
+        self.state.remote.credential_ssh_key = ssh_key;
         cx.notify();
         self.refresh_status(cx, false);
     }
 
     // -- Fetch / Pull / Push -----------------------------------------------------
 
-    fn request_origin_op(&mut self, kind: OriginOpKind, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+    fn request_remote_op(&mut self, kind: RemoteOpKind, cx: &mut Context<Self>) {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        if self.state.origin.selected_info().is_none() {
+        if self.state.remote.selected_info().is_none() {
             self.show_error("Select or add a remote first.".to_string(), cx);
             return;
         }
         // A fresh user action may use its one auth re-prompt.
-        self.state.origin.auth_reprompted = false;
-        let push = matches!(kind, OriginOpKind::Push | OriginOpKind::ForcePush);
-        if self.origin_needs_prompt(cx, push) {
-            self.state.origin.pending_op = Some(kind);
-            self.state.origin.form = OriginForm::Credentials;
+        self.state.remote.auth_reprompted = false;
+        let push = matches!(kind, RemoteOpKind::Push | RemoteOpKind::ForcePush);
+        if self.remote_needs_prompt(cx, push) {
+            self.state.remote.pending_op = Some(kind);
+            self.state.remote.form = RemoteForm::Credentials;
             self.show_info(
                 format!(
                     "{} needs credentials. Enter them below; they are kept for this session only.",
@@ -288,25 +288,25 @@ impl AppView {
             cx.notify();
             return;
         }
-        self.execute_origin_op(kind, None, cx);
+        self.execute_remote_op(kind, None, cx);
     }
 
-    fn execute_origin_op(
+    fn execute_remote_op(
         &mut self,
-        kind: OriginOpKind,
+        kind: RemoteOpKind,
         force_plan: Option<ForcePushPlan>,
         cx: &mut Context<Self>,
     ) {
-        if self.state.origin.op_running.is_some() {
+        if self.state.remote.op_running.is_some() {
             return;
         }
-        let Some(remote_name) = self.state.origin.selected_remote.clone() else {
+        let Some(remote_name) = self.state.remote.selected_remote.clone() else {
             self.show_error("Select or add a remote first.".to_string(), cx);
             return;
         };
         let repo_path = self.state.repo_path.clone();
-        let session = self.origin_session_credential(cx);
-        let pref = self.origin_preference();
+        let session = self.remote_session_credential(cx);
+        let pref = self.remote_preference();
         let secrets: Vec<String> = session
             .as_ref()
             .and_then(|s| s.password.clone())
@@ -314,41 +314,41 @@ impl AppView {
             .into_iter()
             .collect();
         let generation = self.repo_gen;
-        self.state.origin.op_running = Some(kind);
-        self.state.origin.error = None;
+        self.state.remote.op_running = Some(kind);
+        self.state.remote.error = None;
         self.state.clear_toast();
         self.begin_busy(cx);
         let expected_tip = force_plan.as_ref().map(|plan| plan.remote_tip.clone());
         match kind {
-            OriginOpKind::Fetch => {
+            RemoteOpKind::Fetch => {
                 let secrets_bg = secrets.clone();
                 self.spawn_bg(
                     cx,
                     move || {
                         crate::git::remote::fetch_remote(&repo_path, &remote_name, session, pref)
                             .map(|()| format!("Fetched from {remote_name}."))
-                            .map_err(|e| origin_error_string(e, &secrets_bg))
+                            .map_err(|e| remote_error_string(e, &secrets_bg))
                     },
                     move |view, result, cx| {
-                        view.apply_origin_op_finished(kind, generation, result, cx);
+                        view.apply_remote_op_finished(kind, generation, result, cx);
                     },
                 );
             }
-            OriginOpKind::Pull => {
+            RemoteOpKind::Pull => {
                 let secrets_bg = secrets.clone();
                 self.spawn_bg(
                     cx,
                     move || {
                         crate::git::remote::pull_remote(&repo_path, &remote_name, session, pref)
                             .map(|o| o.message)
-                            .map_err(|e| origin_error_string(e, &secrets_bg))
+                            .map_err(|e| remote_error_string(e, &secrets_bg))
                     },
                     move |view, result, cx| {
-                        view.apply_origin_op_finished(kind, generation, result, cx);
+                        view.apply_remote_op_finished(kind, generation, result, cx);
                     },
                 );
             }
-            OriginOpKind::Push => {
+            RemoteOpKind::Push => {
                 let secrets_bg = secrets.clone();
                 self.spawn_bg(
                     cx,
@@ -371,16 +371,16 @@ impl AppView {
                                 format!("Pushed {} to {}.", o.branch, o.remote_name)
                             }
                         })
-                        .map_err(|e| origin_error_string(e, &secrets_bg))
+                        .map_err(|e| remote_error_string(e, &secrets_bg))
                     },
                     move |view, result, cx| {
-                        view.apply_origin_op_finished(kind, generation, result, cx);
+                        view.apply_remote_op_finished(kind, generation, result, cx);
                     },
                 );
             }
-            OriginOpKind::ForcePush => {
+            RemoteOpKind::ForcePush => {
                 let Some(_plan) = force_plan else {
-                    self.state.origin.op_running = None;
+                    self.state.remote.op_running = None;
                     self.state.clear_busy();
                     return;
                 };
@@ -397,42 +397,42 @@ impl AppView {
                             expected_tip,
                         )
                         .map(|o| format!("Force pushed {} to {}.", o.branch, o.remote_name))
-                        .map_err(|e| origin_error_string(e, &secrets_bg))
+                        .map_err(|e| remote_error_string(e, &secrets_bg))
                     },
                     move |view, result, cx| {
-                        view.apply_origin_op_finished(kind, generation, result, cx);
+                        view.apply_remote_op_finished(kind, generation, result, cx);
                     },
                 );
             }
         }
     }
 
-    fn apply_origin_op_finished(
+    fn apply_remote_op_finished(
         &mut self,
-        kind: OriginOpKind,
+        kind: RemoteOpKind,
         generation: u64,
         result: Result<String, String>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.repo_gen {
-            log::debug!("dropping stale origin operation result");
+            log::debug!("dropping stale remote operation result");
             return;
         }
-        self.state.origin.op_running = None;
+        self.state.remote.op_running = None;
         self.state.clear_busy();
         match result {
             Ok(message) => {
-                self.state.origin.pending_op = None;
-                self.state.origin.auth_reprompted = false;
-                self.state.origin.error = None;
-                if self.state.origin.form == OriginForm::Credentials {
-                    self.state.origin.form = OriginForm::None;
+                self.state.remote.pending_op = None;
+                self.state.remote.auth_reprompted = false;
+                self.state.remote.error = None;
+                if self.state.remote.form == RemoteForm::Credentials {
+                    self.state.remote.form = RemoteForm::None;
                 }
                 self.show_success(message, cx);
                 self.refresh_status(cx, false);
                 self.load_history(cx, false);
             }
-            Err(message) => self.handle_origin_failure(kind, message, cx),
+            Err(message) => self.handle_remote_failure(kind, message, cx),
         }
         cx.notify();
     }
@@ -441,19 +441,19 @@ impl AppView {
     /// the session secret is cleared, the credential form opens with
     /// the operation still pending, and a second failure is a plain
     /// error. Successful operations reset the budget.
-    fn handle_origin_failure(
+    fn handle_remote_failure(
         &mut self,
-        kind: OriginOpKind,
+        kind: RemoteOpKind,
         message: String,
         cx: &mut Context<Self>,
     ) {
         let (auth, clean) = is_auth_error(&message);
-        if auth && !self.state.origin.auth_reprompted {
-            self.state.origin.auth_reprompted = true;
-            self.state.origin.pending_op = Some(kind);
-            self.state.origin.form = OriginForm::Credentials;
-            self.state.origin.error = None;
-            self.clear_origin_password(cx);
+        if auth && !self.state.remote.auth_reprompted {
+            self.state.remote.auth_reprompted = true;
+            self.state.remote.pending_op = Some(kind);
+            self.state.remote.form = RemoteForm::Credentials;
+            self.state.remote.error = None;
+            self.clear_remote_password(cx);
             self.show_info(
                 "Authentication failed. Enter credentials below and continue; \
                  they are kept for this session only."
@@ -463,38 +463,38 @@ impl AppView {
             cx.notify();
             return;
         }
-        self.state.origin.pending_op = None;
-        self.state.origin.auth_reprompted = false;
-        self.state.origin.error = Some(clean.clone());
+        self.state.remote.pending_op = None;
+        self.state.remote.auth_reprompted = false;
+        self.state.remote.error = Some(clean.clone());
         self.show_error(clean, cx);
     }
 
     /// Credential prompt "Continue": collect the session secret on the
     /// foreground thread first, then start the pending operation.
-    pub(crate) fn resume_pending_origin_op(
+    pub(crate) fn resume_pending_remote_op(
         &mut self,
         window_handle: Option<WindowHandle<AppView>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = self.state.origin.pending_op.take() else {
+        let Some(kind) = self.state.remote.pending_op.take() else {
             return;
         };
-        self.state.origin.form = OriginForm::None;
+        self.state.remote.form = RemoteForm::None;
         // Materialize the session credential now (before any bg task).
-        let _ = self.origin_session_credential(cx);
+        let _ = self.remote_session_credential(cx);
         match kind {
-            OriginOpKind::ForcePush => {
+            RemoteOpKind::ForcePush => {
                 self.request_force_push(window_handle, cx, false);
             }
-            other => self.execute_origin_op(other, None, cx),
+            other => self.execute_remote_op(other, None, cx),
         }
     }
 
-    pub(crate) fn cancel_pending_origin_op(&mut self, cx: &mut Context<Self>) {
-        self.state.origin.pending_op = None;
-        self.state.origin.auth_reprompted = false;
-        self.state.origin.form = OriginForm::None;
-        self.clear_origin_password(cx);
+    pub(crate) fn cancel_pending_remote_op(&mut self, cx: &mut Context<Self>) {
+        self.state.remote.pending_op = None;
+        self.state.remote.auth_reprompted = false;
+        self.state.remote.form = RemoteForm::None;
+        self.clear_remote_password(cx);
         cx.notify();
     }
 
@@ -509,19 +509,19 @@ impl AppView {
         cx: &mut Context<Self>,
         fresh_action: bool,
     ) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        if self.state.origin.selected_info().is_none() {
+        if self.state.remote.selected_info().is_none() {
             self.show_error("Select or add a remote first.".to_string(), cx);
             return;
         }
         if fresh_action {
-            self.state.origin.auth_reprompted = false;
+            self.state.remote.auth_reprompted = false;
         }
-        if self.origin_needs_prompt(cx, true) {
-            self.state.origin.pending_op = Some(OriginOpKind::ForcePush);
-            self.state.origin.form = OriginForm::Credentials;
+        if self.remote_needs_prompt(cx, true) {
+            self.state.remote.pending_op = Some(RemoteOpKind::ForcePush);
+            self.state.remote.form = RemoteForm::Credentials;
             self.show_info(
                 "Force Push needs credentials. Enter them below; they are kept for this session only."
                     .to_string(),
@@ -530,12 +530,12 @@ impl AppView {
             cx.notify();
             return;
         }
-        let Some(remote_name) = self.state.origin.selected_remote.clone() else {
+        let Some(remote_name) = self.state.remote.selected_remote.clone() else {
             return;
         };
         let repo_path = self.state.repo_path.clone();
-        let session = self.origin_session_credential(cx);
-        let pref = self.origin_preference();
+        let session = self.remote_session_credential(cx);
+        let pref = self.remote_preference();
         let secrets: Vec<String> = session
             .as_ref()
             .and_then(|s| s.password.clone())
@@ -543,21 +543,21 @@ impl AppView {
             .into_iter()
             .collect();
         let generation = self.repo_gen;
-        self.state.origin.op_running = Some(OriginOpKind::ForcePush);
+        self.state.remote.op_running = Some(RemoteOpKind::ForcePush);
         self.state.clear_toast();
         self.begin_busy(cx);
         self.spawn_bg(
             cx,
             move || {
                 crate::git::remote::prepare_force_push(&repo_path, &remote_name, session, pref)
-                    .map_err(|e| origin_error_string(e, &secrets))
+                    .map_err(|e| remote_error_string(e, &secrets))
             },
             move |view, result, cx| {
                 if generation != view.repo_gen {
                     log::debug!("dropping stale force-push preparation");
                     return;
                 }
-                view.state.origin.op_running = None;
+                view.state.remote.op_running = None;
                 view.state.clear_busy();
                 match result {
                     Ok(plan) => match window_handle {
@@ -574,7 +574,7 @@ impl AppView {
                         }
                     },
                     Err(message) => {
-                        view.handle_origin_failure(OriginOpKind::ForcePush, message, cx);
+                        view.handle_remote_failure(RemoteOpKind::ForcePush, message, cx);
                     }
                 }
                 cx.notify();
@@ -606,7 +606,7 @@ impl AppView {
             cx,
             move |view, answer, cx| {
                 if answer == 1 {
-                    view.execute_origin_op(OriginOpKind::ForcePush, Some(plan), cx);
+                    view.execute_remote_op(RemoteOpKind::ForcePush, Some(plan), cx);
                 }
             },
         );
@@ -615,72 +615,72 @@ impl AppView {
     // -- Remote add / edit / rename / remove ------------------------------------
 
     pub(crate) fn open_add_remote_form(&mut self, cx: &mut Context<Self>) {
-        self.state.origin.form = OriginForm::AddRemote;
-        self.state.origin.error = None;
-        self.origin_inputs
-            .set(&self.origin_inputs.remote_name, "", cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.remote_url, "", cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.remote_push_url, "", cx);
-        self.pending_focus = Some(self.origin_inputs.remote_name.clone());
+        self.state.remote.form = RemoteForm::AddRemote;
+        self.state.remote.error = None;
+        self.remote_inputs
+            .set(&self.remote_inputs.remote_name, "", cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.remote_url, "", cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.remote_push_url, "", cx);
+        self.pending_focus = Some(self.remote_inputs.remote_name.clone());
         cx.notify();
     }
 
     pub(crate) fn open_edit_remote_form(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.state.origin.selected_info().cloned() else {
+        let Some(info) = self.state.remote.selected_info().cloned() else {
             return;
         };
-        self.state.origin.form = OriginForm::EditRemote;
-        self.state.origin.error = None;
-        self.origin_inputs.set(
-            &self.origin_inputs.remote_url,
+        self.state.remote.form = RemoteForm::EditRemote;
+        self.state.remote.error = None;
+        self.remote_inputs.set(
+            &self.remote_inputs.remote_url,
             info.url.as_deref().unwrap_or(""),
             cx,
         );
-        self.origin_inputs.set(
-            &self.origin_inputs.remote_push_url,
+        self.remote_inputs.set(
+            &self.remote_inputs.remote_push_url,
             info.push_url.as_deref().unwrap_or(""),
             cx,
         );
-        self.pending_focus = Some(self.origin_inputs.remote_url.clone());
+        self.pending_focus = Some(self.remote_inputs.remote_url.clone());
         cx.notify();
     }
 
     pub(crate) fn open_rename_remote_form(&mut self, cx: &mut Context<Self>) {
-        let Some(name) = self.state.origin.selected_remote.clone() else {
+        let Some(name) = self.state.remote.selected_remote.clone() else {
             return;
         };
-        self.state.origin.form = OriginForm::RenameRemote;
-        self.state.origin.error = None;
-        self.origin_inputs
-            .set(&self.origin_inputs.rename_name, &name, cx);
-        self.pending_focus = Some(self.origin_inputs.rename_name.clone());
+        self.state.remote.form = RemoteForm::RenameRemote;
+        self.state.remote.error = None;
+        self.remote_inputs
+            .set(&self.remote_inputs.rename_name, &name, cx);
+        self.pending_focus = Some(self.remote_inputs.rename_name.clone());
         cx.notify();
     }
 
-    pub(crate) fn close_origin_form(&mut self, cx: &mut Context<Self>) {
-        self.state.origin.form = OriginForm::None;
+    pub(crate) fn close_remote_form(&mut self, cx: &mut Context<Self>) {
+        self.state.remote.form = RemoteForm::None;
         cx.notify();
     }
 
     pub(crate) fn submit_add_remote(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
         let name = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.remote_name, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.remote_name, cx)
             .trim()
             .to_string();
         let url = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.remote_url, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.remote_url, cx)
             .trim()
             .to_string();
         let push_url = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.remote_push_url, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.remote_push_url, cx)
             .trim()
             .to_string();
         if name.is_empty() || url.is_empty() {
@@ -689,7 +689,7 @@ impl AppView {
         }
         let repo_path = self.state.repo_path.clone();
         let generation = self.repo_gen;
-        self.state.origin.op_running = Some(OriginOpKind::Fetch);
+        self.state.remote.op_running = Some(RemoteOpKind::Fetch);
         self.begin_busy(cx);
         self.spawn_bg(
             cx,
@@ -703,19 +703,19 @@ impl AppView {
                 if generation != view.repo_gen {
                     return;
                 }
-                view.state.origin.op_running = None;
+                view.state.remote.op_running = None;
                 view.state.clear_busy();
                 match result {
                     Ok(new_name) => {
-                        view.state.origin.form = OriginForm::None;
-                        view.state.origin.selected_remote = Some(new_name.clone());
+                        view.state.remote.form = RemoteForm::None;
+                        view.state.remote.selected_remote = Some(new_name.clone());
                         view.append_remote_order(&new_name, cx);
                         view.show_success(format!("Added remote \"{new_name}\"."), cx);
                         view.refresh_status(cx, false);
                         view.load_history(cx, false);
                     }
                     Err(message) => {
-                        view.state.origin.error = Some(message.clone());
+                        view.state.remote.error = Some(message.clone());
                         view.show_error(message, cx);
                     }
                 }
@@ -725,20 +725,20 @@ impl AppView {
     }
 
     pub(crate) fn submit_edit_remote(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        let Some(old_name) = self.state.origin.selected_remote.clone() else {
+        let Some(old_name) = self.state.remote.selected_remote.clone() else {
             return;
         };
         let url = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.remote_url, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.remote_url, cx)
             .trim()
             .to_string();
         let push_url = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.remote_push_url, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.remote_push_url, cx)
             .trim()
             .to_string();
         if url.is_empty() {
@@ -747,7 +747,7 @@ impl AppView {
         }
         let repo_path = self.state.repo_path.clone();
         let generation = self.repo_gen;
-        self.state.origin.op_running = Some(OriginOpKind::Fetch);
+        self.state.remote.op_running = Some(RemoteOpKind::Fetch);
         self.begin_busy(cx);
         self.spawn_bg(
             cx,
@@ -761,17 +761,17 @@ impl AppView {
                 if generation != view.repo_gen {
                     return;
                 }
-                view.state.origin.op_running = None;
+                view.state.remote.op_running = None;
                 view.state.clear_busy();
                 match result {
                     Ok(name) => {
-                        view.state.origin.form = OriginForm::None;
+                        view.state.remote.form = RemoteForm::None;
                         view.show_success(format!("Updated remote \"{name}\"."), cx);
                         view.refresh_status(cx, false);
                         view.load_history(cx, false);
                     }
                     Err(message) => {
-                        view.state.origin.error = Some(message.clone());
+                        view.state.remote.error = Some(message.clone());
                         view.show_error(message, cx);
                     }
                 }
@@ -781,15 +781,15 @@ impl AppView {
     }
 
     pub(crate) fn submit_rename_remote(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        let Some(old_name) = self.state.origin.selected_remote.clone() else {
+        let Some(old_name) = self.state.remote.selected_remote.clone() else {
             return;
         };
         let new_name = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.rename_name, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.rename_name, cx)
             .trim()
             .to_string();
         if new_name.is_empty() || new_name == old_name {
@@ -799,7 +799,7 @@ impl AppView {
         let repo_path = self.state.repo_path.clone();
         let generation = self.repo_gen;
         let old_for_apply = old_name.clone();
-        self.state.origin.op_running = Some(OriginOpKind::Fetch);
+        self.state.remote.op_running = Some(RemoteOpKind::Fetch);
         self.begin_busy(cx);
         self.spawn_bg(
             cx,
@@ -812,24 +812,24 @@ impl AppView {
                 if generation != view.repo_gen {
                     return;
                 }
-                view.state.origin.op_running = None;
+                view.state.remote.op_running = None;
                 view.state.clear_busy();
                 match result {
                     Ok(name) => {
-                        view.state.origin.form = OriginForm::None;
-                        if view.state.origin.selected_remote.as_deref()
+                        view.state.remote.form = RemoteForm::None;
+                        if view.state.remote.selected_remote.as_deref()
                             == Some(old_for_apply.as_str())
                         {
-                            view.state.origin.selected_remote = Some(name.clone());
+                            view.state.remote.selected_remote = Some(name.clone());
                         }
-                        view.rename_origin_preference(&old_for_apply, &name, cx);
+                        view.rename_remote_preference(&old_for_apply, &name, cx);
                         view.rename_remote_order(&old_for_apply, &name, cx);
                         view.show_success(format!("Renamed remote to \"{name}\"."), cx);
                         view.refresh_status(cx, false);
                         view.load_history(cx, false);
                     }
                     Err(message) => {
-                        view.state.origin.error = Some(message.clone());
+                        view.state.remote.error = Some(message.clone());
                         view.show_error(message, cx);
                     }
                 }
@@ -838,7 +838,7 @@ impl AppView {
         );
     }
 
-    fn rename_origin_preference(&mut self, old_name: &str, new_name: &str, cx: &mut Context<Self>) {
+    fn rename_remote_preference(&mut self, old_name: &str, new_name: &str, cx: &mut Context<Self>) {
         let repo = self.state.repo_path.to_string_lossy().into_owned();
         let mut changed = false;
         for pref in &mut self.remote_credentials {
@@ -853,10 +853,10 @@ impl AppView {
     }
 
     pub(crate) fn remove_selected_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        let Some(name) = self.state.origin.selected_remote.clone() else {
+        let Some(name) = self.state.remote.selected_remote.clone() else {
             return;
         };
         let detail = format!(
@@ -878,7 +878,7 @@ impl AppView {
                 let generation = view.repo_gen;
                 let removed = name.clone();
                 let removed_bg = removed.clone();
-                view.state.origin.op_running = Some(OriginOpKind::Fetch);
+                view.state.remote.op_running = Some(RemoteOpKind::Fetch);
                 view.begin_busy(cx);
                 view.spawn_bg(
                     cx,
@@ -890,24 +890,24 @@ impl AppView {
                         if generation != view.repo_gen {
                             return;
                         }
-                        view.state.origin.op_running = None;
+                        view.state.remote.op_running = None;
                         view.state.clear_busy();
                         match result {
                             Ok(()) => {
-                                view.state.origin.form = OriginForm::None;
-                                if view.state.origin.selected_remote.as_deref()
+                                view.state.remote.form = RemoteForm::None;
+                                if view.state.remote.selected_remote.as_deref()
                                     == Some(removed.as_str())
                                 {
-                                    view.state.origin.selected_remote = None;
+                                    view.state.remote.selected_remote = None;
                                 }
-                                view.remove_origin_preference(&removed, cx);
+                                view.remove_remote_preference(&removed, cx);
                                 view.remove_remote_order(&removed, cx);
                                 view.show_success(format!("Removed remote \"{removed}\"."), cx);
                                 view.refresh_status(cx, false);
                                 view.load_history(cx, false);
                             }
                             Err(message) => {
-                                view.state.origin.error = Some(message.clone());
+                                view.state.remote.error = Some(message.clone());
                                 view.show_error(message, cx);
                             }
                         }
@@ -921,28 +921,28 @@ impl AppView {
     // -- Credential settings ---------------------------------------------------
 
     pub(crate) fn save_credential_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(remote) = self.state.origin.selected_remote.clone() else {
+        let Some(remote) = self.state.remote.selected_remote.clone() else {
             self.show_error("Select a remote first.".to_string(), cx);
             return;
         };
         let username = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.cred_username, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.cred_username, cx)
             .trim()
             .to_string();
         let ssh_key = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.cred_ssh_key, cx)
+            .remote_inputs
+            .text_of(&self.remote_inputs.cred_ssh_key, cx)
             .trim()
             .to_string();
-        let url = self.origin_op_url(false).unwrap_or_default();
+        let url = self.remote_op_url(false).unwrap_or_default();
         let auth_kind = if !ssh_key.is_empty() {
             "ssh-key"
         } else if crate::git::remote::is_ssh_url(&url) {
             "ssh-agent"
-        } else if self.state.origin.has_credential_helper {
+        } else if self.state.remote.has_credential_helper {
             "credential-helper"
-        } else if !username.is_empty() || self.origin_session_password_present(cx) {
+        } else if !username.is_empty() || self.remote_session_password_present(cx) {
             "password"
         } else {
             "none"
@@ -955,7 +955,7 @@ impl AppView {
             auth_kind,
             ssh_key_path: (!ssh_key.is_empty()).then_some(ssh_key),
         };
-        self.upsert_origin_preference(pref, cx);
+        self.upsert_remote_preference(pref, cx);
         self.show_success(
             "Credential settings saved. Passwords are never saved.".to_string(),
             cx,
@@ -963,58 +963,58 @@ impl AppView {
     }
 
     pub(crate) fn clear_credential_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(remote) = self.state.origin.selected_remote.clone() else {
+        let Some(remote) = self.state.remote.selected_remote.clone() else {
             return;
         };
-        self.remove_origin_preference(&remote, cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.cred_username, "", cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.cred_ssh_key, "", cx);
-        self.state.origin.credential_ssh_key.clear();
-        self.clear_origin_password(cx);
-        self.state.origin.session_username = None;
+        self.remove_remote_preference(&remote, cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.cred_username, "", cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.cred_ssh_key, "", cx);
+        self.state.remote.credential_ssh_key.clear();
+        self.clear_remote_password(cx);
+        self.state.remote.session_username = None;
         self.show_success("Saved credential settings cleared.".to_string(), cx);
         cx.notify();
     }
 
-    /// Clear all Origin editor text and session credentials (called on
+    /// Clear all Remote editor text and session credentials (called on
     /// repository switch alongside the model reset).
-    pub(crate) fn reset_origin_inputs(&mut self, cx: &mut Context<Self>) {
-        self.origin_inputs.clear_all(cx);
+    pub(crate) fn reset_remote_inputs(&mut self, cx: &mut Context<Self>) {
+        self.remote_inputs.clear_all(cx);
     }
 
     // -- Popover / settings lifecycle -----------------------------------------
 
     pub(crate) fn toggle_remote_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.state.origin.toggle_remote_dropdown();
+        self.state.remote.toggle_remote_dropdown();
         cx.notify();
     }
 
     pub(crate) fn toggle_profile_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.state.origin.toggle_profile_dropdown();
+        self.state.remote.toggle_profile_dropdown();
         cx.notify();
     }
 
-    pub(crate) fn open_origin_settings(&mut self, cx: &mut Context<Self>) {
-        self.state.origin.open_origin_settings();
+    pub(crate) fn open_remote_settings(&mut self, cx: &mut Context<Self>) {
+        self.state.remote.open_remote_settings();
         cx.notify();
     }
 
-    pub(crate) fn close_origin_settings(&mut self, cx: &mut Context<Self>) {
-        self.state.origin.origin_settings_open = false;
-        self.state.origin.form = OriginForm::None;
+    pub(crate) fn close_remote_settings(&mut self, cx: &mut Context<Self>) {
+        self.state.remote.remote_settings_open = false;
+        self.state.remote.form = RemoteForm::None;
         cx.notify();
     }
 
     pub(crate) fn close_profile_settings(&mut self, cx: &mut Context<Self>) {
-        self.state.origin.profile_settings_open = false;
+        self.state.remote.profile_settings_open = false;
         cx.notify();
     }
 
@@ -1029,7 +1029,7 @@ impl AppView {
         let repo = self.current_repo_key();
         let names: Vec<String> = self
             .state
-            .origin
+            .remote
             .remotes
             .iter()
             .map(|remote| remote.name.clone())
@@ -1078,10 +1078,10 @@ impl AppView {
     /// Move the remote at `index` one step up or down in the Settings
     /// list and persist the new display order for this repository.
     pub(crate) fn move_remote_by(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        let len = self.state.origin.remotes.len();
+        let len = self.state.remote.remotes.len();
         let target = if up {
             index.checked_sub(1)
         } else {
@@ -1090,7 +1090,7 @@ impl AppView {
         let Some(target) = target else {
             return;
         };
-        if move_remote(&mut self.state.origin.remotes, index, target) {
+        if move_remote(&mut self.state.remote.remotes, index, target) {
             self.persist_current_remote_order(cx);
             cx.notify();
         }
@@ -1098,26 +1098,26 @@ impl AppView {
 
     /// Select `name` and open its URL edit form (Settings popup rows).
     pub(crate) fn open_edit_remote_named(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.select_origin_remote(name, cx);
+        self.select_remote(name, cx);
         self.open_edit_remote_form(cx);
     }
 
     /// Select `name` and open its rename form (Settings popup rows).
     pub(crate) fn open_rename_remote_named(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.select_origin_remote(name, cx);
+        self.select_remote(name, cx);
         self.open_rename_remote_form(cx);
     }
 
     // -- Identity profiles -------------------------------------------------------
 
     fn matching_identity_profile(&self) -> Option<IdentityProfile> {
-        OriginState::matching_profile(&self.state.origin.identity, &self.identity_profiles).cloned()
+        RemoteState::matching_profile(&self.state.remote.identity, &self.identity_profiles).cloned()
     }
 
     /// Insert `profile`, replacing `original` in place when editing one.
@@ -1143,43 +1143,43 @@ impl AppView {
     /// Load the current repository identity into the profile editor
     /// fields and set the draft to editing it.
     fn load_current_identity_into_editor(&mut self, cx: &mut Context<Self>) {
-        let identity = &self.state.origin.identity;
+        let identity = &self.state.remote.identity;
         let name = identity.name.clone().unwrap_or_default();
         let email = identity.email.clone().unwrap_or_default();
-        self.origin_inputs
-            .set(&self.origin_inputs.profile_name, &name, cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.profile_email, &email, cx);
-        self.state.origin.profile_draft_is_new = false;
-        self.state.origin.profile_draft_original = self.matching_identity_profile();
-        self.pending_focus = Some(self.origin_inputs.profile_name.clone());
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_name, &name, cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_email, &email, cx);
+        self.state.remote.profile_draft_is_new = false;
+        self.state.remote.profile_draft_original = self.matching_identity_profile();
+        self.pending_focus = Some(self.remote_inputs.profile_name.clone());
     }
 
     /// Open the profile settings popup editing the current identity.
     pub(crate) fn open_profile_settings_current(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.state.origin.close_popups();
-        self.state.origin.profile_settings_open = true;
+        self.state.remote.close_popups();
+        self.state.remote.profile_settings_open = true;
         self.load_current_identity_into_editor(cx);
         cx.notify();
     }
 
     /// Open the profile settings popup with a blank new-account draft.
     pub(crate) fn open_profile_settings_add(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.state.origin.close_popups();
-        self.state.origin.profile_settings_open = true;
-        self.state.origin.profile_draft_is_new = true;
-        self.state.origin.profile_draft_original = None;
-        self.origin_inputs
-            .set(&self.origin_inputs.profile_name, "", cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.profile_email, "", cx);
-        self.pending_focus = Some(self.origin_inputs.profile_name.clone());
+        self.state.remote.close_popups();
+        self.state.remote.profile_settings_open = true;
+        self.state.remote.profile_draft_is_new = true;
+        self.state.remote.profile_draft_original = None;
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_name, "", cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_email, "", cx);
+        self.pending_focus = Some(self.remote_inputs.profile_name.clone());
         cx.notify();
     }
 
@@ -1189,16 +1189,16 @@ impl AppView {
         profile: IdentityProfile,
         cx: &mut Context<Self>,
     ) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        self.origin_inputs
-            .set(&self.origin_inputs.profile_name, &profile.name, cx);
-        self.origin_inputs
-            .set(&self.origin_inputs.profile_email, &profile.email, cx);
-        self.state.origin.profile_draft_is_new = false;
-        self.state.origin.profile_draft_original = Some(profile);
-        self.pending_focus = Some(self.origin_inputs.profile_name.clone());
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_name, &profile.name, cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_email, &profile.email, cx);
+        self.state.remote.profile_draft_is_new = false;
+        self.state.remote.profile_draft_original = Some(profile);
+        self.pending_focus = Some(self.remote_inputs.profile_name.clone());
         cx.notify();
     }
 
@@ -1212,7 +1212,7 @@ impl AppView {
         preset_original: Option<Option<IdentityProfile>>,
         cx: &mut Context<Self>,
     ) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
         let repo_path = self.state.repo_path.clone();
@@ -1234,13 +1234,13 @@ impl AppView {
                 view.state.clear_busy();
                 match result {
                     Ok(identity) => {
-                        view.state.origin.identity = identity;
+                        view.state.remote.identity = identity;
                         if let Some(original) = &preset_original {
                             view.upsert_identity_profile(&profile, original.as_ref());
                             view.persist_repositories(cx, true);
                         }
-                        view.state.origin.profile_dropdown_open = false;
-                        view.state.origin.profile_settings_open = false;
+                        view.state.remote.profile_dropdown_open = false;
+                        view.state.remote.profile_settings_open = false;
                         view.show_success(
                             format!(
                                 "Switched git identity to {} <{}> for this repository.",
@@ -1263,11 +1263,11 @@ impl AppView {
         profile: IdentityProfile,
         cx: &mut Context<Self>,
     ) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        if self.state.origin.identity.as_profile() == Some(profile.clone()) {
-            self.state.origin.profile_dropdown_open = false;
+        if self.state.remote.identity.as_profile() == Some(profile.clone()) {
+            self.state.remote.profile_dropdown_open = false;
             cx.notify();
             return;
         }
@@ -1277,15 +1277,15 @@ impl AppView {
     /// Save the profile editor fields as a preset and apply them to
     /// this repository ("Save and use").
     pub(crate) fn save_identity_from_editor(&mut self, cx: &mut Context<Self>) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
         let name = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.profile_name, cx);
+            .remote_inputs
+            .text_of(&self.remote_inputs.profile_name, cx);
         let email = self
-            .origin_inputs
-            .text_of(&self.origin_inputs.profile_email, cx);
+            .remote_inputs
+            .text_of(&self.remote_inputs.profile_email, cx);
         let (name, email) = match crate::git::remote::validate_identity(&name, &email) {
             Ok(validated) => validated,
             Err(err) => {
@@ -1294,10 +1294,10 @@ impl AppView {
             }
         };
         let profile = IdentityProfile { name, email };
-        let original = if self.state.origin.profile_draft_is_new {
+        let original = if self.state.remote.profile_draft_is_new {
             None
         } else {
-            self.state.origin.profile_draft_original.clone()
+            self.state.remote.profile_draft_original.clone()
         };
         if self.identity_profiles.contains(&profile) && original.as_ref() != Some(&profile) {
             self.show_error(
@@ -1317,10 +1317,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.origin.op_running.is_some() || self.state.busy {
+        if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
-        let is_current = self.state.origin.identity.as_profile().as_ref() == Some(&profile);
+        let is_current = self.state.remote.identity.as_profile().as_ref() == Some(&profile);
         let detail = if is_current {
             "This preset matches the identity currently used by this repository. \
              Deleting it only removes the saved preset; the repository identity stays unchanged."
@@ -1339,7 +1339,7 @@ impl AppView {
                     return;
                 }
                 view.identity_profiles.retain(|p| p != &profile);
-                if view.state.origin.profile_draft_original.as_ref() == Some(&profile) {
+                if view.state.remote.profile_draft_original.as_ref() == Some(&profile) {
                     view.load_current_identity_into_editor(cx);
                 }
                 view.persist_repositories(cx, true);
@@ -1351,16 +1351,16 @@ impl AppView {
 
     // -- Rendering ------------------------------------------------------------
 
-    pub(crate) fn render_origin_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.state.origin_open() {
+    pub(crate) fn render_remote_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.remote_open() {
             return div().into_any_element();
         }
         let entity = cx.entity();
-        let origin = &self.state.origin;
-        let op_running = origin.op_running;
+        let remote = &self.state.remote;
+        let op_running = remote.op_running;
         let busy = op_running.is_some() || self.state.busy;
-        let selected = origin.selected_info().cloned();
-        let sync = origin.sync.clone();
+        let selected = remote.selected_info().cloned();
+        let sync = remote.sync.clone();
         let detached_or_unborn = matches!(
             sync.as_ref().map(|s| s.state),
             Some(SyncStateKind::Detached) | Some(SyncStateKind::Unborn)
@@ -1370,7 +1370,7 @@ impl AppView {
         let branch_actions_disabled = actions_disabled || detached_or_unborn;
 
         // Header: remote selector dropdown trigger ----------------------
-        let trigger_name = origin
+        let trigger_name = remote
             .selected_remote
             .clone()
             .unwrap_or_else(|| "No remote selected".to_string());
@@ -1383,16 +1383,16 @@ impl AppView {
                 .unwrap_or_else(|| "Local path".to_string()),
             None => "Add a remote in Settings".to_string(),
         };
-        let dropdown_open = origin.remote_dropdown_open;
+        let dropdown_open = remote.remote_dropdown_open;
         let trigger = finish_button(
             div()
-                .id("origin-remote-trigger")
+                .id("remote-remote-trigger")
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .w_full()
-                .h(px(theme::ORIGIN_DROPDOWN_TRIGGER_HEIGHT))
+                .h(px(theme::REMOTE_DROPDOWN_TRIGGER_HEIGHT))
                 .px_2()
                 .rounded(px(theme::RADIUS_BUTTON))
                 .bg(theme::soft_button_color(false, false, busy))
@@ -1404,7 +1404,7 @@ impl AppView {
                 })
                 .child(
                     svg()
-                        .path("icons/origin.svg")
+                        .path("icons/remote.svg")
                         .size(px(theme::HEADER_BUTTON_ICON_SIZE))
                         .text_color(theme::accent()),
                 )
@@ -1461,31 +1461,31 @@ impl AppView {
             .gap_1()
             .flex_wrap()
             .child(compact_button(
-                "origin-fetch",
+                "remote-fetch",
                 "Fetch".to_string(),
                 actions_disabled,
                 false,
                 entity.clone(),
-                |view, _w, cx| view.request_origin_op(OriginOpKind::Fetch, cx),
+                |view, _w, cx| view.request_remote_op(RemoteOpKind::Fetch, cx),
             ))
             .child(compact_button(
-                "origin-pull",
+                "remote-pull",
                 "Pull".to_string(),
                 branch_actions_disabled,
                 false,
                 entity.clone(),
-                |view, _w, cx| view.request_origin_op(OriginOpKind::Pull, cx),
+                |view, _w, cx| view.request_remote_op(RemoteOpKind::Pull, cx),
             ))
             .child(compact_button(
-                "origin-push",
+                "remote-push",
                 "Push".to_string(),
                 branch_actions_disabled,
                 false,
                 entity.clone(),
-                |view, _w, cx| view.request_origin_op(OriginOpKind::Push, cx),
+                |view, _w, cx| view.request_remote_op(RemoteOpKind::Push, cx),
             ))
             .child(compact_button(
-                "origin-force-push",
+                "remote-force-push",
                 "Force Push".to_string(),
                 branch_actions_disabled,
                 true,
@@ -1495,7 +1495,7 @@ impl AppView {
                     view.request_force_push(handle, cx, true);
                 },
             ));
-        let error_banner = match &origin.error {
+        let error_banner = match &remote.error {
             Some(error) => div()
                 .w_full()
                 .p_2()
@@ -1531,9 +1531,9 @@ impl AppView {
         // Credential prompt (only while an operation waits for input;
         // the fields move into Settings while that popup is open so
         // each editor entity renders in exactly one place).
-        let prompt_banner = if origin.pending_op.is_some() && origin.form == OriginForm::Credentials
+        let prompt_banner = if remote.pending_op.is_some() && remote.form == RemoteForm::Credentials
         {
-            let kind = origin
+            let kind = remote
                 .pending_op
                 .map(|op| op.label())
                 .unwrap_or("operation");
@@ -1555,19 +1555,19 @@ impl AppView {
                             "Credentials required to {kind}. They stay in memory for this session only."
                         )),
                 );
-            if !origin.origin_settings_open {
+            if !remote.remote_settings_open {
                 banner = banner
                     .child(form_field(
                         "Username",
-                        self.origin_inputs.cred_username.clone(),
+                        self.remote_inputs.cred_username.clone(),
                     ))
                     .child(form_field(
                         "Password or token (session only)",
-                        self.origin_inputs.cred_password.clone(),
+                        self.remote_inputs.cred_password.clone(),
                     ))
                     .child(form_field(
                         "SSH key path",
-                        self.origin_inputs.cred_ssh_key.clone(),
+                        self.remote_inputs.cred_ssh_key.clone(),
                     ));
             }
             banner
@@ -1577,30 +1577,30 @@ impl AppView {
                         .flex_row()
                         .gap_1()
                         .child(compact_button(
-                            "origin-cred-continue",
+                            "remote-cred-continue",
                             "Continue".to_string(),
                             busy,
                             false,
                             entity.clone(),
                             |view, window, cx| {
                                 let handle = window_handle_of(window);
-                                view.resume_pending_origin_op(handle, cx);
+                                view.resume_pending_remote_op(handle, cx);
                             },
                         ))
                         .child(compact_button(
-                            "origin-cred-cancel",
+                            "remote-cred-cancel",
                             "Cancel".to_string(),
                             busy,
                             false,
                             entity.clone(),
-                            |view, _w, cx| view.cancel_pending_origin_op(cx),
+                            |view, _w, cx| view.cancel_pending_remote_op(cx),
                         )),
                 )
                 .into_any_element()
         } else {
             div().into_any_element()
         };
-        let prompt_active = origin.pending_op.is_some() && origin.form == OriginForm::Credentials;
+        let prompt_active = remote.pending_op.is_some() && remote.form == RemoteForm::Credentials;
         let prompt_section = if prompt_active {
             div().px_2().pt_2().child(prompt_banner).into_any_element()
         } else {
@@ -1610,13 +1610,13 @@ impl AppView {
         // Sync graph: fills every spare pixel between the fixed header
         // and footer and scrolls internally, so it stays visible at
         // all times.
-        let graph_element = render_sync_graph(sync.as_ref(), origin.selected_remote.as_deref());
+        let graph_element = render_sync_graph(sync.as_ref(), remote.selected_remote.as_deref());
         let graph = div()
-            .id("origin-graph-scroll")
+            .id("remote-graph-scroll")
             .flex_1()
             .min_h_0()
             .overflow_scroll()
-            .track_scroll(&self.origin_scroll)
+            .track_scroll(&self.remote_scroll)
             .p_2()
             .child(div().flex().flex_col().gap_3().child(graph_element));
 
@@ -1628,7 +1628,7 @@ impl AppView {
             .relative()
             .flex()
             .flex_col()
-            .w(px(theme::ORIGIN_SIDEBAR_WIDTH))
+            .w(px(theme::REMOTE_SIDEBAR_WIDTH))
             .h_full()
             .min_h_0()
             .border_l_1()
@@ -1651,17 +1651,17 @@ impl AppView {
         _cx: &mut Context<Self>,
         entity: &Entity<AppView>,
     ) -> AnyElement {
-        if !self.state.origin.remote_dropdown_open {
+        if !self.state.remote.remote_dropdown_open {
             return div().into_any_element();
         }
-        let origin = &self.state.origin;
-        let busy = origin.op_running.is_some() || self.state.busy;
+        let remote = &self.state.remote;
+        let busy = remote.op_running.is_some() || self.state.busy;
         let mut card = popover_card()
             .absolute()
             .top(px(58.))
             .left(px(8.))
             .right(px(8.));
-        if origin.remotes.is_empty() {
+        if remote.remotes.is_empty() {
             card = card.child(
                 div()
                     .px_2()
@@ -1671,8 +1671,8 @@ impl AppView {
                     .child("No remotes configured."),
             );
         } else {
-            for (index, remote) in origin.remotes.iter().enumerate() {
-                let is_selected = origin.selected_remote.as_deref() == Some(remote.name.as_str());
+            for (index, remote) in remote.remotes.iter().enumerate() {
+                let is_selected = remote.selected_remote.as_deref() == Some(remote.name.as_str());
                 let subtitle = remote
                     .url
                     .as_deref()
@@ -1680,7 +1680,7 @@ impl AppView {
                     .unwrap_or_else(|| "(no fetch URL)".to_string());
                 let name = remote.name.clone();
                 let row = div()
-                    .id(("origin-dd-item", index))
+                    .id(("remote-dd-item", index))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1729,16 +1729,16 @@ impl AppView {
                     theme::soft_button_color(true, false, busy),
                     theme::soft_button_color(false, true, busy),
                     entity_handler(entity.clone(), move |view, _ev, _w, cx| {
-                        view.select_origin_remote(name.clone(), cx);
+                        view.select_remote(name.clone(), cx);
                         cx.stop_propagation();
                     }),
                 );
                 card = card.child(row);
             }
         }
-        let settings_name = "origin-dd-settings".to_string();
+        let settings_name = "remote-dd-settings".to_string();
         let settings_row = div()
-            .id("origin-dd-settings")
+            .id("remote-dd-settings")
             .flex()
             .flex_row()
             .items_center()
@@ -1765,7 +1765,7 @@ impl AppView {
             theme::soft_button_color(true, false, busy),
             theme::soft_button_color(false, true, busy),
             entity_handler(entity.clone(), |view, _ev, _w, cx| {
-                view.open_origin_settings(cx);
+                view.open_remote_settings(cx);
                 cx.stop_propagation();
             }),
         );
@@ -1774,7 +1774,7 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Profile footer pinned at the bottom of the Origin panel:
+    /// Profile footer pinned at the bottom of the Remote panel:
     /// circular initials avatar, name + email, account switcher
     /// chevron and the profile settings gear.
     fn render_profile_footer(
@@ -1782,9 +1782,9 @@ impl AppView {
         _cx: &mut Context<Self>,
         entity: &Entity<AppView>,
     ) -> AnyElement {
-        let origin = &self.state.origin;
-        let busy = origin.op_running.is_some() || self.state.busy;
-        let identity = &origin.identity;
+        let remote = &self.state.remote;
+        let busy = remote.op_running.is_some() || self.state.busy;
+        let identity = &remote.identity;
         let name = identity
             .name
             .clone()
@@ -1799,7 +1799,7 @@ impl AppView {
             None => (theme::disabled_surface(), theme::text_muted()),
         };
         let chevron = icon_button(
-            "origin-profile-toggle",
+            "remote-profile-toggle",
             "icons/chevron-down.svg",
             busy,
             entity.clone(),
@@ -1809,7 +1809,7 @@ impl AppView {
             },
         );
         let gear = icon_button(
-            "origin-profile-settings",
+            "remote-profile-settings",
             "icons/gear.svg",
             busy,
             entity.clone(),
@@ -1868,14 +1868,14 @@ impl AppView {
         _cx: &mut Context<Self>,
         entity: &Entity<AppView>,
     ) -> AnyElement {
-        if !self.state.origin.profile_dropdown_open {
+        if !self.state.remote.profile_dropdown_open {
             return div().into_any_element();
         }
-        let origin = &self.state.origin;
-        let busy = origin.op_running.is_some() || self.state.busy;
-        let current = origin.identity.as_profile();
+        let remote = &self.state.remote;
+        let busy = remote.op_running.is_some() || self.state.busy;
+        let current = remote.identity.as_profile();
         let matching =
-            OriginState::matching_profile(&origin.identity, &self.identity_profiles).cloned();
+            RemoteState::matching_profile(&remote.identity, &self.identity_profiles).cloned();
         let mut card = popover_card()
             .absolute()
             .bottom(px(56.))
@@ -1894,14 +1894,14 @@ impl AppView {
             && matching.is_none()
         {
             let row = profile_dropdown_row(
-                ("origin-profile-current", 0usize),
+                ("remote-profile-current", 0usize),
                 current_profile,
                 true,
                 "Current repository",
                 busy,
                 entity,
                 |view, _w, cx| {
-                    view.state.origin.profile_dropdown_open = false;
+                    view.state.remote.profile_dropdown_open = false;
                     cx.notify();
                 },
             );
@@ -1922,7 +1922,7 @@ impl AppView {
             let row_profile = profile.clone();
             let click_profile = profile.clone();
             let row = profile_dropdown_row(
-                ("origin-profile-item", index),
+                ("remote-profile-item", index),
                 &row_profile,
                 is_current,
                 if is_current { "Current repository" } else { "" },
@@ -1934,7 +1934,7 @@ impl AppView {
         }
         card.child(div().h(px(1.)).w_full().bg(theme::menu_divider()))
             .child(popover_action_row(
-                "origin-profile-add",
+                "remote-profile-add",
                 "Add account…",
                 busy,
                 entity,
@@ -1944,7 +1944,7 @@ impl AppView {
                 },
             ))
             .child(popover_action_row(
-                "origin-profile-manage",
+                "remote-profile-manage",
                 "Manage accounts…",
                 busy,
                 entity,
@@ -1958,17 +1958,17 @@ impl AppView {
 
     /// Remote Settings modal: reorderable remote list, add/edit/rename/
     /// remove forms and the selected remote's credential settings.
-    pub(crate) fn render_origin_settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.state.origin.origin_settings_open {
+    pub(crate) fn render_remote_settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.state.remote.remote_settings_open {
             return div().into_any_element();
         }
         let entity = cx.entity();
-        let origin = &self.state.origin;
-        let busy = origin.op_running.is_some() || self.state.busy;
-        let selected = origin.selected_info().cloned();
+        let remote = &self.state.remote;
+        let busy = remote.op_running.is_some() || self.state.busy;
+        let selected = remote.selected_info().cloned();
 
         let mut rows = div().flex().flex_col().gap_1();
-        if origin.remotes.is_empty() {
+        if remote.remotes.is_empty() {
             rows = rows.child(
                 div()
                     .text_size(px(theme::TEXT_SIZE_BODY))
@@ -1976,9 +1976,9 @@ impl AppView {
                     .child("No remotes configured yet. Add one below."),
             );
         }
-        let remote_count = origin.remotes.len();
-        for (index, remote) in origin.remotes.iter().enumerate() {
-            let is_selected = origin.selected_remote.as_deref() == Some(remote.name.as_str());
+        let remote_count = remote.remotes.len();
+        for (index, remote) in remote.remotes.iter().enumerate() {
+            let is_selected = remote.selected_remote.as_deref() == Some(remote.name.as_str());
             let url_text = remote
                 .url
                 .as_deref()
@@ -2060,21 +2060,21 @@ impl AppView {
                 })
                 .child(details)
                 .child(icon_button(
-                    ("origin-move-up", index),
+                    ("remote-move-up", index),
                     "icons/arrow-up.svg",
                     busy || index == 0,
                     entity.clone(),
                     move |view, _w, cx| view.move_remote_by(index, true, cx),
                 ))
                 .child(icon_button(
-                    ("origin-move-down", index),
+                    ("remote-move-down", index),
                     "icons/arrow-down.svg",
                     busy || index + 1 >= remote_count,
                     entity.clone(),
                     move |view, _w, cx| view.move_remote_by(index, false, cx),
                 ))
                 .child(compact_button(
-                    ("origin-edit", index),
+                    ("remote-edit", index),
                     "Edit".to_string(),
                     busy,
                     false,
@@ -2082,7 +2082,7 @@ impl AppView {
                     move |view, _w, cx| view.open_edit_remote_named(edit_name.clone(), cx),
                 ))
                 .child(compact_button(
-                    ("origin-rename", index),
+                    ("remote-rename", index),
                     "Rename".to_string(),
                     busy,
                     false,
@@ -2090,23 +2090,23 @@ impl AppView {
                     move |view, _w, cx| view.open_rename_remote_named(rename_name.clone(), cx),
                 ))
                 .child(compact_button(
-                    ("origin-remove", index),
+                    ("remote-remove", index),
                     "Remove".to_string(),
                     busy,
                     true,
                     entity.clone(),
                     move |view, window, cx| {
-                        view.select_origin_remote(remove_name.clone(), cx);
+                        view.select_remote(remove_name.clone(), cx);
                         view.remove_selected_remote(window, cx);
                     },
                 ));
             rows = rows.child(row);
         }
 
-        let forms = render_origin_forms(self, cx, &entity);
-        let add_button = if origin.form != OriginForm::AddRemote {
+        let forms = render_remote_forms(self, cx, &entity);
+        let add_button = if remote.form != RemoteForm::AddRemote {
             compact_button(
-                "origin-add-remote",
+                "remote-add-remote",
                 "Add remote".to_string(),
                 busy,
                 false,
@@ -2122,11 +2122,11 @@ impl AppView {
         // field lives here while this popup is open (and in the panel
         // prompt banner otherwise) — never in both trees at once.
         let credentials = if let Some(info) = &selected {
-            let pref = self.origin_preference();
+            let pref = self.remote_preference();
             let selected_url = info.url.clone().unwrap_or_default();
             let auth_label = crate::git::remote::auth_kind_label(
                 &selected_url,
-                origin.has_credential_helper,
+                remote.has_credential_helper,
                 pref.as_ref(),
             );
             div()
@@ -2140,15 +2140,15 @@ impl AppView {
                 .child(sync_detail_row("Authentication", auth_label))
                 .child(form_field(
                     "Username",
-                    self.origin_inputs.cred_username.clone(),
+                    self.remote_inputs.cred_username.clone(),
                 ))
                 .child(form_field(
                     "Password or token (session only)",
-                    self.origin_inputs.cred_password.clone(),
+                    self.remote_inputs.cred_password.clone(),
                 ))
                 .child(form_field(
                     "SSH key path",
-                    self.origin_inputs.cred_ssh_key.clone(),
+                    self.remote_inputs.cred_ssh_key.clone(),
                 ))
                 .child(
                     div()
@@ -2156,7 +2156,7 @@ impl AppView {
                         .flex_row()
                         .gap_1()
                         .child(compact_button(
-                            "origin-cred-save",
+                            "remote-cred-save",
                             "Save settings".to_string(),
                             busy,
                             false,
@@ -2164,7 +2164,7 @@ impl AppView {
                             |view, _w, cx| view.save_credential_settings(cx),
                         ))
                         .child(compact_button(
-                            "origin-cred-clear",
+                            "remote-cred-clear",
                             "Clear saved".to_string(),
                             busy,
                             false,
@@ -2181,7 +2181,7 @@ impl AppView {
                 .into_any_element()
         };
 
-        let error_banner = match &origin.error {
+        let error_banner = match &remote.error {
             Some(error) => div()
                 .w_full()
                 .p_2()
@@ -2197,21 +2197,21 @@ impl AppView {
         };
 
         let body = div()
-            .id("origin-settings-scroll")
+            .id("remote-settings-scroll")
             .flex()
             .flex_col()
             .flex_1()
             .gap_2()
             .min_h_0()
             .overflow_scroll()
-            .track_scroll(&self.origin_settings_scroll)
+            .track_scroll(&self.remote_settings_scroll)
             .child(error_banner)
             .child(section_label("REMOTES"))
             .child(rows)
             .child(add_button)
             .child(forms)
             .child(credentials);
-        let card = popup_card(theme::ORIGIN_SETTINGS_WIDTH)
+        let card = popup_card(theme::REMOTE_SETTINGS_WIDTH)
             .max_h(px(theme::SETTINGS_POPUP_MAX_HEIGHT))
             .child(
                 div()
@@ -2227,30 +2227,30 @@ impl AppView {
                             .child("Remote settings"),
                     )
                     .child(compact_button(
-                        "origin-settings-close",
+                        "remote-settings-close",
                         "Close".to_string(),
                         false,
                         false,
                         entity.clone(),
-                        |view, _w, cx| view.close_origin_settings(cx),
+                        |view, _w, cx| view.close_remote_settings(cx),
                     )),
             )
             .child(body);
         modal_overlay(entity, card.into_any_element(), |view, cx| {
-            view.close_origin_settings(cx);
+            view.close_remote_settings(cx);
         })
     }
 
     /// Profile settings modal: edit the current identity, add new
     /// accounts, edit or delete saved presets.
     pub(crate) fn render_profile_settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.state.origin.profile_settings_open {
+        if !self.state.remote.profile_settings_open {
             return div().into_any_element();
         }
         let entity = cx.entity();
-        let origin = &self.state.origin;
-        let busy = origin.op_running.is_some() || self.state.busy;
-        let current = origin.identity.as_profile();
+        let remote = &self.state.remote;
+        let busy = remote.op_running.is_some() || self.state.busy;
+        let current = remote.identity.as_profile();
 
         let mut saved_rows = div().flex().flex_col().gap_1();
         if self.identity_profiles.is_empty() {
@@ -2322,7 +2322,7 @@ impl AppView {
                         ),
                 )
                 .child(compact_button(
-                    ("origin-profile-edit", index),
+                    ("remote-profile-edit", index),
                     "Edit".to_string(),
                     busy,
                     false,
@@ -2330,7 +2330,7 @@ impl AppView {
                     move |view, _w, cx| view.edit_identity_profile(edit_profile.clone(), cx),
                 ))
                 .child(compact_button(
-                    ("origin-profile-delete", index),
+                    ("remote-profile-delete", index),
                     "Delete".to_string(),
                     busy,
                     true,
@@ -2343,7 +2343,7 @@ impl AppView {
         }
 
         let body = div()
-            .id("origin-profile-scroll")
+            .id("remote-profile-scroll")
             .flex()
             .flex_col()
             .flex_1()
@@ -2359,15 +2359,15 @@ impl AppView {
                         "Accounts are saved only in FGCommit. Switching applies the name and email to this repository.",
                     ),
             )
-            .child(form_field("Name", self.origin_inputs.profile_name.clone()))
-            .child(form_field("Email", self.origin_inputs.profile_email.clone()))
+            .child(form_field("Name", self.remote_inputs.profile_name.clone()))
+            .child(form_field("Email", self.remote_inputs.profile_email.clone()))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap_1()
                     .child(compact_button(
-                        "origin-profile-save",
+                        "remote-profile-save",
                         "Save and use".to_string(),
                         busy,
                         false,
@@ -2375,7 +2375,7 @@ impl AppView {
                         |view, _w, cx| view.save_identity_from_editor(cx),
                     ))
                     .child(compact_button(
-                        "origin-profile-add-new",
+                        "remote-profile-add-new",
                         "Add account".to_string(),
                         busy,
                         false,
@@ -2401,7 +2401,7 @@ impl AppView {
                             .child("Profile settings"),
                     )
                     .child(compact_button(
-                        "origin-profile-close",
+                        "remote-profile-close",
                         "Close".to_string(),
                         false,
                         false,
@@ -2496,7 +2496,7 @@ fn modal_overlay(
         .into_any_element()
 }
 
-/// Compact auto-width button for the Origin header, rows and popups.
+/// Compact auto-width button for the Remote header, rows and popups.
 fn compact_button<H>(
     id: impl Into<gpui::ElementId>,
     label: String,
@@ -2555,7 +2555,7 @@ where
     )
 }
 
-/// Square icon-only button for the Origin popups and footer.
+/// Square icon-only button for the Remote popups and footer.
 fn icon_button<H>(
     id: impl Into<gpui::ElementId>,
     icon: &'static str,
@@ -2712,7 +2712,7 @@ where
     .into_any_element()
 }
 
-fn window_handle_of(window: &mut Window) -> Option<WindowHandle<AppView>> {
+pub(crate) fn window_handle_of(window: &mut Window) -> Option<WindowHandle<AppView>> {
     window.window_handle().downcast::<AppView>()
 }
 
@@ -3043,57 +3043,57 @@ fn form_buttons(
             entity_handler(save_entity, move |view, _ev, _w, cx| on_save(view, cx)),
         ))
         .child(menu_button(
-            "origin-form-cancel",
+            "remote-form-cancel",
             "Cancel".to_string(),
             false,
             false,
             entity_handler(cancel_entity, move |view, _ev, _w, cx| {
-                view.close_origin_form(cx);
+                view.close_remote_form(cx);
             }),
         ))
         .into_any_element()
 }
 
-fn render_origin_forms(
+fn render_remote_forms(
     view: &AppView,
     _cx: &mut Context<AppView>,
     entity: &Entity<AppView>,
 ) -> AnyElement {
-    let busy = view.state.busy || view.state.origin.op_running.is_some();
-    match view.state.origin.form {
-        OriginForm::None | OriginForm::Credentials => div().into_any_element(),
-        OriginForm::AddRemote => form_shell(
+    let busy = view.state.busy || view.state.remote.op_running.is_some();
+    match view.state.remote.form {
+        RemoteForm::None | RemoteForm::Credentials => div().into_any_element(),
+        RemoteForm::AddRemote => form_shell(
             "Add remote",
             vec![
-                form_field("Name", view.origin_inputs.remote_name.clone()),
-                form_field("Fetch URL", view.origin_inputs.remote_url.clone()),
+                form_field("Name", view.remote_inputs.remote_name.clone()),
+                form_field("Fetch URL", view.remote_inputs.remote_url.clone()),
                 form_field(
                     "Push URL (optional)",
-                    view.origin_inputs.remote_push_url.clone(),
+                    view.remote_inputs.remote_push_url.clone(),
                 ),
-                form_buttons(entity, "origin-add-save", "Add remote", busy, |view, cx| {
+                form_buttons(entity, "remote-add-save", "Add remote", busy, |view, cx| {
                     view.submit_add_remote(cx);
                 }),
             ],
         ),
-        OriginForm::EditRemote => {
+        RemoteForm::EditRemote => {
             let name = view
                 .state
-                .origin
+                .remote
                 .selected_remote
                 .clone()
                 .unwrap_or_default();
             form_shell(
                 &format!("Edit remote \"{name}\""),
                 vec![
-                    form_field("Fetch URL", view.origin_inputs.remote_url.clone()),
+                    form_field("Fetch URL", view.remote_inputs.remote_url.clone()),
                     form_field(
                         "Push URL (optional, blank clears)",
-                        view.origin_inputs.remote_push_url.clone(),
+                        view.remote_inputs.remote_push_url.clone(),
                     ),
                     form_buttons(
                         entity,
-                        "origin-edit-save",
+                        "remote-edit-save",
                         "Save changes",
                         busy,
                         |view, cx| {
@@ -3103,11 +3103,11 @@ fn render_origin_forms(
                 ],
             )
         }
-        OriginForm::RenameRemote => form_shell(
+        RemoteForm::RenameRemote => form_shell(
             "Rename remote",
             vec![
-                form_field("New name", view.origin_inputs.rename_name.clone()),
-                form_buttons(entity, "origin-rename-save", "Rename", busy, |view, cx| {
+                form_field("New name", view.remote_inputs.rename_name.clone()),
+                form_buttons(entity, "remote-rename-save", "Rename", busy, |view, cx| {
                     view.submit_rename_remote(cx);
                 }),
             ],
@@ -3115,16 +3115,16 @@ fn render_origin_forms(
     }
 }
 
-/// Header toggle for the Origin panel, shown immediately left of the
+/// Header toggle for the Remote panel, shown immediately left of the
 /// Repositories toggle. Accent-filled while the panel is open.
-pub(crate) fn origin_toggle_button(open: bool) -> Stateful<gpui::Div> {
+pub(crate) fn remote_toggle_button(open: bool) -> Stateful<gpui::Div> {
     let foreground = if open {
         theme::text_on_light_accent()
     } else {
         theme::text_primary()
     };
     div()
-        .id("toggle-origin-sidebar")
+        .id("toggle-remote-sidebar")
         .flex()
         .items_center()
         .justify_center()
@@ -3145,7 +3145,7 @@ pub(crate) fn origin_toggle_button(open: bool) -> Stateful<gpui::Div> {
         .text_color(foreground)
         .child(
             svg()
-                .path("icons/origin.svg")
+                .path("icons/remote.svg")
                 .size(px(theme::HEADER_BUTTON_ICON_SIZE))
                 .text_color(foreground),
         )

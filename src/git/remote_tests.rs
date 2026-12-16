@@ -4,7 +4,7 @@
 use crate::git::create_commit;
 use crate::git::remote::{
     PullOutcomeKind, SyncStateKind, add_remote, branch_upstream, fetch_remote, list_remotes,
-    load_identity, origin_snapshot, prepare_force_push, pull_remote, push_remote, remove_remote,
+    load_identity, prepare_force_push, pull_remote, push_remote, remote_snapshot, remove_remote,
     rename_remote, set_identity, sync_graph, update_remote, validate_identity,
 };
 use crate::git::stage::stage_file;
@@ -75,7 +75,7 @@ fn bare_tip(bare: &Path, branch: &str) -> String {
 /// (`branch.<name>.remote` / `.merge`) even though `origin` exists.
 /// Returns (keepalive tempdir, upstream bare path, work path, first oid).
 fn seed_upstream_repo() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
-    let (dir, _origin_bare, work) = seed_pushed_repo();
+    let (dir, _remote_bare, work) = seed_pushed_repo();
     let upstream_bare = dir.path().join("upstream.git");
     git2::Repository::init_bare(&upstream_bare).expect("upstream bare must init");
     add_remote(&work, "upstream", &upstream_bare.to_string_lossy(), None)
@@ -420,9 +420,9 @@ fn force_push_guard_aborts_when_remote_moved() {
 }
 
 #[test]
-fn origin_snapshot_defaults_to_origin() {
+fn remote_snapshot_defaults_to_origin() {
     let (_dir, _bare, work) = seed_pushed_repo();
-    let snapshot = origin_snapshot(&work, None).expect("snapshot must load");
+    let snapshot = remote_snapshot(&work, None).expect("snapshot must load");
     assert_eq!(snapshot.effective_remote.as_deref(), Some("origin"));
     assert_eq!(snapshot.sync.state, SyncStateKind::UpToDate);
     assert_eq!(snapshot.identity.name.as_deref(), Some("Test User"));
@@ -470,7 +470,7 @@ fn snapshot_and_graph_follow_branch_upstream_config() {
     assert_eq!(upstream.remote_branch, "develop");
 
     // No explicit selection: the configured upstream wins over `origin`.
-    let snapshot = origin_snapshot(&work, None).expect("snapshot must load");
+    let snapshot = remote_snapshot(&work, None).expect("snapshot must load");
     assert_eq!(snapshot.effective_remote.as_deref(), Some("upstream"));
     assert_eq!(
         snapshot.sync.remote_ref.as_deref(),
@@ -479,7 +479,7 @@ fn snapshot_and_graph_follow_branch_upstream_config() {
     assert_eq!(snapshot.sync.state, SyncStateKind::UpToDate);
 
     // An explicit selection still wins over the configured upstream.
-    let snapshot = origin_snapshot(&work, Some("origin")).expect("snapshot must load");
+    let snapshot = remote_snapshot(&work, Some("origin")).expect("snapshot must load");
     assert_eq!(snapshot.effective_remote.as_deref(), Some("origin"));
 
     let graph = sync_graph(&work, Some("upstream")).expect("graph must load");
@@ -530,12 +530,8 @@ fn pull_fetches_upstream_branch_from_local_config() {
     let first_commit = repo
         .find_commit(git2::Oid::from_str(&first).expect("first oid must parse"))
         .expect("first commit must resolve");
-    repo.reset(
-        first_commit.as_object(),
-        git2::ResetType::Hard,
-        None,
-    )
-    .expect("local reset must work");
+    repo.reset(first_commit.as_object(), git2::ResetType::Hard, None)
+        .expect("local reset must work");
     drop(repo);
 
     let outcome = pull_remote(&work, "upstream", None, None).expect("pull must work");

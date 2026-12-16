@@ -13,7 +13,7 @@
 //! polling loop, whose handle is kept in the entity.
 
 pub mod diff_view;
-pub mod origin_panel;
+pub mod remote_panel;
 pub mod repository_store;
 pub mod state;
 
@@ -22,8 +22,10 @@ pub use state::{AppState, ToastKind};
 use crate::app::diff_view::{
     DiffViewItem, InlineItem, build_inline_items, collapse_diff_lines, inline_gap_range,
 };
-use crate::app::origin_panel::OriginInputs;
-use crate::app::repository_store::{RemoteOrderPreference, RepositoryStore};
+use crate::app::remote_panel::RemoteInputs;
+use crate::app::repository_store::{
+    RemoteOrderPreference, RepositoryAppearancePreference, RepositoryStore,
+};
 use crate::app::state::RightPanel;
 use crate::app::state::{DiffTab, HistoricCommitView, RowKey, reorder_remotes};
 use crate::git::{
@@ -135,21 +137,38 @@ fn repo_folder_name(path: &Path) -> String {
     }
 }
 
-/// Total height of the Changes rows (fixed row height plus gaps), used
+/// Total height of fixed-height list rows (row height plus gaps), used
 /// for the custom scrollbar geometry.
-fn changes_content_height(file_count: usize) -> f32 {
-    if file_count == 0 {
+fn list_content_height(count: usize, row_height: f32, row_gap: f32) -> f32 {
+    if count == 0 {
         0.0
     } else {
-        file_count as f32 * theme::CHANGES_ROW_HEIGHT
-            + (file_count - 1) as f32 * theme::CHANGES_ROW_GAP
+        count as f32 * row_height + (count - 1) as f32 * row_gap
     }
+}
+
+/// Total height of the Changes rows, used for its custom scrollbar.
+fn changes_content_height(file_count: usize) -> f32 {
+    list_content_height(
+        file_count,
+        theme::CHANGES_ROW_HEIGHT,
+        theme::CHANGES_ROW_GAP,
+    )
+}
+
+/// Total height of the History rows, used for its custom scrollbar.
+fn history_content_height(commit_count: usize) -> f32 {
+    list_content_height(
+        commit_count,
+        theme::HISTORY_ROW_HEIGHT,
+        theme::HISTORY_ROW_GAP,
+    )
 }
 
 /// Scrollbar thumb `(height, top)` for a viewport of `viewport_height`
 /// showing `content_height` of content scrolled by `scroll_offset_y`
 /// (a GPUI scroll offset: `0` at the top, increasingly negative).
-fn changes_scrollbar_geometry(
+fn scrollbar_geometry(
     viewport_height: f32,
     content_height: f32,
     scroll_offset_y: f32,
@@ -174,7 +193,7 @@ fn changes_scrollbar_geometry(
 /// absolute Y at drag start and the scrolled amount (positive pixels
 /// past the top) at that moment.
 #[derive(Debug, Clone, Copy)]
-struct ChangesScrollDrag {
+struct ScrollThumbDrag {
     start_y: f32,
     start_offset: f32,
 }
@@ -303,7 +322,7 @@ where
 // ---------------------------------------------------------------------------
 
 /// One open tab selected for background refresh: the path and its rename
-/// origin (when the change list knows one).
+/// source path (when the change list knows one).
 #[derive(Debug, Clone)]
 struct TabRefresh {
     path: PathBuf,
@@ -356,18 +375,27 @@ pub struct AppView {
     stash_message_input: Entity<TextFieldView>,
     /// Context-menu branch-name field (synced into `state.new_branch_name`).
     branch_name_input: Entity<TextFieldView>,
-    /// Origin panel editors (remote forms + credential fields). The
+    /// Repository-menu initials field. Its text is read at apply time
+    /// (and for the menu's live avatar preview), never persisted.
+    repo_initials_input: Entity<TextFieldView>,
+    /// Repository-menu path field, prefilled with the menu target's
+    /// current path and read at apply time.
+    repo_path_input: Entity<TextFieldView>,
+    /// Remote panel editors (remote forms + credential fields). The
     /// masked password entity's text is read at action time only.
-    origin_inputs: OriginInputs,
+    remote_inputs: RemoteInputs,
     /// Non-secret per-repo/remote credential preferences persisted in
     /// the repositories store (0600). Passwords never appear here.
     remote_credentials: Vec<RemoteCredentialPreference>,
     /// Saved git identity presets (name + email only), persisted in
-    /// the repositories store and switched from the Origin footer.
+    /// the repositories store and switched from the Remote footer.
     identity_profiles: Vec<IdentityProfile>,
     /// Per-repository remote display orders, persisted alongside the
     /// credential preferences.
     remote_orders: Vec<RemoteOrderPreference>,
+    /// Per-repository sidebar avatar appearances (custom initials /
+    /// palette color overrides), persisted alongside the above.
+    repository_appearances: Vec<RepositoryAppearancePreference>,
     /// Focus handle of the root container, so Escape reaches the
     /// overlay-close action from any focused descendant.
     root_focus: FocusHandle,
@@ -409,16 +437,21 @@ pub struct AppView {
     /// once more than `theme::CHANGES_VISIBLE_ROWS` files are present.
     changes_scroll: ScrollHandle,
     /// Active drag of the Changes scrollbar thumb, if any.
-    changes_scroll_drag: Option<ChangesScrollDrag>,
+    changes_scroll_drag: Option<ScrollThumbDrag>,
+    /// Scroll handle of the History list, which scrolls on its own
+    /// once more than `theme::HISTORY_VISIBLE_ROWS` commits are present.
+    history_scroll: ScrollHandle,
+    /// Active drag of the History scrollbar thumb, if any.
+    history_scroll_drag: Option<ScrollThumbDrag>,
     /// Persisted repository-list file; `None` when no config directory
     /// could be resolved (the list then lives only for this session).
     repo_store_path: Option<PathBuf>,
     /// Scroll handle of the repositories rail list.
     repo_scroll: ScrollHandle,
-    /// Scroll handle of the Origin panel content.
-    origin_scroll: ScrollHandle,
+    /// Scroll handle of the Remote panel content.
+    remote_scroll: ScrollHandle,
     /// Scroll handle of the remote Settings popup content.
-    origin_settings_scroll: ScrollHandle,
+    remote_settings_scroll: ScrollHandle,
     /// Scroll handle of the profile settings popup content.
     profile_settings_scroll: ScrollHandle,
 }
@@ -492,12 +525,18 @@ impl AppView {
         let remote_orders: Vec<RemoteOrderPreference> = stored
             .as_ref()
             .map_or_else(Vec::new, |store| store.remote_orders.clone());
+        let repository_appearances: Vec<RepositoryAppearancePreference> = stored
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.repository_appearances.clone());
         log::info!("starting with repository {}", repo_path.display());
         let title_input = cx.new(|cx| TextFieldView::new(cx, "Commit title (required)..."));
         let body_input = cx.new(|cx| TextAreaView::new(cx, "Extended description (optional)..."));
         let stash_message_input = cx.new(|cx| TextFieldView::new(cx, "Message (optional)..."));
         let branch_name_input = cx.new(|cx| TextFieldView::new(cx, "New branch name..."));
-        let origin_inputs = OriginInputs::new(cx);
+        let repo_initials_input =
+            cx.new(|cx| TextFieldView::new(cx, "Initials (empty = automatic)"));
+        let repo_path_input = cx.new(|cx| TextFieldView::new(cx, "Repository path"));
+        let remote_inputs = RemoteInputs::new(cx);
         // Standalone editors sync into the model on every edit (with a
         // root re-render so dependent affordances such as the Commit
         // button update immediately).
@@ -530,17 +569,17 @@ impl AppView {
             view.state.new_branch_name = text;
         })
         .detach();
-        // Origin credential fields: username and SSH key path are
+        // Remote credential fields: username and SSH key path are
         // non-secret and mirror into the model; the masked password
         // entity is deliberately NOT observed (read at action time).
-        cx.observe(&origin_inputs.cred_username, |view, emitter, cx| {
+        cx.observe(&remote_inputs.cred_username, |view, emitter, cx| {
             let text = emitter.read(cx).state().text().trim().to_string();
-            view.state.origin.session_username = (!text.is_empty()).then_some(text);
+            view.state.remote.session_username = (!text.is_empty()).then_some(text);
         })
         .detach();
-        cx.observe(&origin_inputs.cred_ssh_key, |view, emitter, cx| {
+        cx.observe(&remote_inputs.cred_ssh_key, |view, emitter, cx| {
             let text = emitter.read(cx).state().text().to_string();
-            view.state.origin.credential_ssh_key = text;
+            view.state.remote.credential_ssh_key = text;
         })
         .detach();
         let mut initial_state = AppState::new(repo_path);
@@ -553,10 +592,13 @@ impl AppView {
             body_input,
             stash_message_input,
             branch_name_input,
-            origin_inputs,
+            repo_initials_input,
+            repo_path_input,
+            remote_inputs,
             remote_credentials,
             identity_profiles,
             remote_orders,
+            repository_appearances,
             root_focus: cx.focus_handle(),
             row_editors: HashMap::new(),
             pending_focus: None,
@@ -576,10 +618,12 @@ impl AppView {
             detail_scroll: ScrollHandle::new(),
             changes_scroll: ScrollHandle::new(),
             changes_scroll_drag: None,
+            history_scroll: ScrollHandle::new(),
+            history_scroll_drag: None,
             repo_store_path,
             repo_scroll: ScrollHandle::new(),
-            origin_scroll: ScrollHandle::new(),
-            origin_settings_scroll: ScrollHandle::new(),
+            remote_scroll: ScrollHandle::new(),
+            remote_settings_scroll: ScrollHandle::new(),
             profile_settings_scroll: ScrollHandle::new(),
         };
         if store_changed {
@@ -839,6 +883,7 @@ impl AppView {
             remote_credentials: self.remote_credentials.clone(),
             identity_profiles: self.identity_profiles.clone(),
             remote_orders: self.remote_orders.clone(),
+            repository_appearances: self.repository_appearances.clone(),
         };
         match RepositoryStore::save_to(&path, &store) {
             Ok(()) => {}
@@ -868,11 +913,13 @@ impl AppView {
         self.left_scroll = ScrollHandle::new();
         self.working_scroll = ScrollHandle::new();
         self.detail_scroll = ScrollHandle::new();
-        self.origin_scroll = ScrollHandle::new();
-        self.origin_settings_scroll = ScrollHandle::new();
+        self.remote_scroll = ScrollHandle::new();
+        self.remote_settings_scroll = ScrollHandle::new();
         self.profile_settings_scroll = ScrollHandle::new();
         self.changes_scroll = ScrollHandle::new();
         self.changes_scroll_drag = None;
+        self.history_scroll = ScrollHandle::new();
+        self.history_scroll_drag = None;
         self.row_editors.clear();
         self.pending_focus = None;
         let state = &mut self.state;
@@ -894,6 +941,7 @@ impl AppView {
         state.clear_toast();
         state.commit_options_open = false;
         state.history_context_menu = None;
+        state.repo_context_menu = None;
         state.new_branch_name.clear();
         state.stash_editor_open = false;
         state.stash_message.clear();
@@ -904,10 +952,10 @@ impl AppView {
         state.invalidate_changes_stats();
         state.changes_stats_loading = false;
         state.hide_changes_stats();
-        // Origin session (including any session password) never
+        // Remote session (including any session password) never
         // crosses a repository switch; the editor entities are reset
         // by the activation path below.
-        state.origin.reset_for_repo_switch();
+        state.remote.reset_for_repo_switch();
     }
 
     /// Switch the session to a repository that is (or becomes) part of
@@ -921,7 +969,7 @@ impl AppView {
         self.set_commit_inputs("", "", cx);
         self.clear_branch_input(cx);
         self.clear_stash_message_input(cx);
-        self.reset_origin_inputs(cx);
+        self.reset_remote_inputs(cx);
         cx.notify();
         self.persist_repositories(cx, true);
         self.refresh_status(cx, true);
@@ -1047,6 +1095,8 @@ impl AppView {
                 let was_showing = view.state.repo_path == target
                     || view.state.active_repository.as_deref() == Some(target.as_path());
                 let fallback = view.state.remove_repository(&target);
+                view.repository_appearances
+                    .retain(|pref| pref.repo != target.to_string_lossy());
                 match (was_showing, fallback) {
                     (true, Some(next)) => view.activate_repository(next, cx),
                     (true, None) => {
@@ -1061,7 +1111,7 @@ impl AppView {
                         view.set_commit_inputs("", "", cx);
                         view.clear_branch_input(cx);
                         view.clear_stash_message_input(cx);
-                        view.reset_origin_inputs(cx);
+                        view.reset_remote_inputs(cx);
                         view.persist_repositories(cx, true);
                         cx.notify();
                     }
@@ -1072,6 +1122,359 @@ impl AppView {
                 }
             },
         );
+    }
+
+    // -- Repository sidebar menu -------------------------------------------
+
+    /// Saved appearance override for `repo`, if any.
+    fn repository_appearance(&self, repo: &Path) -> Option<&RepositoryAppearancePreference> {
+        let key = repo.to_string_lossy().into_owned();
+        self.repository_appearances
+            .iter()
+            .find(|pref| pref.repo == key)
+    }
+
+    /// Set the custom initials override for `repo` (`None` clears it
+    /// back to the automatic folder-derived monogram) and persist.
+    /// Entries left with neither override are dropped.
+    fn set_repository_initials(
+        &mut self,
+        repo: &Path,
+        initials: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.upsert_repository_appearance(repo, Some(initials), None, cx);
+    }
+
+    /// Set the palette color override for `repo` (`None` clears it
+    /// back to the stable path hash) and persist.
+    fn set_repository_color_index(
+        &mut self,
+        repo: &Path,
+        color_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.upsert_repository_appearance(repo, None, Some(color_index), cx);
+    }
+
+    fn upsert_repository_appearance(
+        &mut self,
+        repo: &Path,
+        initials: Option<Option<String>>,
+        color_index: Option<Option<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = repo.to_string_lossy().into_owned();
+        if !self
+            .repository_appearances
+            .iter()
+            .any(|pref| pref.repo == key)
+        {
+            self.repository_appearances
+                .push(RepositoryAppearancePreference {
+                    repo: key.clone(),
+                    initials: None,
+                    color_index: None,
+                });
+        }
+        let Some(entry) = self
+            .repository_appearances
+            .iter_mut()
+            .find(|pref| pref.repo == key)
+        else {
+            return;
+        };
+        if let Some(value) = initials {
+            entry.initials = value;
+        }
+        if let Some(value) = color_index {
+            entry.color_index = value;
+        }
+        self.repository_appearances
+            .retain(|pref| pref.initials.is_some() || pref.color_index.is_some());
+        self.persist_repositories(cx, true);
+    }
+
+    /// Move every per-repository preference keyed by `old` to `new`
+    /// (used when a sidebar entry's path is edited). Persistence is
+    /// the caller's job.
+    fn rekey_repository_preferences(&mut self, old: &Path, new: &Path) {
+        let old_key = old.to_string_lossy().into_owned();
+        let new_key = new.to_string_lossy().into_owned();
+        for cred in &mut self.remote_credentials {
+            if cred.repo == old_key {
+                cred.repo = new_key.clone();
+            }
+        }
+        for order in &mut self.remote_orders {
+            if order.repo == old_key {
+                order.repo = new_key.clone();
+            }
+        }
+        for appearance in &mut self.repository_appearances {
+            if appearance.repo == old_key {
+                appearance.repo = new_key.clone();
+            }
+        }
+    }
+
+    /// Sidebar avatar right-click: open the appearance/path menu for
+    /// this repository at the cursor, with the initials field showing
+    /// the current override (blank for automatic) and the path field
+    /// showing its current workdir.
+    fn open_repository_menu_at(
+        &mut self,
+        target: PathBuf,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let initials = self
+            .repository_appearance(&target)
+            .and_then(|pref| pref.initials.clone())
+            .unwrap_or_default();
+        self.repo_initials_input
+            .update(cx, |input, cx| input.set_text(&initials, cx));
+        self.repo_path_input.update(cx, |input, cx| {
+            input.set_text(&target.to_string_lossy(), cx)
+        });
+        self.state.open_repository_menu(target, position);
+        self.pending_focus = Some(self.repo_initials_input.clone());
+        cx.notify();
+    }
+
+    fn close_repository_menu_pressed(&mut self, cx: &mut Context<Self>) {
+        self.state.close_repository_menu();
+        cx.notify();
+    }
+
+    /// Menu "Apply initials": validate the field and store or clear
+    /// the override. The menu stays open on both success and error.
+    fn apply_repository_initials(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.state.repo_context_menu.clone() else {
+            return;
+        };
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before editing repositories.".to_string(),
+                cx,
+            );
+            return;
+        }
+        let text = self.repo_initials_input.read(cx).state().text().to_string();
+        match crate::app::state::validate_repository_initials(&text) {
+            Ok(initials) => {
+                self.set_repository_initials(&menu.repo, initials, cx);
+                self.show_success("Repository initials updated.".to_string(), cx);
+                cx.notify();
+            }
+            Err(message) => self.show_error(message.to_string(), cx),
+        }
+    }
+
+    /// Menu color swatch click: store the palette override (or clear
+    /// it for "Auto") immediately; the menu stays open.
+    fn set_repository_color(&mut self, color_index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(menu) = self.state.repo_context_menu.clone() else {
+            return;
+        };
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before editing repositories.".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.set_repository_color_index(&menu.repo, color_index, cx);
+        cx.notify();
+    }
+
+    /// Menu "Apply path": take the path field text as the candidate.
+    fn apply_repository_path_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.state.repo_context_menu.clone() else {
+            return;
+        };
+        let text = self.repo_path_input.read(cx).state().text().to_string();
+        self.apply_repository_path_change(menu.repo, PathBuf::from(text.trim()), window, cx);
+    }
+
+    /// Menu "Browse...": native folder picker (same pattern as the
+    /// Open repo picker), then the shared path-change validation.
+    /// The pick is dropped when the repository was switched or the
+    /// entry removed while the picker was open.
+    fn browse_repository_path_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.state.repo_context_menu.clone() else {
+            return;
+        };
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before changing repository paths."
+                    .to_string(),
+                cx,
+            );
+            return;
+        }
+        let target = menu.repo.clone();
+        let generation = self.repo_gen;
+        let window_handle = crate::app::remote_panel::window_handle_of(window);
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select repository folder".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let picked = match receiver.await {
+                Ok(result) => result,
+                Err(_) => {
+                    log::error!("repository path picker channel closed unexpectedly");
+                    return;
+                }
+            };
+            match view.update(cx, |view, cx| {
+                if generation != view.repo_gen || !view.state.repositories.contains(&target) {
+                    return;
+                }
+                match picked {
+                    Ok(Some(paths)) => {
+                        let Some(picked) = paths.into_iter().next() else {
+                            log::info!("repository path picker cancelled by user");
+                            return;
+                        };
+                        match window_handle {
+                            Some(handle) => {
+                                let shown = handle.update(cx, move |view, window, cx| {
+                                    view.apply_repository_path_change(target, picked, window, cx);
+                                });
+                                if shown.is_err() {
+                                    log::warn!("repository path picker window is gone");
+                                }
+                            }
+                            None => {
+                                log::warn!("repository path picker has no window to apply from");
+                            }
+                        }
+                    }
+                    Ok(None) => log::info!("repository path picker cancelled by user"),
+                    Err(err) => {
+                        view.show_error(format!("Open failed: {err:#}"), cx);
+                    }
+                }
+            }) {
+                Ok(()) => {}
+                Err(err) => log::error!("view gone after repository path pick: {err:#}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Validate a sidebar path edit and apply it: the candidate must
+    /// exist, resolve to a git workdir, and not duplicate another
+    /// listed repository. Editing the showing repository resets its
+    /// session (with the usual unsaved-work confirmation).
+    fn apply_repository_path_change(
+        &mut self,
+        target: PathBuf,
+        entered: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            self.show_info(
+                "Wait for the current operation to finish before changing repository paths."
+                    .to_string(),
+                cx,
+            );
+            return;
+        }
+        if entered.as_os_str().is_empty() {
+            self.show_error("Enter a repository path first.".to_string(), cx);
+            return;
+        }
+        if !self.state.repositories.contains(&target) {
+            self.state.close_repository_menu();
+            return;
+        }
+        let canonical = match std::fs::canonicalize(&entered) {
+            Ok(path) => path,
+            Err(err) => {
+                self.show_error(
+                    format!(
+                        "{} does not exist or cannot be accessed: {err}",
+                        entered.display()
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        let discovered = match crate::git::discover_repo(&canonical) {
+            Ok(workdir) => workdir,
+            Err(err) => {
+                self.show_error(format!("{err:#}"), cx);
+                return;
+            }
+        };
+        let workdir = std::fs::canonicalize(&discovered).unwrap_or(discovered);
+        if workdir == target {
+            self.state.close_repository_menu();
+            cx.notify();
+            return;
+        }
+        if self.state.repositories.contains(&workdir) {
+            self.show_error(
+                "That repository is already in the repositories list.".to_string(),
+                cx,
+            );
+            return;
+        }
+        let was_session = self.state.repo_path == target;
+        if was_session && self.state.has_unsaved_work() {
+            self.state.close_repository_menu();
+            let old_path = target.clone();
+            let new_path = workdir.clone();
+            self.prompt_confirm(
+                window,
+                PromptLevel::Warning,
+                "Change repository path?",
+                Some(
+                    "Unsaved inline edits and the current commit draft will be discarded. \
+                     Staged changes inside the repository will not be changed.",
+                ),
+                &["Cancel", "Change path"],
+                cx,
+                move |view, answer, cx| {
+                    if answer == 1 {
+                        view.finish_repository_path_change(old_path, new_path, cx);
+                    }
+                },
+            );
+            return;
+        }
+        self.finish_repository_path_change(target, workdir, cx);
+    }
+
+    /// Apply a validated sidebar path edit: replace the entry in
+    /// place, re-key its saved preferences, and reload the session
+    /// when the edited repository is the one showing.
+    fn finish_repository_path_change(
+        &mut self,
+        old: PathBuf,
+        new: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let was_session = self.state.repo_path == old;
+        if !self.state.replace_repository_path(&old, new.clone()) {
+            return;
+        }
+        self.rekey_repository_preferences(&old, &new);
+        self.state.close_repository_menu();
+        if was_session {
+            self.activate_repository(new.clone(), cx);
+        } else {
+            self.persist_repositories(cx, true);
+        }
+        self.show_success(format!("Repository path updated to {}.", new.display()), cx);
+        cx.notify();
     }
 
     // -- Status ------------------------------------------------------------
@@ -1098,11 +1501,11 @@ impl AppView {
         let want_template = !self.state.template_prefilled
             && self.state.commit_title.trim().is_empty()
             && self.state.commit_body.trim().is_empty();
-        // The Origin snapshot (remotes + sync graph from local refs
+        // The Remote snapshot (remotes + sync graph from local refs
         // only, never the network) rides along while its panel is
         // open, so ahead/behind stays fresh on the poll cadence.
-        let want_origin = self.state.right_panel == RightPanel::Origin;
-        let origin_selected = self.state.origin.selected_remote.clone();
+        let want_remote = self.state.right_panel == RightPanel::Remote;
+        let remote_selected = self.state.remote.selected_remote.clone();
         let background = cx.background_spawn(async move {
             match crate::git::load_status(&repo_path) {
                 Ok(files) => {
@@ -1118,12 +1521,12 @@ impl AppView {
                     } else {
                         None
                     };
-                    let origin = if want_origin {
-                        match crate::git::origin_snapshot(&repo_path, origin_selected.as_deref()) {
+                    let remote = if want_remote {
+                        match crate::git::remote_snapshot(&repo_path, remote_selected.as_deref()) {
                             Ok(snapshot) => Some(snapshot),
                             Err(err) => {
                                 log::debug!(
-                                    "origin snapshot not loaded: {}",
+                                    "remote snapshot not loaded: {}",
                                     crate::git::redact_text(&format!("{err:#}"), &[])
                                 );
                                 None
@@ -1132,7 +1535,7 @@ impl AppView {
                     } else {
                         None
                     };
-                    Ok((files, info, template, want_template, origin))
+                    Ok((files, info, template, want_template, remote))
                 }
                 Err(err) => Err(format!("{err:#}")),
             }
@@ -1146,10 +1549,10 @@ impl AppView {
                     return;
                 }
                 match result {
-                    Ok((files, info, template, template_attempted, origin)) => {
+                    Ok((files, info, template, template_attempted, remote)) => {
                         view.state.repo_error = None;
-                        if let Some(snapshot) = origin {
-                            view.state.origin.apply_snapshot(snapshot);
+                        if let Some(snapshot) = remote {
+                            view.state.remote.apply_snapshot(snapshot);
                             // Re-apply the saved per-repository remote
                             // display order so polls never undo a
                             // reorder made in the Settings popup.
@@ -1159,7 +1562,7 @@ impl AppView {
                                 .iter()
                                 .find(|order| order.repo == repo_key)
                                 .map_or_else(Vec::new, |order| order.names.clone());
-                            reorder_remotes(&mut view.state.origin.remotes, &ordered_names);
+                            reorder_remotes(&mut view.state.remote.remotes, &ordered_names);
                         }
                         if let Some(info) = info {
                             view.state.repo_info = Some(info);
@@ -3029,11 +3432,11 @@ impl AppView {
             self.state.close_commit_options();
             changed = true;
         }
-        // Origin dropdowns close on any click that reaches the root;
+        // Remote dropdowns close on any click that reaches the root;
         // their own toggle/item handlers stop propagation.
-        if self.state.origin.remote_dropdown_open || self.state.origin.profile_dropdown_open {
-            self.state.origin.remote_dropdown_open = false;
-            self.state.origin.profile_dropdown_open = false;
+        if self.state.remote.remote_dropdown_open || self.state.remote.profile_dropdown_open {
+            self.state.remote.remote_dropdown_open = false;
+            self.state.remote.profile_dropdown_open = false;
             changed = true;
         }
         if changed {
@@ -3789,15 +4192,15 @@ impl AppView {
         cx.notify();
     }
 
-    fn on_toggle_origin_sidebar_clicked(
+    fn on_toggle_remote_sidebar_clicked(
         &mut self,
         _event: &ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.toggle_origin_sidebar();
+        self.state.toggle_remote_sidebar();
         self.persist_repositories(cx, true);
-        if self.state.origin_open() {
+        if self.state.remote_open() {
             self.refresh_status(cx, false);
         }
         cx.notify();
@@ -4843,7 +5246,7 @@ impl AppView {
     /// (active entry ringed in the accent color, missing paths dimmed),
     /// with the add button pinned at the bottom. Empty while hidden.
     /// Left-click switches, drag-and-drop reorders, and right-click
-    /// offers removal from the list.
+    /// opens the appearance/path/removal menu for that repository.
     fn render_repository_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.state.repo_sidebar_open() {
             return div().into_any_element();
@@ -4863,8 +5266,12 @@ impl AppView {
         for (index, repo) in self.state.repositories.iter().enumerate() {
             let is_active = self.state.active_repository.as_deref() == Some(repo.as_path());
             let exists = repo.exists();
+            let appearance = self.repository_appearance(repo);
             let (background, foreground) = if exists {
-                theme::repo_avatar_colors(repo)
+                theme::repo_avatar_colors_with_override(
+                    repo,
+                    appearance.and_then(|pref| pref.color_index),
+                )
             } else {
                 (theme::disabled_surface(), theme::text_muted())
             };
@@ -4875,8 +5282,10 @@ impl AppView {
                 format!("{name} — {} (not found)", repo.display())
             };
             let click_target = repo.clone();
-            let remove_target = repo.clone();
-            let initials = crate::app::state::repository_initials(repo);
+            let menu_target = repo.clone();
+            let initials = appearance
+                .and_then(|pref| pref.initials.clone())
+                .unwrap_or_else(|| crate::app::state::repository_initials(repo));
             let drag_payload = RepoDragPayload { index };
             let preview_initials = initials.clone();
             let hover_background = theme::repo_avatar_hover_color(background);
@@ -4907,9 +5316,12 @@ impl AppView {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    entity_handler(entity.clone(), move |view, _event, window, cx| {
-                        view.remove_repository_requested(remove_target.clone(), window, cx);
-                    }),
+                    entity_handler(
+                        entity.clone(),
+                        move |view, ev: &MouseDownEvent, _window, cx| {
+                            view.open_repository_menu_at(menu_target.clone(), ev.position, cx);
+                        },
+                    ),
                 )
                 .on_drag(drag_payload, move |_payload, position, _window, cx| {
                     cx.new(|_| RepoDragPreview {
@@ -5702,7 +6114,7 @@ impl AppView {
                 let content_height = changes_content_height(self.state.files.len());
                 let scroll_offset_y = f32::from(self.changes_scroll.offset().y);
                 let (thumb_height, thumb_top) =
-                    changes_scrollbar_geometry(viewport_height, content_height, scroll_offset_y);
+                    scrollbar_geometry(viewport_height, content_height, scroll_offset_y);
                 let scroll_view = div()
                     .id("changes-file-list")
                     .flex()
@@ -5788,7 +6200,7 @@ impl AppView {
                                              _window: &mut Window,
                                              _cx: &mut Context<Self>| {
                                                 view.changes_scroll_drag =
-                                                    Some(ChangesScrollDrag {
+                                                    Some(ScrollThumbDrag {
                                                         start_y: f32::from(ev.position.y),
                                                         start_offset: -f32::from(
                                                             view.changes_scroll.offset().y,
@@ -5887,6 +6299,7 @@ impl AppView {
                         .items_center()
                         .gap_1()
                         .w_full()
+                        .h(px(theme::HISTORY_ROW_HEIGHT))
                         .p_2()
                         .rounded(px(theme::RADIUS_BUTTON))
                         .bg(if selected {
@@ -5969,7 +6382,127 @@ impl AppView {
                         .into_any_element(),
                 );
             }
-            column = column.children(rows);
+            // Past ten commits the list scrolls in its own viewport
+            // (the header above and Load more below stay fixed) with a
+            // visible scrollbar; at ten or fewer it renders at its
+            // natural height with no scrollbar. Mirrors the Changes
+            // list: the inner viewport stops scroll-event propagation
+            // so wheel gestures never move the outer left pane.
+            let history_list: AnyElement = if self.state.history.len() > theme::HISTORY_VISIBLE_ROWS
+            {
+                let viewport_height = theme::HISTORY_MAX_HEIGHT;
+                let content_height = history_content_height(self.state.history.len());
+                let scroll_offset_y = f32::from(self.history_scroll.offset().y);
+                let (thumb_height, thumb_top) =
+                    scrollbar_geometry(viewport_height, content_height, scroll_offset_y);
+                let scroll_view = div()
+                    .id("history-list")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .max_h(px(viewport_height))
+                    .overflow_y_scroll()
+                    .scrollbar_width(px(theme::SCROLLBAR_WIDTH))
+                    .track_scroll(&self.history_scroll)
+                    .on_scroll(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .children(rows);
+                let drag_move = move |view: &mut Self,
+                                      ev: &MouseMoveEvent,
+                                      _window: &mut Window,
+                                      cx: &mut Context<Self>| {
+                    let Some(drag) = view.history_scroll_drag else {
+                        return;
+                    };
+                    let viewport_height = theme::HISTORY_MAX_HEIGHT;
+                    let content_height = history_content_height(view.state.history.len());
+                    let max_offset = (content_height - viewport_height).max(0.0);
+                    let scale = if viewport_height > 0.0 {
+                        content_height / viewport_height
+                    } else {
+                        1.0
+                    };
+                    let delta = (f32::from(ev.position.y) - drag.start_y) * scale;
+                    let new_offset = (drag.start_offset + delta).clamp(0.0, max_offset);
+                    view.history_scroll
+                        .set_offset(Point::new(px(0.0), px(-new_offset)));
+                    cx.notify();
+                };
+                div()
+                        .id("history-list-viewport")
+                        .relative()
+                        .w_full()
+                        .on_mouse_move(entity_handler(entity.clone(), drag_move))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            entity_handler(
+                                entity.clone(),
+                                |view: &mut Self,
+                                 _ev: &MouseUpEvent,
+                                 _window: &mut Window,
+                                 cx: &mut Context<Self>| {
+                                    if view.history_scroll_drag.is_some() {
+                                        view.history_scroll_drag = None;
+                                        cx.notify();
+                                    }
+                                },
+                            ),
+                        )
+                        .child(scroll_view)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(theme::SCROLLBAR_WIDTH))
+                                .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                .bg(theme::scrollbar_track_color())
+                                .child(
+                                    div()
+                                        .id("history-scroll-thumb")
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .top(px(thumb_top))
+                                        .h(px(thumb_height))
+                                        .rounded(px(theme::RADIUS_ICON_BUTTON))
+                                        .bg(theme::scrollbar_thumb_color())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            entity_handler(
+                                                entity.clone(),
+                                                |view: &mut Self,
+                                                 ev: &MouseDownEvent,
+                                                 _window: &mut Window,
+                                                 _cx: &mut Context<Self>| {
+                                                    view.history_scroll_drag = Some(
+                                                        ScrollThumbDrag {
+                                                            start_y: f32::from(ev.position.y),
+                                                            start_offset: -f32::from(
+                                                                view.history_scroll.offset().y,
+                                                            ),
+                                                        },
+                                                    );
+                                                },
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .children(rows)
+                    .into_any_element()
+            };
+            column = column.child(history_list);
             column = column.child(div().flex().flex_row().child(finish_soft_button(
                 soft_labeled_button("load-more-history", "Load more".to_string(), busy),
                 busy,
@@ -7322,6 +7855,248 @@ impl AppView {
             .into_any_element()
     }
 
+    /// Repository sidebar right-click menu as a floating popup anchored
+    /// at the cursor: live avatar preview, custom initials, palette
+    /// color swatches, path edit (typed or browsed), and removal from
+    /// the repositories list. Clicking outside (the backdrop) or
+    /// pressing Escape closes it.
+    fn render_repository_menu_overlay(
+        &self,
+        cx: &mut Context<Self>,
+        window_size: Size<Pixels>,
+    ) -> AnyElement {
+        let Some(menu) = self.state.repo_context_menu.clone() else {
+            return div().into_any_element();
+        };
+        let repo = menu.repo.clone();
+        let exists = repo.exists();
+        let busy = self.state.busy;
+        let entity = cx.entity();
+        let appearance = self.repository_appearance(&repo);
+        let override_color = appearance.and_then(|pref| pref.color_index);
+        let auto_initials = crate::app::state::repository_initials(&repo);
+        let draft_initials = self.repo_initials_input.read(cx).state().text().to_string();
+        let preview_initials = if let Ok(Some(initials)) =
+            crate::app::state::validate_repository_initials(&draft_initials)
+        {
+            initials
+        } else {
+            appearance
+                .and_then(|pref| pref.initials.clone())
+                .unwrap_or_else(|| auto_initials.clone())
+        };
+        let (preview_bg, preview_fg) = if exists {
+            theme::repo_avatar_colors_with_override(&repo, override_color)
+        } else {
+            (theme::disabled_surface(), theme::text_muted())
+        };
+
+        let divider = || div().h(px(1.)).w_full().bg(theme::menu_divider());
+        let section_label = |text: &'static str| {
+            div()
+                .text_size(px(theme::TEXT_SIZE_SECTION))
+                .text_color(theme::text_muted())
+                .child(text)
+                .into_any_element()
+        };
+
+        let mut swatches = div().flex().flex_row().gap_1().items_center();
+        for index in 0..theme::REPO_AVATAR_COLOR_COUNT {
+            let (swatch_bg, _) = theme::repo_avatar_color_at(index);
+            let selected = override_color == Some(index);
+            swatches = swatches.child(finish_button(
+                div()
+                    .id(("repo-color-swatch", index))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .bg(swatch_bg)
+                    .border_1()
+                    .border_color(if selected {
+                        theme::accent()
+                    } else {
+                        theme::border_color()
+                    })
+                    .text_color(theme::background())
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .child(if selected { "✓" } else { "" }),
+                busy,
+                theme::repo_avatar_hover_color(swatch_bg),
+                theme::repo_avatar_pressed_color(swatch_bg),
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.set_repository_color(Some(index), cx);
+                }),
+            ));
+        }
+        swatches = swatches.child(finish_button(
+            div()
+                .id("repo-color-auto")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(theme::RADIUS_BUTTON))
+                .bg(theme::soft_button_color(false, false, busy))
+                .border_1()
+                .border_color(theme::border_color())
+                .text_color(if override_color.is_some() && !busy {
+                    theme::text_primary()
+                } else {
+                    theme::text_muted()
+                })
+                .text_size(px(theme::TEXT_SIZE_BUTTON))
+                .child("Auto"),
+            busy || override_color.is_none(),
+            theme::soft_button_color(true, false, busy),
+            theme::soft_button_color(false, true, busy),
+            entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                view.set_repository_color(None, cx);
+            }),
+        ));
+
+        let remove_target = repo.clone();
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(theme::REPO_CONTEXT_MENU_WIDTH))
+            .p_3()
+            .rounded(px(theme::RADIUS_MENU))
+            .bg(theme::context_menu_surface())
+            .border_1()
+            .border_color(theme::border_color())
+            .shadow_md()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(theme::REPO_AVATAR_SIZE))
+                            .h(px(theme::REPO_AVATAR_SIZE))
+                            .rounded(px(theme::RADIUS_AVATAR))
+                            .bg(preview_bg)
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_color(preview_fg)
+                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .child(preview_initials),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(theme::TEXT_SIZE_BODY))
+                                    .text_color(theme::text_primary())
+                                    .child(repo_folder_name(&repo)),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                                    .text_color(theme::text_muted())
+                                    .child(repo.display().to_string()),
+                            ),
+                    ),
+            )
+            .child(divider())
+            .child(section_label("ICON INITIALS"))
+            .child(self.repo_initials_input.clone())
+            .child(menu_button(
+                "repo-initials-apply",
+                "Apply initials".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, _w, cx| {
+                    view.apply_repository_initials(cx);
+                }),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SIZE_BUTTON))
+                    .text_color(theme::text_muted())
+                    .child(format!(
+                        "1-3 letters, or leave empty for the automatic \"{auto_initials}\"."
+                    )),
+            )
+            .child(section_label("ICON COLOR"))
+            .child(swatches)
+            .child(divider())
+            .child(section_label("PATH"))
+            .child(self.repo_path_input.clone())
+            .child(menu_button(
+                "repo-path-apply",
+                "Apply path".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, window, cx| {
+                    view.apply_repository_path_pressed(window, cx);
+                }),
+            ))
+            .child(menu_button(
+                "repo-path-browse",
+                "Browse...".to_string(),
+                busy,
+                false,
+                entity_handler(entity.clone(), move |view, _ev, window, cx| {
+                    view.browse_repository_path_pressed(window, cx);
+                }),
+            ))
+            .child(divider())
+            .child(menu_button(
+                "repo-remove-from-list",
+                "Remove from repositories list".to_string(),
+                busy,
+                true,
+                entity_handler(entity.clone(), move |view, _ev, window, cx| {
+                    view.state.close_repository_menu();
+                    view.remove_repository_requested(remove_target.clone(), window, cx);
+                }),
+            ));
+
+        let (offset_x, offset_y) = clamped_card_offset(
+            menu.position,
+            window_size,
+            theme::REPO_CONTEXT_MENU_WIDTH,
+            theme::REPO_CONTEXT_MENU_HEIGHT,
+        );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(overlay_backdrop(entity.clone(), |view, cx| {
+                view.close_repository_menu_pressed(cx);
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(offset_x))
+                    .top(px(offset_y))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
     fn render_stash_editor_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.state.stash_editor_open {
             return div().into_any_element();
@@ -7807,7 +8582,7 @@ impl Render for AppView {
                     .child(img("icons/fgcommit.svg").size(px(theme::HEADER_ICON_SIZE)))
                     .child(
                         div()
-                            .text_size(px(theme::TEXT_SIZE_TITLE))
+                            .text_size(px(theme::TEXT_SIZE_LOGO))
                             .text_color(theme::accent())
                             .child("FGCommit"),
                     )
@@ -7839,23 +8614,23 @@ impl Render for AppView {
                     ))
                     .child(with_button_tooltip(
                         finish_button(
-                            crate::app::origin_panel::origin_toggle_button(
-                                self.state.origin_open(),
+                            crate::app::remote_panel::remote_toggle_button(
+                                self.state.remote_open(),
                             ),
                             false,
-                            if self.state.origin_open() {
+                            if self.state.remote_open() {
                                 theme::accent_hover()
                             } else {
                                 theme::soft_button_color(true, false, false)
                             },
-                            if self.state.origin_open() {
+                            if self.state.remote_open() {
                                 theme::accent_pressed()
                             } else {
                                 theme::soft_button_color(false, true, false)
                             },
-                            cx.listener(Self::on_toggle_origin_sidebar_clicked),
+                            cx.listener(Self::on_toggle_remote_sidebar_clicked),
                         ),
-                        "Origin — remotes, pull and push",
+                        "Remote",
                     ))
                     .child(with_button_tooltip(
                         finish_button(
@@ -7914,15 +8689,16 @@ impl Render for AppView {
                     )
                     .child(right_pane)
                     .child(self.render_repository_sidebar(cx))
-                    .child(self.render_origin_panel(cx)),
+                    .child(self.render_remote_panel(cx)),
             )
             .child(toast_element)
             .child(self.render_changes_stats_overlay(cx, window_size))
             .child(self.render_context_menu_overlay(cx, window_size))
             .child(self.render_stash_editor_overlay(cx))
             .child(self.render_stash_list_overlay(cx))
-            .child(self.render_origin_settings_overlay(cx))
+            .child(self.render_remote_settings_overlay(cx))
             .child(self.render_profile_settings_overlay(cx))
+            .child(self.render_repository_menu_overlay(cx, window_size))
     }
 }
 
@@ -7938,12 +8714,12 @@ const FOLDER_OPEN_SVG: &[u8] = include_bytes!("../../assets/icons/folder-open.sv
 /// Panel-right icon SVG served to `svg().path("icons/repo-sidebar.svg")`
 /// in the repositories-sidebar toggle button.
 const REPO_SIDEBAR_SVG: &[u8] = include_bytes!("../../assets/icons/repo-sidebar.svg");
-/// Globe icon SVG served to `svg().path("icons/origin.svg")` in the
-/// Origin toggle button.
-const ORIGIN_SVG: &[u8] = include_bytes!("../../assets/icons/origin.svg");
-/// Downward chevron SVG for the Origin dropdown triggers.
+/// Globe icon SVG served to `svg().path("icons/remote.svg")` in the
+/// Remote toggle button.
+const REMOTE_SVG: &[u8] = include_bytes!("../../assets/icons/remote.svg");
+/// Downward chevron SVG for the Remote dropdown triggers.
 const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down.svg");
-/// Settings gear SVG for the Origin panel entries.
+/// Settings gear SVG for the Remote panel entries.
 const GEAR_SVG: &[u8] = include_bytes!("../../assets/icons/gear.svg");
 /// Up arrow SVG for remote reorder buttons.
 const ARROW_UP_SVG: &[u8] = include_bytes!("../../assets/icons/arrow-up.svg");
@@ -7961,7 +8737,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/fgcommit.svg" => Some(Cow::Borrowed(FGCOMMIT_SVG)),
             "icons/folder-open.svg" => Some(Cow::Borrowed(FOLDER_OPEN_SVG)),
             "icons/repo-sidebar.svg" => Some(Cow::Borrowed(REPO_SIDEBAR_SVG)),
-            "icons/origin.svg" => Some(Cow::Borrowed(ORIGIN_SVG)),
+            "icons/remote.svg" => Some(Cow::Borrowed(REMOTE_SVG)),
             "icons/chevron-down.svg" => Some(Cow::Borrowed(CHEVRON_DOWN_SVG)),
             "icons/gear.svg" => Some(Cow::Borrowed(GEAR_SVG)),
             "icons/arrow-up.svg" => Some(Cow::Borrowed(ARROW_UP_SVG)),
@@ -7976,7 +8752,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/fgcommit.svg",
             "icons/folder-open.svg",
             "icons/repo-sidebar.svg",
-            "icons/origin.svg",
+            "icons/remote.svg",
             "icons/chevron-down.svg",
             "icons/gear.svg",
             "icons/arrow-up.svg",
@@ -8076,9 +8852,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmbeddedAssets, SPINNER_FRAMES, changes_content_height, changes_scrollbar_geometry,
+        EmbeddedAssets, SPINNER_FRAMES, changes_content_height, history_content_height,
         menu_offset, open_tab_refresh_paths, repo_folder_name, resolve_startup_repository,
-        should_close_menu, spinner_glyph, stats_offset,
+        scrollbar_geometry, should_close_menu, spinner_glyph, stats_offset,
     };
     use crate::app::state::{AppState, DiffTab};
     use std::path::{Path, PathBuf};
@@ -8126,20 +8902,59 @@ mod tests {
     }
 
     #[test]
-    fn changes_scrollbar_geometry_tracks_the_scroll_offset() {
+    fn history_content_height_counts_rows_and_gaps() {
+        assert_eq!(history_content_height(0), 0.0);
+        assert_eq!(history_content_height(1), crate::theme::HISTORY_ROW_HEIGHT);
+        assert_eq!(
+            history_content_height(crate::theme::HISTORY_VISIBLE_ROWS),
+            crate::theme::HISTORY_MAX_HEIGHT
+        );
+        assert!(
+            history_content_height(crate::theme::HISTORY_VISIBLE_ROWS + 1)
+                > crate::theme::HISTORY_MAX_HEIGHT
+        );
+    }
+
+    #[test]
+    fn header_logo_text_size_matches_header_icon_size() {
+        assert_eq!(crate::theme::TEXT_SIZE_LOGO, crate::theme::HEADER_ICON_SIZE);
+    }
+
+    #[test]
+    fn repository_avatar_color_override_wins_over_path_hash() {
+        let path = std::path::Path::new("/home/user/project");
+        assert_eq!(crate::theme::REPO_AVATAR_COLOR_COUNT, 8);
+        let fallback = crate::theme::repo_avatar_colors_with_override(path, None);
+        let automatic = crate::theme::repo_avatar_colors(path);
+        assert!(
+            fallback.0.r == automatic.0.r
+                && fallback.0.g == automatic.0.g
+                && fallback.0.b == automatic.0.b
+        );
+        let overridden = crate::theme::repo_avatar_colors_with_override(path, Some(1));
+        let palette_entry = crate::theme::repo_avatar_color_at(1);
+        assert!(
+            overridden.0.r == palette_entry.0.r
+                && overridden.0.g == palette_entry.0.g
+                && overridden.0.b == palette_entry.0.b
+        );
+    }
+
+    #[test]
+    fn scrollbar_geometry_tracks_the_scroll_offset() {
         let viewport = crate::theme::CHANGES_MAX_HEIGHT;
         let content = changes_content_height(6);
-        let (thumb_height, thumb_top) = changes_scrollbar_geometry(viewport, content, 0.0);
+        let (thumb_height, thumb_top) = scrollbar_geometry(viewport, content, 0.0);
         assert!((thumb_height - viewport * viewport / content).abs() < 0.01);
         assert_eq!(thumb_top, 0.0);
 
         let max_offset = content - viewport;
-        let (thumb_height, thumb_top) = changes_scrollbar_geometry(viewport, content, -max_offset);
+        let (thumb_height, thumb_top) = scrollbar_geometry(viewport, content, -max_offset);
         assert!((thumb_top + thumb_height - viewport).abs() < 0.01);
 
         // Content that fits the viewport fills the track.
         assert_eq!(
-            changes_scrollbar_geometry(viewport, viewport, -10.0),
+            scrollbar_geometry(viewport, viewport, -10.0),
             (viewport, 0.0)
         );
     }
@@ -8218,11 +9033,11 @@ mod tests {
             .expect("sidebar icon load must succeed")
             .expect("sidebar icon asset must exist");
         assert!(sidebar.starts_with(b"<svg"));
-        let origin = assets
-            .load("icons/origin.svg")
-            .expect("origin icon load must succeed")
-            .expect("origin icon asset must exist");
-        assert!(origin.starts_with(b"<svg"));
+        let remote = assets
+            .load("icons/remote.svg")
+            .expect("remote icon load must succeed")
+            .expect("remote icon asset must exist");
+        assert!(remote.starts_with(b"<svg"));
         assert!(
             assets
                 .load("icons/missing.svg")

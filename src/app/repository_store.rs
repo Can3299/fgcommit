@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// On-disk format version written by this build.
-pub const STORE_VERSION: u32 = 3;
+pub const STORE_VERSION: u32 = 4;
 
 /// Saved display order of a repository's remotes (remote names, first
 /// = first in the UI). Git itself has no remote ordering, so this is
@@ -29,6 +29,23 @@ pub struct RemoteOrderPreference {
     pub repo: String,
     /// Remote names in display order.
     pub names: Vec<String>,
+}
+
+/// Per-repository sidebar avatar customization: optional initials
+/// override (shown instead of the folder-derived monogram) and
+/// optional palette color index (shown instead of the path-hash
+/// color). Both `None` means fully automatic; entries with neither
+/// set are dropped on load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryAppearancePreference {
+    /// Canonical repository workdir the appearance belongs to.
+    pub repo: String,
+    /// Custom avatar initials (1-3 letters), when set.
+    #[serde(default)]
+    pub initials: Option<String>,
+    /// Avatar palette index in `theme::repo_avatar_color_at`, when set.
+    #[serde(default)]
+    pub color_index: Option<usize>,
 }
 
 /// Version 1 store shape, kept only so `load_from` can migrate it:
@@ -57,6 +74,24 @@ struct RepositoryStoreV2 {
     remote_credentials: Vec<RemoteCredentialPreference>,
 }
 
+/// Version 3 store shape, kept only so `load_from` can migrate it to
+/// v4 (which adds per-repository avatar appearances).
+#[derive(Debug, Clone, Deserialize)]
+struct RepositoryStoreV3 {
+    #[serde(default)]
+    right_panel: String,
+    #[serde(default)]
+    active: Option<String>,
+    #[serde(default)]
+    repositories: Vec<String>,
+    #[serde(default)]
+    remote_credentials: Vec<RemoteCredentialPreference>,
+    #[serde(default)]
+    identity_profiles: Vec<IdentityProfile>,
+    #[serde(default)]
+    remote_orders: Vec<RemoteOrderPreference>,
+}
+
 /// File name of the persisted repository list inside the config dir.
 const STORE_FILE_NAME: &str = "repositories.json";
 /// Quarantine name for an unreadable store file.
@@ -72,7 +107,8 @@ pub struct RepositoryStore {
     /// (version 1 files are migrated, see `load_from`).
     pub version: u32,
     /// Which right-hand panel was open at last save, as a
-    /// [`RightPanel`] string (`"none"` / `"repositories"` / `"origin"`).
+    /// [`RightPanel`] string (`"none"` / `"repositories"` / `"remote"`;
+    /// the legacy `"origin"` spelling is still accepted on load).
     #[serde(default)]
     pub right_panel: String,
     /// Canonical path of the last active repository, if any.
@@ -85,12 +121,16 @@ pub struct RepositoryStore {
     #[serde(default)]
     pub remote_credentials: Vec<RemoteCredentialPreference>,
     /// Saved git identity presets (name + email only) the user can
-    /// switch between from the Origin panel footer.
+    /// switch between from the Remote panel footer.
     #[serde(default)]
     pub identity_profiles: Vec<IdentityProfile>,
     /// Per-repository remote display orders.
     #[serde(default)]
     pub remote_orders: Vec<RemoteOrderPreference>,
+    /// Per-repository sidebar avatar appearances (custom initials /
+    /// palette color overrides).
+    #[serde(default)]
+    pub repository_appearances: Vec<RepositoryAppearancePreference>,
 }
 
 impl Default for RepositoryStore {
@@ -103,6 +143,7 @@ impl Default for RepositoryStore {
             remote_credentials: Vec::new(),
             identity_profiles: Vec::new(),
             remote_orders: Vec::new(),
+            repository_appearances: Vec::new(),
         }
     }
 }
@@ -129,15 +170,30 @@ impl RepositoryStore {
         };
         // Peek at the version first: v1 files migrate (`sidebar_open`
         // becomes the Repositories panel), v2 files gain empty v3
-        // fields, v3 loads directly. Anything newer (or unversioned)
-        // is rejected so the caller quarantines it instead of silently
-        // discarding a newer build's data.
+        // fields, v3 files gain empty v4 fields, v4 loads directly.
+        // Anything newer (or unversioned) is rejected so the caller
+        // quarantines it instead of silently discarding a newer
+        // build's data.
         let peek: serde_json::Value = serde_json::from_str(&contents)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         let version = peek.get("version").and_then(|v| v.as_u64());
         let mut store = match version {
             Some(v) if v == u64::from(STORE_VERSION) => serde_json::from_value::<Self>(peek)
                 .with_context(|| format!("failed to parse {}", path.display()))?,
+            Some(3) => {
+                let v3: RepositoryStoreV3 = serde_json::from_value(peek)
+                    .with_context(|| format!("failed to parse {}", path.display()))?;
+                Self {
+                    version: STORE_VERSION,
+                    right_panel: v3.right_panel,
+                    active: v3.active,
+                    repositories: v3.repositories,
+                    remote_credentials: v3.remote_credentials,
+                    identity_profiles: v3.identity_profiles,
+                    remote_orders: v3.remote_orders,
+                    repository_appearances: Vec::new(),
+                }
+            }
             Some(2) => {
                 let v2: RepositoryStoreV2 = serde_json::from_value(peek)
                     .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -149,6 +205,7 @@ impl RepositoryStore {
                     remote_credentials: v2.remote_credentials,
                     identity_profiles: Vec::new(),
                     remote_orders: Vec::new(),
+                    repository_appearances: Vec::new(),
                 }
             }
             Some(1) => {
@@ -166,6 +223,7 @@ impl RepositoryStore {
                     remote_credentials: Vec::new(),
                     identity_profiles: Vec::new(),
                     remote_orders: Vec::new(),
+                    repository_appearances: Vec::new(),
                 }
             }
             other => {
@@ -204,6 +262,32 @@ impl RepositoryStore {
                 .names
                 .retain(|name| !name.trim().is_empty() && seen_names.insert(name.clone()));
             !order.names.is_empty()
+        });
+        // Keep the first appearance per repository, normalizing the
+        // initials through the same validation the menu applies and
+        // dropping out-of-palette color indices; entries left with
+        // neither override are dropped.
+        let mut seen_appearance_repos = std::collections::HashSet::new();
+        deduped.repository_appearances.retain_mut(|appearance| {
+            if appearance.repo.trim().is_empty()
+                || !seen_appearance_repos.insert(appearance.repo.clone())
+            {
+                return false;
+            }
+            let validated_initials = match appearance.initials.as_deref() {
+                Some(text) => crate::app::state::validate_repository_initials(text)
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            appearance.initials = validated_initials;
+            if appearance
+                .color_index
+                .is_some_and(|index| index >= crate::theme::REPO_AVATAR_COLOR_COUNT)
+            {
+                appearance.color_index = None;
+            }
+            appearance.initials.is_some() || appearance.color_index.is_some()
         });
         Ok(Some(deduped))
     }
@@ -316,7 +400,9 @@ pub fn config_file_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RepositoryStore, config_file_path_from, quarantine};
+    use super::{
+        RepositoryAppearancePreference, RepositoryStore, config_file_path_from, quarantine,
+    };
     use std::ffi::OsString;
 
     fn sample_store() -> RepositoryStore {
@@ -331,6 +417,7 @@ mod tests {
             remote_credentials: Vec::new(),
             identity_profiles: Vec::new(),
             remote_orders: Vec::new(),
+            repository_appearances: Vec::new(),
         }
     }
 
@@ -512,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_store_migrates_to_v3_with_empty_profile_fields() {
+    fn v2_store_migrates_to_current_with_empty_profile_fields() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         let path = dir.path().join("repositories.json");
         std::fs::write(
@@ -525,8 +612,8 @@ mod tests {
         let loaded = RepositoryStore::load_from(&path)
             .expect("v2 load must migrate")
             .expect("file must exist");
-        assert_eq!(loaded.version, 3);
-        assert_eq!(loaded.right_panel_open(), super::RightPanel::Origin);
+        assert_eq!(loaded.version, super::STORE_VERSION);
+        assert_eq!(loaded.right_panel_open(), super::RightPanel::Remote);
         assert_eq!(loaded.active.as_deref(), Some("/a"));
         assert_eq!(loaded.remote_credentials.len(), 1);
         assert!(loaded.identity_profiles.is_empty());
@@ -560,6 +647,65 @@ mod tests {
         assert_eq!(
             loaded.remote_orders[0].names,
             vec!["upstream".to_string(), "origin".to_string()]
+        );
+        assert!(loaded.repository_appearances.is_empty());
+    }
+
+    #[test]
+    fn v3_store_migrates_with_empty_appearances() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let path = dir.path().join("repositories.json");
+        std::fs::write(
+            &path,
+            r#"{"version":3,"right_panel":"remote","active":"/a","repositories":["/a"]}"#,
+        )
+        .expect("write must work");
+        let loaded = RepositoryStore::load_from(&path)
+            .expect("v3 load must migrate")
+            .expect("file must exist");
+        assert_eq!(loaded.version, super::STORE_VERSION);
+        assert_eq!(loaded.right_panel_open(), super::RightPanel::Remote);
+        assert!(loaded.repository_appearances.is_empty());
+    }
+
+    #[test]
+    fn appearances_round_trip_and_clean_up() {
+        let dir = tempfile::tempdir().expect("test tempdir must be creatable");
+        let path = dir.path().join("repositories.json");
+        std::fs::write(
+            &path,
+            r#"{"version":4,"right_panel":"none","active":"/a","repositories":["/a","/b","/c"],
+               "repository_appearances":[
+                 {"repo":"/a","initials":"fc","color_index":2},
+                 {"repo":"/a","initials":"ZZ","color_index":null},
+                 {"repo":"/b","initials":"a1","color_index":1},
+                 {"repo":"/c","initials":"AB","color_index":99},
+                 {"repo":"/d","initials":null,"color_index":null},
+                 {"repo":"","initials":"XY","color_index":0}]}"#,
+        )
+        .expect("write must work");
+        let loaded = RepositoryStore::load_from(&path)
+            .expect("v4 load must work")
+            .expect("file must exist");
+        assert_eq!(
+            loaded.repository_appearances,
+            vec![
+                RepositoryAppearancePreference {
+                    repo: "/a".to_string(),
+                    initials: Some("FC".to_string()),
+                    color_index: Some(2),
+                },
+                RepositoryAppearancePreference {
+                    repo: "/b".to_string(),
+                    initials: None,
+                    color_index: Some(1),
+                },
+                RepositoryAppearancePreference {
+                    repo: "/c".to_string(),
+                    initials: Some("AB".to_string()),
+                    color_index: None,
+                },
+            ]
         );
     }
 }
