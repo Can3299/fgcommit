@@ -188,6 +188,16 @@ pub fn repo_avatar_color_at(index: usize) -> (Rgba, Rgba) {
     (rgb(r, g, b), background())
 }
 
+/// A random avatar palette index (time-seeded), used when a brand-new
+/// account has a typed name but no email to derive a stable avatar
+/// color from yet. Assigned once per draft, then kept stable.
+pub fn random_avatar_color_index() -> usize {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    (nanos % REPO_AVATAR_COLOR_COUNT as u128) as usize
+}
+
 /// (background, text) colors for a repository avatar box, chosen by a
 /// stable hash of the canonical path so a repository keeps its color
 /// across runs and list reordering.
@@ -324,6 +334,30 @@ pub fn danger_button_text(hovered: bool, pressed: bool, disabled: bool) -> Rgba 
 /// Danger button border color.
 pub fn danger_button_border() -> Rgba {
     rgba(0.88, 0.36, 0.38, 0.40)
+}
+
+/// Success (green confirm) button background for the given interaction
+/// state, built from the palette green used for added statuses.
+pub fn success_button_color(hovered: bool, pressed: bool, disabled: bool) -> Rgba {
+    if disabled {
+        disabled_surface()
+    } else if pressed {
+        rgb(0.34, 0.67, 0.45)
+    } else if hovered {
+        rgb(0.50, 0.88, 0.61)
+    } else {
+        rgb(0.42, 0.82, 0.55)
+    }
+}
+
+/// Text color on a success button: the dark canvas tone on the light
+/// green fill (the avatar palette pairing), muted while disabled.
+pub fn success_button_text(disabled: bool) -> Rgba {
+    if disabled {
+        rgb(0.48, 0.49, 0.53)
+    } else {
+        background()
+    }
 }
 
 /// Active (selected) tab background: the editor canvas tone, so the
@@ -489,7 +523,7 @@ pub const PROFILE_AVATAR_SIZE: f32 = 32.0;
 pub const REMOTE_DROPDOWN_TRIGGER_HEIGHT: f32 = 44.0;
 /// Width of the remote Settings modal popup.
 pub const REMOTE_SETTINGS_WIDTH: f32 = 460.0;
-/// Width of the profile settings modal popup.
+/// Width of the Manage Account modal popup.
 pub const PROFILE_SETTINGS_WIDTH: f32 = 420.0;
 /// Maximum height of a settings modal popup before its content scrolls.
 pub const SETTINGS_POPUP_MAX_HEIGHT: f32 = 560.0;

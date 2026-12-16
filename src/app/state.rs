@@ -946,8 +946,11 @@ pub struct RemoteState {
     pub remote_settings_open: bool,
     /// Whether the profile switcher dropdown (above the footer) is open.
     pub profile_dropdown_open: bool,
-    /// Whether the profile settings modal popup is open.
+    /// Whether the Manage Account modal popup is open.
     pub profile_settings_open: bool,
+    /// Whether the account dropdown inside the Manage Account popup
+    /// is open.
+    pub profile_account_dropdown_open: bool,
     /// Profile editor mode: true when the fields describe a brand-new
     /// preset rather than an edit of an existing/current identity.
     pub profile_draft_is_new: bool,
@@ -955,6 +958,22 @@ pub struct RemoteState {
     /// one; `None` when adding a preset or editing the current
     /// (not yet saved) repository identity.
     pub profile_draft_original: Option<IdentityProfile>,
+    /// Draft name mirrored from the profile name editor entity; the
+    /// entity stays the submit-time source, this mirror drives the
+    /// dirty state and the live avatar in the Manage Account popup.
+    pub profile_draft_name: String,
+    /// Draft email mirrored from the profile email editor entity.
+    pub profile_draft_email: String,
+    /// Snapshot the current draft was loaded from (a saved preset, the
+    /// unsaved current repository identity, or an empty profile for a
+    /// new account). `None` means no account is loaded, so the detail
+    /// section stays hidden until one is selected or added.
+    pub profile_draft_baseline: Option<IdentityProfile>,
+    /// Random avatar palette index assigned once when the user starts
+    /// typing a name for a brand-new account (before any email exists
+    /// to derive a stable avatar color from); `None` until then and
+    /// for drafts of existing accounts.
+    pub profile_draft_avatar_color_index: Option<usize>,
 }
 
 impl RemoteState {
@@ -1005,6 +1024,7 @@ impl RemoteState {
         self.remote_settings_open = false;
         self.profile_dropdown_open = false;
         self.profile_settings_open = false;
+        self.profile_account_dropdown_open = false;
     }
 
     /// Toggle the remote selector dropdown, closing the profile
@@ -1030,6 +1050,78 @@ impl RemoteState {
         self.remote_dropdown_open = false;
         self.profile_dropdown_open = false;
         self.remote_settings_open = true;
+    }
+
+    /// Start a Manage Account draft: record the loaded baseline, the
+    /// saved preset being edited (if any) and new-account mode, and
+    /// reset the mirrored draft text to the baseline. The account
+    /// dropdown closes whenever a draft is (re)loaded.
+    pub fn begin_profile_draft(
+        &mut self,
+        baseline: Option<IdentityProfile>,
+        original: Option<IdentityProfile>,
+        is_new: bool,
+    ) {
+        match &baseline {
+            Some(profile) => {
+                self.profile_draft_name = profile.name.clone();
+                self.profile_draft_email = profile.email.clone();
+            }
+            None => {
+                self.profile_draft_name.clear();
+                self.profile_draft_email.clear();
+            }
+        }
+        self.profile_draft_baseline = baseline;
+        self.profile_draft_original = original;
+        self.profile_draft_is_new = is_new;
+        self.profile_draft_avatar_color_index = None;
+        self.profile_account_dropdown_open = false;
+    }
+
+    /// Assign the random avatar color for a new-account draft the
+    /// first time its name becomes non-empty; later calls (and calls
+    /// for existing-account drafts) leave the draft untouched, so
+    /// the color stays stable while the user keeps typing.
+    pub fn note_profile_draft_name_typed(&mut self, color_index: usize) {
+        if self.profile_draft_is_new
+            && self.profile_draft_avatar_color_index.is_none()
+            && !self.profile_draft_name.trim().is_empty()
+        {
+            self.profile_draft_avatar_color_index = Some(color_index);
+        }
+    }
+
+    /// Whether the mirrored draft text differs from the loaded
+    /// baseline (compared trimmed, matching identity validation, so
+    /// whitespace-only edits stay clean). `false` when no account is
+    /// loaded, because the detail section is hidden then.
+    pub fn profile_draft_dirty(&self) -> bool {
+        let Some(baseline) = &self.profile_draft_baseline else {
+            return false;
+        };
+        self.profile_draft_name.trim() != baseline.name.trim()
+            || self.profile_draft_email.trim() != baseline.email.trim()
+    }
+
+    /// Reset the mirrored draft to the loaded baseline and return the
+    /// baseline name/email for the view layer to load into the editor
+    /// entities. A new-account draft discards back to blank fields.
+    pub fn discard_profile_draft(&mut self) -> (String, String) {
+        let (name, email) = match &self.profile_draft_baseline {
+            Some(profile) => (profile.name.clone(), profile.email.clone()),
+            None => (String::new(), String::new()),
+        };
+        self.profile_draft_name.clone_from(&name);
+        self.profile_draft_email.clone_from(&email);
+        self.profile_draft_avatar_color_index = None;
+        self.profile_account_dropdown_open = false;
+        (name, email)
+    }
+
+    /// Toggle the account dropdown inside the Manage Account popup.
+    pub fn toggle_profile_account_dropdown(&mut self) {
+        self.profile_account_dropdown_open = !self.profile_account_dropdown_open;
     }
 
     /// The saved preset matching the current repository identity, if
@@ -1729,6 +1821,12 @@ impl AppState {
             self.repo_context_menu = None;
             return;
         }
+        // The account dropdown inside the Manage Account popup is the
+        // topmost Remote layer: Escape closes it before the modal.
+        if self.remote.profile_account_dropdown_open {
+            self.remote.profile_account_dropdown_open = false;
+            return;
+        }
         // Remote popups close one layer at a time: a settings modal
         // first (discarding any remote form it hosts), then a dropdown.
         if self.remote.remote_settings_open || self.remote.profile_settings_open {
@@ -2304,6 +2402,141 @@ mod tests {
             email: Some("nobody@example.com".to_string()),
         };
         assert_eq!(RemoteState::matching_profile(&other, &profiles), None);
+    }
+
+    #[test]
+    fn profile_draft_dirty_tracks_edits_against_baseline() {
+        let jane = IdentityProfile {
+            name: "Jane Doe".to_string(),
+            email: "jane@example.com".to_string(),
+        };
+        let mut remote = RemoteState::default();
+        remote.begin_profile_draft(Some(jane.clone()), Some(jane), false);
+        assert!(!remote.profile_draft_dirty());
+
+        remote.profile_draft_name = "Janet Doe".to_string();
+        assert!(remote.profile_draft_dirty());
+        remote.profile_draft_name = "Jane Doe".to_string();
+        assert!(!remote.profile_draft_dirty());
+
+        // Whitespace-only differences are trimmed away, like validation.
+        remote.profile_draft_email = "  jane@example.com  ".to_string();
+        assert!(!remote.profile_draft_dirty());
+        remote.profile_draft_email = "other@example.com".to_string();
+        assert!(remote.profile_draft_dirty());
+    }
+
+    #[test]
+    fn profile_draft_discard_restores_baseline_and_closes_dropdown() {
+        let jane = IdentityProfile {
+            name: "Jane Doe".to_string(),
+            email: "jane@example.com".to_string(),
+        };
+        let mut remote = RemoteState::default();
+        remote.begin_profile_draft(Some(jane.clone()), Some(jane), false);
+        remote.profile_draft_name = "Changed".to_string();
+        remote.profile_draft_email = "changed@example.com".to_string();
+        remote.toggle_profile_account_dropdown();
+        assert!(remote.profile_account_dropdown_open);
+
+        let (name, email) = remote.discard_profile_draft();
+        assert_eq!(name, "Jane Doe");
+        assert_eq!(email, "jane@example.com");
+        assert!(!remote.profile_draft_dirty());
+        assert!(!remote.profile_account_dropdown_open);
+    }
+
+    #[test]
+    fn profile_draft_new_account_baseline_is_blank_and_stays_clean() {
+        let mut remote = RemoteState::default();
+        remote.begin_profile_draft(
+            Some(IdentityProfile {
+                name: String::new(),
+                email: String::new(),
+            }),
+            None,
+            true,
+        );
+        assert!(!remote.profile_draft_dirty());
+        remote.profile_draft_name = "New Person".to_string();
+        assert!(remote.profile_draft_dirty());
+        let (name, email) = remote.discard_profile_draft();
+        assert_eq!((name.as_str(), email.as_str()), ("", ""));
+        assert!(!remote.profile_draft_dirty());
+        assert!(remote.profile_draft_baseline.is_some());
+    }
+
+    #[test]
+    fn profile_draft_without_baseline_is_never_dirty() {
+        let mut remote = RemoteState::default();
+        remote.begin_profile_draft(None, None, false);
+        assert!(!remote.profile_draft_dirty());
+        remote.profile_draft_name = "Typed Anyway".to_string();
+        assert!(!remote.profile_draft_dirty());
+    }
+
+    #[test]
+    fn profile_draft_avatar_color_assigned_once_for_new_account_name() {
+        let mut remote = RemoteState::default();
+        remote.begin_profile_draft(
+            Some(IdentityProfile {
+                name: String::new(),
+                email: String::new(),
+            }),
+            None,
+            true,
+        );
+        // No name typed yet: nothing assigned.
+        remote.note_profile_draft_name_typed(3);
+        assert_eq!(remote.profile_draft_avatar_color_index, None);
+
+        remote.profile_draft_name = "New Person".to_string();
+        remote.note_profile_draft_name_typed(3);
+        assert_eq!(remote.profile_draft_avatar_color_index, Some(3));
+        // Later keystrokes keep the first color stable.
+        remote.profile_draft_name = "New Person Jr".to_string();
+        remote.note_profile_draft_name_typed(5);
+        assert_eq!(remote.profile_draft_avatar_color_index, Some(3));
+
+        // Discarding the new account clears the assigned color.
+        remote.discard_profile_draft();
+        assert_eq!(remote.profile_draft_avatar_color_index, None);
+
+        // Existing-account drafts never get a random color.
+        let jane = IdentityProfile {
+            name: "Jane Doe".to_string(),
+            email: "jane@example.com".to_string(),
+        };
+        remote.begin_profile_draft(Some(jane.clone()), Some(jane), false);
+        remote.profile_draft_name = "Janet Doe".to_string();
+        remote.note_profile_draft_name_typed(2);
+        assert_eq!(remote.profile_draft_avatar_color_index, None);
+    }
+
+    #[test]
+    fn profile_account_dropdown_toggles_and_close_popups_resets_it() {
+        let mut remote = RemoteState::default();
+        remote.toggle_profile_account_dropdown();
+        assert!(remote.profile_account_dropdown_open);
+        remote.toggle_profile_account_dropdown();
+        assert!(!remote.profile_account_dropdown_open);
+        remote.profile_account_dropdown_open = true;
+        remote.profile_settings_open = true;
+        remote.close_popups();
+        assert!(!remote.profile_account_dropdown_open);
+        assert!(!remote.profile_settings_open);
+    }
+
+    #[test]
+    fn escape_closes_account_dropdown_before_manage_account_modal() {
+        let mut state = AppState::new(PathBuf::from("/tmp"));
+        state.remote.profile_settings_open = true;
+        state.remote.profile_account_dropdown_open = true;
+        state.close_overlays_escape();
+        assert!(!state.remote.profile_account_dropdown_open);
+        assert!(state.remote.profile_settings_open);
+        state.close_overlays_escape();
+        assert!(!state.remote.profile_settings_open);
     }
 
     #[test]

@@ -582,6 +582,35 @@ impl AppView {
             view.state.remote.credential_ssh_key = text;
         })
         .detach();
+        // Manage Account draft fields mirror into the model on every
+        // edit so the Done/Save affordance and the live avatar update
+        // immediately; unchanged text (caret-only moves) skips the
+        // root re-render.
+        cx.observe(&remote_inputs.profile_name, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            if view.state.remote.profile_draft_name != text {
+                view.state.remote.profile_draft_name = text;
+                // First name keystroke of a brand-new account assigns
+                // its random avatar color (kept stable afterwards).
+                if view.state.remote.profile_draft_is_new
+                    && view.state.remote.profile_draft_avatar_color_index.is_none()
+                    && !view.state.remote.profile_draft_name.trim().is_empty()
+                {
+                    let color_index = theme::random_avatar_color_index();
+                    view.state.remote.note_profile_draft_name_typed(color_index);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&remote_inputs.profile_email, |view, emitter, cx| {
+            let text = emitter.read(cx).state().text().to_string();
+            if view.state.remote.profile_draft_email != text {
+                view.state.remote.profile_draft_email = text;
+                cx.notify();
+            }
+        })
+        .detach();
         let mut initial_state = AppState::new(repo_path);
         initial_state.repositories = repositories;
         initial_state.active_repository = active_repository;

@@ -76,6 +76,10 @@ pub enum GitError {
     NothingStaged,
     #[error("commit title is empty")]
     EmptyTitle,
+    #[error(
+        "no git identity configured: set your name and email address in the Remote sidebar, then try committing again"
+    )]
+    MissingIdentity,
     #[error("git operation failed: {0}")]
     Git(String),
 }

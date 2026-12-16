@@ -44,7 +44,7 @@ pub struct RemoteInputs {
     pub cred_username: Entity<TextFieldView>,
     pub cred_password: Entity<TextFieldView>,
     pub cred_ssh_key: Entity<TextFieldView>,
-    /// Git identity editor fields used by the profile settings popup.
+    /// Git identity editor fields used by the Manage Account popup.
     pub profile_name: Entity<TextFieldView>,
     pub profile_email: Entity<TextFieldView>,
 }
@@ -1015,6 +1015,29 @@ impl AppView {
 
     pub(crate) fn close_profile_settings(&mut self, cx: &mut Context<Self>) {
         self.state.remote.profile_settings_open = false;
+        self.state.remote.profile_account_dropdown_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_profile_account_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.state.remote.op_running.is_some() || self.state.busy {
+            return;
+        }
+        self.state.remote.toggle_profile_account_dropdown();
+        cx.notify();
+    }
+
+    /// Revert the Manage Account editor fields to the loaded baseline
+    /// (blank for a new account), returning the footer to Done-only.
+    pub(crate) fn discard_profile_changes(&mut self, cx: &mut Context<Self>) {
+        if self.state.remote.op_running.is_some() || self.state.busy {
+            return;
+        }
+        let (name, email) = self.state.remote.discard_profile_draft();
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_name, &name, cx);
+        self.remote_inputs
+            .set(&self.remote_inputs.profile_email, &email, cx);
         cx.notify();
     }
 
@@ -1141,21 +1164,36 @@ impl AppView {
     }
 
     /// Load the current repository identity into the profile editor
-    /// fields and set the draft to editing it.
+    /// fields and set the draft to editing it. A completely
+    /// unconfigured identity loads no baseline (no account selected,
+    /// detail section hidden) until the user picks or adds one.
     fn load_current_identity_into_editor(&mut self, cx: &mut Context<Self>) {
         let identity = &self.state.remote.identity;
         let name = identity.name.clone().unwrap_or_default();
         let email = identity.email.clone().unwrap_or_default();
+        let baseline = if name.trim().is_empty() && email.trim().is_empty() {
+            None
+        } else {
+            Some(IdentityProfile {
+                name: name.clone(),
+                email: email.clone(),
+            })
+        };
+        let has_baseline = baseline.is_some();
+        let original = self.matching_identity_profile();
+        self.state
+            .remote
+            .begin_profile_draft(baseline, original, false);
         self.remote_inputs
             .set(&self.remote_inputs.profile_name, &name, cx);
         self.remote_inputs
             .set(&self.remote_inputs.profile_email, &email, cx);
-        self.state.remote.profile_draft_is_new = false;
-        self.state.remote.profile_draft_original = self.matching_identity_profile();
-        self.pending_focus = Some(self.remote_inputs.profile_name.clone());
+        if has_baseline {
+            self.pending_focus = Some(self.remote_inputs.profile_name.clone());
+        }
     }
 
-    /// Open the profile settings popup editing the current identity.
+    /// Open the Manage Account popup editing the current identity.
     pub(crate) fn open_profile_settings_current(&mut self, cx: &mut Context<Self>) {
         if self.state.remote.op_running.is_some() || self.state.busy {
             return;
@@ -1166,15 +1204,21 @@ impl AppView {
         cx.notify();
     }
 
-    /// Open the profile settings popup with a blank new-account draft.
+    /// Open the Manage Account popup with a blank new-account draft.
     pub(crate) fn open_profile_settings_add(&mut self, cx: &mut Context<Self>) {
         if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
         self.state.remote.close_popups();
         self.state.remote.profile_settings_open = true;
-        self.state.remote.profile_draft_is_new = true;
-        self.state.remote.profile_draft_original = None;
+        self.state.remote.begin_profile_draft(
+            Some(IdentityProfile {
+                name: String::new(),
+                email: String::new(),
+            }),
+            None,
+            true,
+        );
         self.remote_inputs
             .set(&self.remote_inputs.profile_name, "", cx);
         self.remote_inputs
@@ -1183,7 +1227,10 @@ impl AppView {
         cx.notify();
     }
 
-    /// Load a saved preset into the profile editor fields for editing.
+    /// Load a saved preset into the profile editor fields for editing
+    /// (Manage Account dropdown selection). While the current draft
+    /// has unsaved edits the rows are disabled in the UI; this guard
+    /// keeps the invariant if the handler is reached anyway.
     pub(crate) fn edit_identity_profile(
         &mut self,
         profile: IdentityProfile,
@@ -1192,12 +1239,16 @@ impl AppView {
         if self.state.remote.op_running.is_some() || self.state.busy {
             return;
         }
+        if self.state.remote.profile_draft_dirty() {
+            return;
+        }
+        self.state
+            .remote
+            .begin_profile_draft(Some(profile.clone()), Some(profile.clone()), false);
         self.remote_inputs
             .set(&self.remote_inputs.profile_name, &profile.name, cx);
         self.remote_inputs
             .set(&self.remote_inputs.profile_email, &profile.email, cx);
-        self.state.remote.profile_draft_is_new = false;
-        self.state.remote.profile_draft_original = Some(profile);
         self.pending_focus = Some(self.remote_inputs.profile_name.clone());
         cx.notify();
     }
@@ -1241,6 +1292,7 @@ impl AppView {
                         }
                         view.state.remote.profile_dropdown_open = false;
                         view.state.remote.profile_settings_open = false;
+                        view.state.remote.profile_account_dropdown_open = false;
                         view.show_success(
                             format!(
                                 "Switched git identity to {} <{}> for this repository.",
@@ -1776,8 +1828,8 @@ impl AppView {
     }
 
     /// Profile footer pinned at the bottom of the Remote panel:
-    /// circular initials avatar, name + email, account switcher
-    /// chevron and the profile settings gear.
+    /// circular initials avatar, name + email and the account
+    /// switcher chevron.
     fn render_profile_footer(
         &self,
         _cx: &mut Context<Self>,
@@ -1806,16 +1858,6 @@ impl AppView {
             entity.clone(),
             |view, _w, cx| {
                 view.toggle_profile_dropdown(cx);
-                cx.stop_propagation();
-            },
-        );
-        let gear = icon_button(
-            "remote-profile-settings",
-            "icons/gear.svg",
-            busy,
-            entity.clone(),
-            |view, _w, cx| {
-                view.open_profile_settings_current(cx);
                 cx.stop_propagation();
             },
         );
@@ -1859,7 +1901,6 @@ impl AppView {
                     ),
             )
             .child(with_button_tooltip(chevron, "Switch account"))
-            .child(with_button_tooltip(gear, "Profile settings"))
             .into_any_element()
     }
 
@@ -2243,8 +2284,13 @@ impl AppView {
         })
     }
 
-    /// Profile settings modal: edit the current identity, add new
-    /// accounts, edit or delete saved presets.
+    /// Manage Account modal: account dropdown at the top, the loaded
+    /// account's editable detail section below it (avatar initials
+    /// left, name and email text boxes right), and a Done/Save footer
+    /// pinned bottom-right. Save (green, with Discard changes to its
+    /// left) appears only once the draft differs from its baseline;
+    /// while dirty, account switching is disabled until the user
+    /// saves or discards.
     pub(crate) fn render_profile_settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.state.remote.profile_settings_open {
             return div().into_any_element();
@@ -2252,37 +2298,97 @@ impl AppView {
         let entity = cx.entity();
         let remote = &self.state.remote;
         let busy = remote.op_running.is_some() || self.state.busy;
+        let dirty = remote.profile_draft_dirty();
+        let rows_disabled = busy || dirty;
         let current = remote.identity.as_profile();
+        let matching =
+            RemoteState::matching_profile(&remote.identity, &self.identity_profiles).cloned();
+        let draft_name = remote.profile_draft_name.clone();
+        let draft_email = remote.profile_draft_email.clone();
+        // Avatar colors for a draft email: stable email-derived color
+        // once an email exists, otherwise the random color assigned
+        // when a new account's name was first typed, else neutral.
+        let random_avatar = remote
+            .profile_draft_avatar_color_index
+            .map(theme::repo_avatar_color_at);
+        let avatar_colors_for = |email: &str| -> (gpui::Rgba, gpui::Rgba) {
+            if !email.trim().is_empty() {
+                theme::identity_avatar_colors(email)
+            } else if remote.profile_draft_is_new {
+                random_avatar.unwrap_or((theme::disabled_surface(), theme::text_muted()))
+            } else {
+                (theme::disabled_surface(), theme::text_muted())
+            }
+        };
 
-        let mut saved_rows = div().flex().flex_col().gap_1();
-        if self.identity_profiles.is_empty() {
-            saved_rows = saved_rows.child(
-                div()
-                    .text_size(px(theme::TEXT_SIZE_BODY))
-                    .text_color(theme::text_muted())
-                    .child(
-                        "No saved accounts yet. Save the current identity or add a new account.",
-                    ),
-            );
-        }
-        for (index, profile) in self.identity_profiles.iter().enumerate() {
-            let is_current = current.as_ref() == Some(profile);
-            let initials = identity_initials(Some(&profile.name), Some(&profile.email));
-            let (avatar_bg, avatar_fg) = theme::identity_avatar_colors(&profile.email);
-            let edit_profile = profile.clone();
-            let delete_profile = profile.clone();
-            let row = div()
+        // Account dropdown trigger, mirroring the remote selector in
+        // the panel header: avatar, name + email, chevron.
+        let (trigger_name, trigger_subtitle, trigger_initials, trigger_email) =
+            if remote.profile_draft_is_new {
+                (
+                    "Add account".to_string(),
+                    "Not saved yet".to_string(),
+                    identity_initials(Some(&draft_name), Some(&draft_email)),
+                    draft_email.clone(),
+                )
+            } else if let Some(profile) = &remote.profile_draft_original {
+                (
+                    profile.name.clone(),
+                    profile.email.clone(),
+                    identity_initials(Some(&profile.name), Some(&profile.email)),
+                    profile.email.clone(),
+                )
+            } else if let Some(baseline) = &remote.profile_draft_baseline {
+                let name = if baseline.name.trim().is_empty() {
+                    "Current repository".to_string()
+                } else {
+                    baseline.name.clone()
+                };
+                let subtitle = if baseline.email.trim().is_empty() {
+                    "Current repository".to_string()
+                } else {
+                    baseline.email.clone()
+                };
+                (
+                    name,
+                    subtitle,
+                    identity_initials(Some(&baseline.name), Some(&baseline.email)),
+                    baseline.email.clone(),
+                )
+            } else {
+                (
+                    "No account selected".to_string(),
+                    "Select or add an account".to_string(),
+                    "?".to_string(),
+                    String::new(),
+                )
+            };
+        let (trigger_bg, trigger_fg) = avatar_colors_for(&trigger_email);
+        let dropdown_open = remote.profile_account_dropdown_open;
+        let trigger = finish_button(
+            div()
+                .id("remote-profile-account-trigger")
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .w_full()
-                .p_2()
-                .rounded(px(theme::RADIUS_ROW))
-                .bg(theme::row_background())
+                .h(px(theme::REMOTE_DROPDOWN_TRIGGER_HEIGHT))
+                .px_2()
+                .rounded(px(theme::RADIUS_BUTTON))
+                .bg(theme::soft_button_color(false, false, busy))
                 .border_1()
-                .border_color(theme::row_border())
-                .child(identity_avatar(&initials, avatar_bg, avatar_fg, 28.))
+                .border_color(if dropdown_open {
+                    theme::accent()
+                } else {
+                    theme::border_color()
+                })
+                .child(identity_avatar(
+                    &trigger_initials,
+                    trigger_bg,
+                    trigger_fg,
+                    28.,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -2291,27 +2397,12 @@ impl AppView {
                         .flex_col()
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(theme::TEXT_SIZE_BODY))
-                                        .text_color(theme::text_primary())
-                                        .child(profile.name.clone()),
-                                )
-                                .when(is_current, |this| {
-                                    this.child(
-                                        svg()
-                                            .path("icons/check.svg")
-                                            .size(px(14.))
-                                            .text_color(theme::accent()),
-                                    )
-                                }),
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(theme::TEXT_SIZE_BODY))
+                                .text_color(theme::text_primary())
+                                .child(trigger_name),
                         )
                         .child(
                             div()
@@ -2320,28 +2411,209 @@ impl AppView {
                                 .text_ellipsis()
                                 .text_size(px(theme::TEXT_SIZE_BUTTON))
                                 .text_color(theme::text_muted())
-                                .child(profile.email.clone()),
+                                .child(trigger_subtitle),
                         ),
                 )
-                .child(compact_button(
-                    ("remote-profile-edit", index),
-                    "Edit".to_string(),
-                    busy,
-                    false,
-                    entity.clone(),
-                    move |view, _w, cx| view.edit_identity_profile(edit_profile.clone(), cx),
-                ))
-                .child(compact_button(
-                    ("remote-profile-delete", index),
-                    "Delete".to_string(),
-                    busy,
-                    true,
-                    entity.clone(),
-                    move |view, window, cx| {
-                        view.delete_identity_profile(delete_profile.clone(), window, cx)
+                .child(
+                    svg()
+                        .path("icons/chevron-down.svg")
+                        .size(px(theme::HEADER_BUTTON_ICON_SIZE))
+                        .text_color(theme::text_muted()),
+                ),
+            busy,
+            theme::soft_button_color(true, false, busy),
+            theme::soft_button_color(false, true, busy),
+            entity_handler(entity.clone(), |view, _ev, _w, cx| {
+                view.toggle_profile_account_dropdown(cx);
+                cx.stop_propagation();
+            }),
+        );
+
+        // Account dropdown list, expanded in flow below the trigger
+        // (the modal body scrolls, so an absolute popover would be
+        // clipped and painted under the detail section). Checkmark
+        // marks the loaded baseline account; switching is disabled
+        // while the draft has unsaved edits.
+        let account_dropdown = if dropdown_open {
+            let mut card = popover_card().w_full();
+            if let Some(current_profile) = &current
+                && matching.is_none()
+            {
+                let checked = remote.profile_draft_baseline.as_ref() == Some(current_profile)
+                    && remote.profile_draft_original.is_none()
+                    && !remote.profile_draft_is_new;
+                let row = profile_dropdown_row(
+                    "remote-profile-account-current",
+                    current_profile,
+                    checked,
+                    "Current repository",
+                    rows_disabled,
+                    &entity,
+                    |view, _w, cx| {
+                        if !view.state.remote.profile_draft_dirty() {
+                            view.load_current_identity_into_editor(cx);
+                        }
+                        cx.stop_propagation();
                     },
+                );
+                card = card.child(row);
+            }
+            if self.identity_profiles.is_empty() && current.is_none() {
+                card = card.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(theme::TEXT_SIZE_BODY))
+                        .text_color(theme::text_muted())
+                        .child("No saved accounts yet."),
+                );
+            }
+            for (index, profile) in self.identity_profiles.iter().enumerate() {
+                let checked = remote.profile_draft_original.as_ref() == Some(profile);
+                let subtitle = if current.as_ref() == Some(profile) {
+                    "Current repository"
+                } else {
+                    ""
+                };
+                let click_profile = profile.clone();
+                let row = profile_dropdown_row(
+                    ("remote-profile-account-item", index),
+                    profile,
+                    checked,
+                    subtitle,
+                    rows_disabled,
+                    &entity,
+                    move |view, _w, cx| view.edit_identity_profile(click_profile.clone(), cx),
+                );
+                card = card.child(row);
+            }
+            card.child(div().h(px(1.)).w_full().bg(theme::menu_divider()))
+                .child(popover_action_row(
+                    "remote-profile-account-add",
+                    "Add account…",
+                    rows_disabled,
+                    &entity,
+                    |view, _w, cx| {
+                        if !view.state.remote.profile_draft_dirty() {
+                            view.open_profile_settings_add(cx);
+                        }
+                        cx.stop_propagation();
+                    },
+                ))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        // Editable detail section for the loaded account, modeled on
+        // the panel footer: initials avatar left, name and email in
+        // text boxes right. Hidden until an account is selected or a
+        // new one is being added (no baseline loaded).
+        let detail = if remote.profile_draft_baseline.is_some() {
+            let initials = identity_initials(Some(&draft_name), Some(&draft_email));
+            let (avatar_bg, avatar_fg) = avatar_colors_for(&draft_email);
+            let mut section = div().flex().flex_col().gap_1().w_full().child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .p_2()
+                    .rounded(px(theme::RADIUS_ROW))
+                    .bg(theme::row_background())
+                    .border_1()
+                    .border_color(theme::row_border())
+                    .child(identity_avatar(
+                        &initials,
+                        avatar_bg,
+                        avatar_fg,
+                        theme::PROFILE_AVATAR_SIZE,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.remote_inputs.profile_name.clone())
+                            .child(self.remote_inputs.profile_email.clone()),
+                    ),
+            );
+            if !remote.profile_draft_is_new
+                && let Some(original) = &remote.profile_draft_original
+            {
+                let delete_profile = original.clone();
+                section = section.child(div().flex().flex_row().justify_end().w_full().child(
+                    compact_button(
+                        "remote-profile-delete-account",
+                        "Delete account".to_string(),
+                        rows_disabled,
+                        true,
+                        entity.clone(),
+                        move |view, window, cx| {
+                            view.delete_identity_profile(delete_profile.clone(), window, cx)
+                        },
+                    ),
                 ));
-            saved_rows = saved_rows.child(row);
+            }
+            section.into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        // With no account selected (nothing loaded), offer starting a
+        // new account at the bottom of the body instead of leaving an
+        // empty detail area; the dropdown above still selects among
+        // saved accounts.
+        let add_account_button =
+            if remote.profile_draft_baseline.is_none() && !remote.profile_draft_is_new {
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .child(compact_button(
+                        "remote-profile-add-first",
+                        "Add account".to_string(),
+                        busy,
+                        false,
+                        entity.clone(),
+                        |view, _w, cx| view.open_profile_settings_add(cx),
+                    ))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+
+        // Footer pinned bottom-right: Done only while clean; green
+        // Save with Discard changes to its left once dirty.
+        let mut footer = div().flex().flex_row().gap_1().w_full().justify_end();
+        if dirty {
+            footer = footer.child(compact_button(
+                "remote-profile-discard",
+                "Discard changes".to_string(),
+                busy,
+                false,
+                entity.clone(),
+                |view, _w, cx| view.discard_profile_changes(cx),
+            ));
+            footer = footer.child(success_button(
+                "remote-profile-save",
+                "Save".to_string(),
+                busy,
+                entity.clone(),
+                |view, _w, cx| view.save_identity_from_editor(cx),
+            ));
+        } else {
+            footer = footer.child(compact_button(
+                "remote-profile-done",
+                "Done".to_string(),
+                busy,
+                false,
+                entity.clone(),
+                |view, _w, cx| view.close_profile_settings(cx),
+            ));
         }
 
         let body = div()
@@ -2353,6 +2625,8 @@ impl AppView {
             .min_h_0()
             .overflow_scroll()
             .track_scroll(&self.profile_settings_scroll)
+            .child(trigger)
+            .child(account_dropdown)
             .child(
                 div()
                     .text_size(px(theme::TEXT_SIZE_BUTTON))
@@ -2361,57 +2635,21 @@ impl AppView {
                         "Accounts are saved only in FGCommit. Switching applies the name and email to this repository.",
                     ),
             )
-            .child(form_field("Name", self.remote_inputs.profile_name.clone()))
-            .child(form_field("Email", self.remote_inputs.profile_email.clone()))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .child(compact_button(
-                        "remote-profile-save",
-                        "Save and use".to_string(),
-                        busy,
-                        false,
-                        entity.clone(),
-                        |view, _w, cx| view.save_identity_from_editor(cx),
-                    ))
-                    .child(compact_button(
-                        "remote-profile-add-new",
-                        "Add account".to_string(),
-                        busy,
-                        false,
-                        entity.clone(),
-                        |view, _w, cx| view.open_profile_settings_add(cx),
-                    )),
-            )
-            .child(section_label("SAVED ACCOUNTS"))
-            .child(saved_rows);
+            .child(detail)
+            .child(add_account_button);
         let card = popup_card(theme::PROFILE_SETTINGS_WIDTH)
             .max_h(px(theme::SETTINGS_POPUP_MAX_HEIGHT))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(theme::TEXT_SIZE_TITLE))
-                            .text_color(theme::text_primary())
-                            .child("Profile settings"),
-                    )
-                    .child(compact_button(
-                        "remote-profile-close",
-                        "Close".to_string(),
-                        false,
-                        false,
-                        entity.clone(),
-                        |view, _w, cx| view.close_profile_settings(cx),
-                    )),
+                div().flex().flex_row().items_center().gap_2().child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::TEXT_SIZE_TITLE))
+                        .text_color(theme::text_primary())
+                        .child("Manage Account"),
+                ),
             )
-            .child(body);
+            .child(body)
+            .child(footer);
         modal_overlay(entity, card.into_any_element(), |view, cx| {
             view.close_profile_settings(cx);
         })
@@ -2471,6 +2709,10 @@ fn popup_card(width: f32) -> gpui::Div {
 
 /// Full-window modal shell: invisible backdrop that dismisses on
 /// click, with the card centered above it (stash editor pattern).
+/// The card wrapper occludes the mouse so clicks inside the card
+/// (dropdown triggers, text fields) never fall through the hit
+/// test to the backdrop behind it; clicks outside the card still
+/// reach the backdrop and dismiss.
 fn modal_overlay(
     entity: Entity<AppView>,
     card: AnyElement,
@@ -2493,7 +2735,7 @@ fn modal_overlay(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(card),
+                .child(div().occlude().child(card)),
         )
         .into_any_element()
 }
@@ -2551,6 +2793,41 @@ where
         disabled,
         hover_bg,
         pressed_bg,
+        entity_handler(entity, move |view, _ev, window, cx| {
+            on_click(view, window, cx)
+        }),
+    )
+}
+
+/// Green confirm button for the Remote popups (Manage Account Save).
+fn success_button<H>(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    disabled: bool,
+    entity: Entity<AppView>,
+    on_click: H,
+) -> gpui::Stateful<gpui::Div>
+where
+    H: Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+{
+    let button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px_2()
+        .py_1()
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(theme::success_button_color(false, false, disabled))
+        .border_1()
+        .border_color(theme::border_color())
+        .text_color(theme::success_button_text(disabled))
+        .text_size(px(theme::TEXT_SIZE_BUTTON))
+        .child(label);
+    finish_button(
+        button,
+        disabled,
+        theme::success_button_color(true, false, disabled),
+        theme::success_button_color(false, true, disabled),
         entity_handler(entity, move |view, _ev, window, cx| {
             on_click(view, window, cx)
         }),

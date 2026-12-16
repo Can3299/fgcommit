@@ -51,24 +51,36 @@ impl CommitOptions {
 /// Create a commit from the current index.
 ///
 /// Returns the new commit id as a short string. Fails when the title is
-/// empty or when nothing is staged.
+/// empty, when nothing is staged, or when no git identity
+/// (`user.name` / `user.email`) is configured.
 pub fn create_commit(repo_path: &Path, title: &str, body: &str) -> Result<String> {
     create_commit_with_options(repo_path, &CommitOptions::new(title, body))
 }
 
 fn resolve_commit_signature(repo: &Repository) -> Result<git2::Signature<'_>> {
+    // No fallback identity: committing under an invented author would
+    // silently pollute history. Fail instead, and let the UI surface
+    // `GitError::MissingIdentity`, which points the user at the Remote
+    // sidebar where the name and email address can be set. Blank values
+    // count as missing (this also lets a local blank override a global
+    // identity, mirroring how `repo.signature()` resolves config).
+    let has_name =
+        crate::git::config_string(repo, "user.name").is_some_and(|value| !value.trim().is_empty());
+    let has_email =
+        crate::git::config_string(repo, "user.email").is_some_and(|value| !value.trim().is_empty());
+    if !has_name || !has_email {
+        return Err(crate::git::GitError::MissingIdentity.into());
+    }
     match repo.signature() {
-        Ok(signature) => Ok(signature),
-        Err(err) => {
-            // No configured identity: fall back to a clearly marked local
-            // identity instead of failing, but say so in the log so the
-            // commit author never comes as a surprise in history.
-            log::warn!(
-                "no git identity configured ({err}); committing as FGCommit User <fgcommit@localhost>"
-            );
-            git2::Signature::now("FGCommit User", "fgcommit@localhost")
-                .context("failed to build commit signature")
+        Ok(signature)
+            if signature.name().is_ok_and(|name| !name.trim().is_empty())
+                && signature
+                    .email()
+                    .is_ok_and(|email| !email.trim().is_empty()) =>
+        {
+            Ok(signature)
         }
+        _ => Err(crate::git::GitError::MissingIdentity.into()),
     }
 }
 
@@ -737,6 +749,37 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&signature).contains("BEGIN PGP SIGNATURE"),
             "commit must carry a PGP gpgsig header"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_without_identity_fails_and_creates_no_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = git2::Repository::init(dir.path())?;
+        // Blank the local identity explicitly so a global/system identity
+        // on the host running the tests cannot leak in and mask the
+        // missing-identity path.
+        let mut cfg = repo.config()?;
+        cfg.set_str("user.name", "")?;
+        cfg.set_str("user.email", "")?;
+        drop(cfg);
+        drop(repo);
+
+        write_and_stage(dir.path(), "a.txt", "one\n");
+        let err = crate::git::create_commit(dir.path(), "title", "")
+            .expect_err("commit without a git identity must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("name and email") && message.contains("Remote sidebar"),
+            "error must point at the Remote sidebar: {message}"
+        );
+
+        // No commit may be created under a fallback identity.
+        let repo = git2::Repository::open(dir.path())?;
+        assert!(
+            repo.head().ok().and_then(|head| head.target()).is_none(),
+            "HEAD must stay unborn after a refused commit"
         );
         Ok(())
     }
