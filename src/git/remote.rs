@@ -12,14 +12,19 @@
 //! interactive password/token is collected by the UI, passed in as a
 //! [`SessionCredential`], and only ever lives in memory for the
 //! session. libgit2 callbacks run on the background thread and can
-//! never prompt. TLS certificates are never auto-accepted: no
-//! `certificate_check` callback is installed, so libgit2's built-in
-//! verification decides and failures abort the operation.
+//! never prompt. TLS verification follows the user's Git configuration:
+//! `http.sslVerify` (and URL-scoped `http.<url>.sslVerify`) can disable
+//! X.509 verification for the configured remote host. In every other
+//! case the `certificate_check` callback passes through to libgit2's
+//! built-in verification, so invalid certificates still abort the
+//! operation. SSH host-key verification is never bypassed by HTTP
+//! settings.
 
 use anyhow::{Context, Result};
 use git2::build::CheckoutBuilder;
 use git2::{
-    BranchType, Cred, CredentialType, FetchOptions, PushOptions, RemoteCallbacks, Repository, Sort,
+    BranchType, CertificateCheckStatus, Cred, CredentialType, FetchOptions, PushOptions,
+    RemoteCallbacks, Repository, Sort,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -984,18 +989,211 @@ fn resolve_username(
         .or_else(|| pref.and_then(|p| p.username.clone()))
 }
 
+/// Parse a Git boolean config value. A key without a value means true;
+/// `None` is returned for unrecognized text so callers can keep the safe
+/// default instead of guessing.
+fn parse_config_bool(value: Option<&str>) -> Option<bool> {
+    let Some(value) = value else {
+        return Some(true);
+    };
+    let trimmed = value.trim();
+    if let Ok(number) = trimmed.parse::<i64>() {
+        return Some(number != 0);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "false" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+/// Extract the URL pattern from a normalized URL-scoped
+/// `http.<url>.sslVerify` config key, if the key has that shape.
+fn scoped_ssl_verify_url(key: &str) -> Option<&str> {
+    let (section, rest) = key.split_once('.')?;
+    if !section.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let (pattern, variable) = rest.rsplit_once('.')?;
+    if !variable.eq_ignore_ascii_case("sslverify") || pattern.is_empty() {
+        return None;
+    }
+    Some(pattern)
+}
+
+/// Parsed HTTP(S) URL components used for Git-style URL matching.
+struct ParsedHttpUrl<'a> {
+    scheme: String,
+    user: Option<&'a str>,
+    host: String,
+    port: u16,
+    path: &'a str,
+}
+
+fn default_http_port(scheme: &str) -> u16 {
+    if scheme == "https" {
+        443
+    } else {
+        80
+    }
+}
+
+fn parse_http_url(url: &str) -> Option<ParsedHttpUrl<'_>> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    let path = if path.is_empty() { "/" } else { path };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    let user = userinfo
+        .and_then(|info| info.split(':').next())
+        .filter(|user| !user.is_empty());
+    let (host, port_text) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let host = &after_bracket[..end];
+        let remainder = &after_bracket[end + 1..];
+        let port = remainder.strip_prefix(':');
+        (host, port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port_text {
+        Some(port) if !port.is_empty() => port.parse::<u16>().ok()?,
+        _ => default_http_port(&scheme),
+    };
+    Some(ParsedHttpUrl {
+        scheme,
+        user,
+        host: host.to_ascii_lowercase(),
+        port,
+        path,
+    })
+}
+
+/// Git-style URL match specificity: `Some(path_len)` when `pattern`
+/// matches `url`, `None` otherwise. Scheme, user, host and effective
+/// port must match; the path is a prefix on a path-component boundary.
+fn url_match_specificity(pattern: &str, url: &str) -> Option<usize> {
+    let pattern = parse_http_url(pattern)?;
+    let target = parse_http_url(url)?;
+    if pattern.scheme != target.scheme
+        || pattern.user != target.user
+        || pattern.host != target.host
+        || pattern.port != target.port
+    {
+        return None;
+    }
+    let prefix = pattern.path.trim_end_matches('/');
+    let target_path = target.path.trim_end_matches('/');
+    let path_matches = prefix.is_empty()
+        || target_path == prefix
+        || target_path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !path_matches {
+        return None;
+    }
+    Some(pattern.path.len())
+}
+
+/// Whether TLS certificate verification is enabled for `url` according
+/// to the effective Git config. The plain `http.sslVerify` value is used
+/// unless a URL-scoped `http.<url>.sslVerify` matches, in which case the
+/// longest matching URL path wins. Absent or invalid values keep
+/// verification enabled.
+fn ssl_verify_enabled(config: &git2::Config, url: &str) -> bool {
+    let mut best: Option<(usize, bool)> = None;
+    if let Ok(mut entries) = config.entries(None) {
+        while let Some(entry) = entries.next() {
+            let Ok(entry) = entry else { continue };
+            let Ok(name) = entry.name() else { continue };
+            let Some(pattern) = scoped_ssl_verify_url(name) else {
+                continue;
+            };
+            let Some(specificity) = url_match_specificity(pattern, url) else {
+                continue;
+            };
+            let value = if entry.has_value() {
+                match entry.value() {
+                    Ok(value) => Some(value),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
+            let verify = parse_config_bool(value).unwrap_or(true);
+            if best.is_none_or(|(best_len, _)| specificity > best_len) {
+                best = Some((specificity, verify));
+            }
+        }
+    }
+    if let Some((_, verify)) = best {
+        return verify;
+    }
+    config.get_bool("http.sslVerify").unwrap_or(true)
+}
+
+/// Host whose invalid X.509 certificate may be accepted for `url` because
+/// the user disabled `http.sslVerify` for it. `None` leaves verification
+/// to libgit2.
+fn tls_bypass_host(config: &git2::Config, url: &str) -> Option<String> {
+    if !url.trim().to_ascii_lowercase().starts_with("https://")
+        || ssl_verify_enabled(config, url)
+    {
+        return None;
+    }
+    parse_remote_host_user(url)
+        .0
+        .map(|host| host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+}
+
+/// Resolve the TLS bypass host for a remote URL from the repository's
+/// effective Git config.
+fn tls_bypass_host_for_remote(repo: &Repository, url: &str) -> Option<String> {
+    let config = repo.config().ok()?;
+    tls_bypass_host(&config, url)
+}
+
 /// Build libgit2 remote callbacks implementing the credential
 /// resolution order. Runs on the background thread; it only ever
 /// reads the pre-collected session credentials, plus `credential.helper`
-/// via libgit2. No certificate_check callback is installed, so TLS
-/// verification failures are never auto-accepted.
+/// via libgit2. `tls_bypass_host` is `Some(host)` only when the user's
+/// Git config explicitly disabled `http.sslVerify` for that HTTPS host;
+/// the callback then accepts X.509 certificates for that host and passes
+/// everything else through to libgit2's built-in verification.
 fn build_callbacks(
     repo_path: PathBuf,
     session: Option<SessionCredential>,
     pref: Option<RemoteCredentialPreference>,
     auth_flag: Arc<AtomicBool>,
+    tls_bypass_host: Option<String>,
 ) -> RemoteCallbacks<'static> {
     let mut callbacks = RemoteCallbacks::new();
+    callbacks.certificate_check(move |cert, hostname| {
+        if let Some(expected) = tls_bypass_host.as_deref()
+            && cert.as_x509().is_some()
+            && hostname.eq_ignore_ascii_case(expected)
+        {
+            return Ok(CertificateCheckStatus::CertificateOk);
+        }
+        Ok(CertificateCheckStatus::CertificatePassthrough)
+    });
     callbacks.credentials(move |url, username_from_url, allowed| {
         let session = session.clone().unwrap_or(SessionCredential {
             username: None,
@@ -1108,12 +1306,17 @@ pub fn fetch_remote(
     let mut remote = repo
         .find_remote(remote_name)
         .with_context(|| format!("remote \"{remote_name}\" not found"))?;
+    let fetch_url = remote.url().ok().map(str::to_string);
+    let bypass_host = fetch_url
+        .as_deref()
+        .and_then(|url| tls_bypass_host_for_remote(&repo, url));
     let auth_flag = Arc::new(AtomicBool::new(false));
     let callbacks = build_callbacks(
         repo_path.to_path_buf(),
         session,
         pref,
         Arc::clone(&auth_flag),
+        bypass_host,
     );
     let mut options = FetchOptions::new();
     options.remote_callbacks(callbacks);
@@ -1381,12 +1584,17 @@ fn remote_tip(
     repo_path: &Path,
 ) -> Option<String> {
     if let Ok(mut remote) = repo.find_remote(remote_name) {
+        let fetch_url = remote.url().ok().map(str::to_string);
+        let bypass_host = fetch_url
+            .as_deref()
+            .and_then(|url| tls_bypass_host_for_remote(repo, url));
         let auth_flag = Arc::new(AtomicBool::new(false));
         let callbacks = build_callbacks(
             repo_path.to_path_buf(),
             session.cloned(),
             pref.cloned(),
             auth_flag,
+            bypass_host,
         );
         if let Ok(mut connection) =
             remote.connect_auth(git2::Direction::Fetch, Some(callbacks), None)
@@ -1506,6 +1714,15 @@ pub fn push_remote(
     let mut remote = repo
         .find_remote(remote_name)
         .with_context(|| format!("remote \"{remote_name}\" not found"))?;
+    let push_url = remote
+        .pushurl()
+        .ok()
+        .flatten()
+        .map(str::to_string)
+        .or_else(|| remote.url().ok().map(str::to_string));
+    let bypass_host = push_url
+        .as_deref()
+        .and_then(|url| tls_bypass_host_for_remote(&repo, url));
     let auth_flag = Arc::new(AtomicBool::new(false));
     let rejected: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let rejected_flag = Arc::clone(&rejected);
@@ -1514,6 +1731,7 @@ pub fn push_remote(
         session.clone(),
         pref.clone(),
         Arc::clone(&auth_flag),
+        bypass_host,
     );
     callbacks.push_update_reference(move |refname, status| {
         if let Some(reason) = status
@@ -1583,7 +1801,9 @@ mod tests {
     use super::{
         BranchUpstream, CredentialKind, RemoteInfo, credential_attempt_order, default_remote_name,
         effective_remote_name, effective_remote_name_with_upstream, is_ssh_url,
-        parse_remote_host_user, redact_text, redact_url, verify_force_push_guard,
+        parse_config_bool, parse_remote_host_user, redact_text, redact_url,
+        scoped_ssl_verify_url, ssl_verify_enabled, tls_bypass_host, url_match_specificity,
+        verify_force_push_guard,
     };
     use std::path::Path;
 
@@ -1749,5 +1969,145 @@ mod tests {
             (Some("github.com".to_string()), Some("git".to_string()))
         );
         assert_eq!(parse_remote_host_user("/srv/repo.git"), (None, None));
+    }
+
+    fn config_with(entries: &[(&str, &str)]) -> (tempfile::TempDir, git2::Config) {
+        let dir = tempfile::tempdir().expect("tempdir must be creatable");
+        let path = dir.path().join("config");
+        std::fs::write(&path, "").expect("config file must write");
+        let config = git2::Config::open(&path).expect("config must open");
+        for (key, value) in entries {
+            config.set_str(key, value).expect("config key must set");
+        }
+        (dir, config)
+    }
+
+    #[test]
+    fn scoped_ssl_verify_key_extracts_url_pattern() {
+        assert_eq!(
+            scoped_ssl_verify_url("http.https://example.com/.sslverify"),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            scoped_ssl_verify_url("http.https://user:token@example.com:8443/a/b.sslverify"),
+            Some("https://user:token@example.com:8443/a/b")
+        );
+        assert_eq!(scoped_ssl_verify_url("http.sslverify"), None);
+        assert_eq!(scoped_ssl_verify_url("https.sslverify"), None);
+    }
+
+    #[test]
+    fn url_matching_requires_scheme_host_port_user_and_path_boundary() {
+        assert_eq!(
+            url_match_specificity("https://example.com/", "https://example.com/org/repo.git"),
+            Some(1)
+        );
+        assert_eq!(
+            url_match_specificity(
+                "https://EXAMPLE.com:443/org/",
+                "https://example.com/org/repo.git"
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            url_match_specificity("https://example.com:8443/", "https://example.com/org/repo.git"),
+            None
+        );
+        assert_eq!(
+            url_match_specificity("http://example.com/", "https://example.com/org/repo.git"),
+            None
+        );
+        assert_eq!(
+            url_match_specificity("https://example.com/org", "https://example.com/org2/repo.git"),
+            None
+        );
+        assert_eq!(
+            url_match_specificity("https://example.com/org", "https://example.com/org/repo.git"),
+            Some(4)
+        );
+        assert_eq!(
+            url_match_specificity("https://user@example.com/", "https://example.com/repo.git"),
+            None
+        );
+    }
+
+    #[test]
+    fn config_bool_parsing_matches_git_values() {
+        assert_eq!(parse_config_bool(None), Some(true));
+        assert_eq!(parse_config_bool(Some("false")), Some(false));
+        assert_eq!(parse_config_bool(Some("no")), Some(false));
+        assert_eq!(parse_config_bool(Some("off")), Some(false));
+        assert_eq!(parse_config_bool(Some("0")), Some(false));
+        assert_eq!(parse_config_bool(Some("true")), Some(true));
+        assert_eq!(parse_config_bool(Some("YES")), Some(true));
+        assert_eq!(parse_config_bool(Some("-1")), Some(true));
+        assert_eq!(parse_config_bool(Some("maybe")), None);
+    }
+
+    #[test]
+    fn ssl_verify_reads_plain_and_url_scoped_config() {
+        let url = "https://example.com/org/repo.git";
+        let (_dir, config) = config_with(&[]);
+        assert!(ssl_verify_enabled(&config, url));
+
+        let (_dir, config) = config_with(&[("http.sslVerify", "false")]);
+        assert!(!ssl_verify_enabled(&config, url));
+
+        let (_dir, config) = config_with(&[
+            ("http.sslVerify", "true"),
+            ("http.https://example.com/.sslVerify", "false"),
+        ]);
+        assert!(!ssl_verify_enabled(&config, url));
+
+        // A URL-scoped true overrides a broad false.
+        let (_dir, config) = config_with(&[
+            ("http.sslVerify", "false"),
+            ("http.https://example.com/org/.sslVerify", "true"),
+        ]);
+        assert!(ssl_verify_enabled(&config, url));
+
+        // Longest matching path wins.
+        let (_dir, config) = config_with(&[
+            ("http.https://example.com/.sslVerify", "true"),
+            ("http.https://example.com/org/.sslVerify", "false"),
+        ]);
+        assert!(!ssl_verify_enabled(&config, url));
+
+        // A scoped setting for another host does not affect this remote.
+        let (_dir, config) = config_with(&[(
+            "http.https://other.example.com/.sslVerify",
+            "false",
+        )]);
+        assert!(ssl_verify_enabled(&config, url));
+
+        // Invalid booleans keep verification enabled.
+        let (_dir, config) = config_with(&[
+            ("http.sslVerify", "maybe"),
+            ("http.https://example.com/.sslVerify", "also-maybe"),
+        ]);
+        assert!(ssl_verify_enabled(&config, url));
+    }
+
+    #[test]
+    fn tls_bypass_only_applies_to_https_rows_with_verification_off() {
+        let (_dir, config) = config_with(&[("http.sslVerify", "false")]);
+        assert_eq!(
+            tls_bypass_host(&config, "https://Example.COM/org/repo.git"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            tls_bypass_host(&config, "http://example.com/org/repo.git"),
+            None
+        );
+        assert_eq!(
+            tls_bypass_host(&config, "ssh://git@example.com/repo.git"),
+            None
+        );
+
+        let (_dir, config) = config_with(&[("http.sslVerify", "true")]);
+        assert_eq!(
+            tls_bypass_host(&config, "https://example.com/org/repo.git"),
+            None
+        );
     }
 }
