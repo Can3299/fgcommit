@@ -1708,7 +1708,7 @@ impl AppView {
         }
         let remote = &self.state.remote;
         let busy = remote.op_running.is_some() || self.state.busy;
-        let mut card = popover_card()
+        let mut card = popover_card("remote-dropdown-card")
             .absolute()
             .top(px(58.))
             .left(px(8.))
@@ -1918,7 +1918,7 @@ impl AppView {
         let current = remote.identity.as_profile();
         let matching =
             RemoteState::matching_profile(&remote.identity, &self.identity_profiles).cloned();
-        let mut card = popover_card()
+        let mut card = popover_card("profile-dropdown-card")
             .absolute()
             .bottom(px(56.))
             .left(px(8.))
@@ -2435,7 +2435,7 @@ impl AppView {
         // marks the loaded baseline account; switching is disabled
         // while the draft has unsaved edits.
         let account_dropdown = if dropdown_open {
-            let mut card = popover_card().w_full();
+            let mut card = popover_card("profile-account-dropdown-card").w_full();
             if let Some(current_profile) = &current
                 && matching.is_none()
             {
@@ -2678,9 +2678,15 @@ fn identity_avatar(
         .into_any_element()
 }
 
-/// Base style of the anchored popover cards (dropdowns).
-fn popover_card() -> gpui::Div {
+/// Base style of the anchored popover cards (dropdowns). Clicks on
+/// the card interior (padding, headers, disabled rows) stop here so
+/// they never bubble to the root click-outside handler; item handlers
+/// run first and close the dropdown themselves where required. The
+/// card is stateful (`id`) because `on_click` lives on
+/// `StatefulInteractiveElement`, not on plain `Div`.
+fn popover_card(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
+        .id(id)
         .flex()
         .flex_col()
         .gap_1()
@@ -2690,6 +2696,7 @@ fn popover_card() -> gpui::Div {
         .border_1()
         .border_color(theme::border_color())
         .shadow_md()
+        .on_click(|_event, _window, cx| cx.stop_propagation())
 }
 
 /// Base style of a centered modal settings card.

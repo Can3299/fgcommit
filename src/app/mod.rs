@@ -4626,8 +4626,9 @@ where
     )
 }
 
-/// Invisible full-screen backdrop that dismisses overlays on click
-/// (master pattern: menu items sit above it and never reach it).
+/// Invisible full-screen backdrop that dismisses overlays on click.
+/// Callers must wrap the overlay card in `div().occlude()` so clicks
+/// inside the card never reach this backdrop's mouse-down handler.
 fn overlay_backdrop(
     entity: Entity<AppView>,
     close: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
@@ -5460,6 +5461,7 @@ impl AppView {
         // open/close/Esc/click-outside semantics without anchoring).
         let menu = if self.state.commit_options_open {
             div()
+                .id("commit-options-menu")
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -5469,6 +5471,11 @@ impl AppView {
                 .bg(theme::context_menu_surface())
                 .border_1()
                 .border_color(theme::border_color())
+                // Clicks on the menu interior (padding, gaps) must not
+                // bubble to the root click-outside handler and close the
+                // menu; item handlers run first and close it themselves
+                // where their semantics require it.
+                .on_click(|_event, _window, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -7879,7 +7886,7 @@ impl AppView {
                     .absolute()
                     .left(px(offset_x))
                     .top(px(offset_y))
-                    .child(card),
+                    .child(div().occlude().child(card)),
             )
             .into_any_element()
     }
@@ -8121,7 +8128,7 @@ impl AppView {
                     .absolute()
                     .left(px(offset_x))
                     .top(px(offset_y))
-                    .child(card),
+                    .child(div().occlude().child(card)),
             )
             .into_any_element()
     }
@@ -8239,7 +8246,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(card),
+                    .child(div().occlude().child(card)),
             )
             .into_any_element()
     }
@@ -8472,7 +8479,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(card),
+                    .child(div().occlude().child(card)),
             )
             .into_any_element()
     }
