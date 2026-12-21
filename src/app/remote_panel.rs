@@ -546,40 +546,62 @@ impl AppView {
         self.state.remote.op_running = Some(RemoteOpKind::ForcePush);
         self.state.clear_toast();
         self.begin_busy(cx);
-        self.spawn_bg(
-            cx,
-            move || {
-                crate::git::remote::prepare_force_push(&repo_path, &remote_name, session, pref)
-                    .map_err(|e| remote_error_string(e, &secrets))
-            },
-            move |view, result, cx| {
-                if generation != view.repo_gen {
-                    log::debug!("dropping stale force-push preparation");
-                    return;
-                }
-                view.state.remote.op_running = None;
-                view.state.clear_busy();
-                match result {
-                    Ok(plan) => match window_handle {
-                        Some(handle) => {
-                            let shown = handle.update(cx, |view, window, cx| {
-                                view.show_force_push_prompt(plan, window, cx);
-                            });
-                            if shown.is_err() {
-                                log::warn!("force-push prompt window is gone");
-                            }
-                        }
-                        None => {
-                            log::warn!("force-push confirmation has no window to prompt from");
-                        }
-                    },
-                    Err(message) => {
-                        view.handle_remote_failure(RemoteOpKind::ForcePush, message, cx);
+        let background = cx.background_spawn(async move {
+            crate::git::remote::prepare_force_push(&repo_path, &remote_name, session, pref)
+                .map_err(|e| remote_error_string(e, &secrets))
+        });
+        // Apply the result through the window handle (when available) so the
+        // modal prompt receives both the view and the window in one update;
+        // nesting this inside `view.update` would lease the root entity twice.
+        cx.spawn(async move |view, cx| {
+            let result = background.await;
+            match window_handle {
+                Some(handle) => {
+                    let applied = handle.update(cx, move |view, window, cx| {
+                        view.apply_force_push_prepared(generation, result, Some(window), cx);
+                    });
+                    if applied.is_err() {
+                        log::warn!("force-push prompt window is gone");
                     }
                 }
-                cx.notify();
+                None => {
+                    let applied = view.update(cx, |view, cx| {
+                        view.apply_force_push_prepared(generation, result, None, cx);
+                    });
+                    if applied.is_err() {
+                        log::warn!("view gone while applying force-push preparation");
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_force_push_prepared(
+        &mut self,
+        generation: u64,
+        result: Result<ForcePushPlan, String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.repo_gen {
+            log::debug!("dropping stale force-push preparation");
+            return;
+        }
+        self.state.remote.op_running = None;
+        self.state.clear_busy();
+        match result {
+            Ok(plan) => match window {
+                Some(window) => self.show_force_push_prompt(plan, window, cx),
+                None => {
+                    log::warn!("force-push confirmation has no window to prompt from");
+                }
             },
-        );
+            Err(message) => {
+                self.handle_remote_failure(RemoteOpKind::ForcePush, message, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn show_force_push_prompt(

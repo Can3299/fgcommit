@@ -1359,38 +1359,42 @@ impl AppView {
                     return;
                 }
             };
-            match view.update(cx, |view, cx| {
-                if generation != view.repo_gen || !view.state.repositories.contains(&target) {
-                    return;
-                }
-                match picked {
-                    Ok(Some(paths)) => {
-                        let Some(picked) = paths.into_iter().next() else {
-                            log::info!("repository path picker cancelled by user");
-                            return;
-                        };
-                        match window_handle {
-                            Some(handle) => {
-                                let shown = handle.update(cx, move |view, window, cx| {
-                                    view.apply_repository_path_change(target, picked, window, cx);
-                                });
-                                if shown.is_err() {
-                                    log::warn!("repository path picker window is gone");
+            match picked {
+                Ok(Some(paths)) => {
+                    let Some(picked) = paths.into_iter().next() else {
+                        log::info!("repository path picker cancelled by user");
+                        return;
+                    };
+                    match window_handle {
+                        Some(handle) => {
+                            // Update through the window handle directly so the
+                            // root entity is only leased once while applying.
+                            let applied = handle.update(cx, move |view, window, cx| {
+                                if generation != view.repo_gen
+                                    || !view.state.repositories.contains(&target)
+                                {
+                                    return;
                                 }
-                            }
-                            None => {
-                                log::warn!("repository path picker has no window to apply from");
+                                view.apply_repository_path_change(target, picked, window, cx);
+                            });
+                            if applied.is_err() {
+                                log::warn!("repository path picker window is gone");
                             }
                         }
-                    }
-                    Ok(None) => log::info!("repository path picker cancelled by user"),
-                    Err(err) => {
-                        view.show_error(format!("Open failed: {err:#}"), cx);
+                        None => {
+                            log::warn!("repository path picker has no window to apply from");
+                        }
                     }
                 }
-            }) {
-                Ok(()) => {}
-                Err(err) => log::error!("view gone after repository path pick: {err:#}"),
+                Ok(None) => log::info!("repository path picker cancelled by user"),
+                Err(err) => {
+                    match view.update(cx, |view, cx| {
+                        view.show_error(format!("Open failed: {err:#}"), cx);
+                    }) {
+                        Ok(()) => {}
+                        Err(err) => log::error!("view gone after repository path pick: {err:#}"),
+                    }
+                }
             }
         })
         .detach();
