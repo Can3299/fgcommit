@@ -122,7 +122,8 @@ jobs:
 
       - name: Verify desktop entry and icons
         run: |
-          deb="$(ls target/debian-package/*.deb)"
+          deb="$(ls target/debian-package/fgcommit_*.deb)"
+          test -f "$deb"
           dpkg-deb -c "$deb" > /tmp/deb-files
           for file in \
             ./usr/share/applications/fgcommit.desktop \
