@@ -1031,11 +1031,7 @@ struct ParsedHttpUrl<'a> {
 }
 
 fn default_http_port(scheme: &str) -> u16 {
-    if scheme == "https" {
-        443
-    } else {
-        80
-    }
+    if scheme == "https" { 443 } else { 80 }
 }
 
 fn parse_http_url(url: &str) -> Option<ParsedHttpUrl<'_>> {
@@ -1152,14 +1148,15 @@ fn ssl_verify_enabled(config: &git2::Config, url: &str) -> bool {
 /// the user disabled `http.sslVerify` for it. `None` leaves verification
 /// to libgit2.
 fn tls_bypass_host(config: &git2::Config, url: &str) -> Option<String> {
-    if !url.trim().to_ascii_lowercase().starts_with("https://")
-        || ssl_verify_enabled(config, url)
-    {
+    if !url.trim().to_ascii_lowercase().starts_with("https://") || ssl_verify_enabled(config, url) {
         return None;
     }
     parse_remote_host_user(url)
         .0
-        .map(|host| host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase())
+        .map(|host| {
+            host.trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase()
+        })
         .filter(|host| !host.is_empty())
 }
 
@@ -1800,10 +1797,9 @@ pub fn push_remote(
 mod tests {
     use super::{
         BranchUpstream, CredentialKind, RemoteInfo, credential_attempt_order, default_remote_name,
-        effective_remote_name, effective_remote_name_with_upstream, is_ssh_url,
-        parse_config_bool, parse_remote_host_user, redact_text, redact_url,
-        scoped_ssl_verify_url, ssl_verify_enabled, tls_bypass_host, url_match_specificity,
-        verify_force_push_guard,
+        effective_remote_name, effective_remote_name_with_upstream, is_ssh_url, parse_config_bool,
+        parse_remote_host_user, redact_text, redact_url, scoped_ssl_verify_url, ssl_verify_enabled,
+        tls_bypass_host, url_match_specificity, verify_force_push_guard,
     };
     use std::path::Path;
 
@@ -2010,7 +2006,10 @@ mod tests {
             Some(5)
         );
         assert_eq!(
-            url_match_specificity("https://example.com:8443/", "https://example.com/org/repo.git"),
+            url_match_specificity(
+                "https://example.com:8443/",
+                "https://example.com/org/repo.git"
+            ),
             None
         );
         assert_eq!(
@@ -2018,11 +2017,17 @@ mod tests {
             None
         );
         assert_eq!(
-            url_match_specificity("https://example.com/org", "https://example.com/org2/repo.git"),
+            url_match_specificity(
+                "https://example.com/org",
+                "https://example.com/org2/repo.git"
+            ),
             None
         );
         assert_eq!(
-            url_match_specificity("https://example.com/org", "https://example.com/org/repo.git"),
+            url_match_specificity(
+                "https://example.com/org",
+                "https://example.com/org/repo.git"
+            ),
             Some(4)
         );
         assert_eq!(
@@ -2074,10 +2079,7 @@ mod tests {
         assert!(!ssl_verify_enabled(&config, url));
 
         // A scoped setting for another host does not affect this remote.
-        let (_dir, config) = config_with(&[(
-            "http.https://other.example.com/.sslVerify",
-            "false",
-        )]);
+        let (_dir, config) = config_with(&[("http.https://other.example.com/.sslVerify", "false")]);
         assert!(ssl_verify_enabled(&config, url));
 
         // Invalid booleans keep verification enabled.

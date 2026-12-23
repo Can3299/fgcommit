@@ -1,7 +1,7 @@
 Source: fgcommit
 Section: vcs
 Priority: optional
-Maintainer: FGCommit contributors <maintainer@example.invalid>
+Maintainer: Can3299 <91083363+Can3299@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13),
                cargo,
                rustc,

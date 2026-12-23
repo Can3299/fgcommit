@@ -1,4 +1,4 @@
-# Maintainer: FGCommit contributors <maintainer@example.invalid>
+# Maintainer: Can3299 <91083363+Can3299@users.noreply.github.com>
 # Arch packaging for FGCommit. This PKGBUILD builds the checked-out
 # repository in place: run `makepkg -si` from this directory.
 # libgit2 is built vendored (see the git2 features in Cargo.toml) with
@@ -21,12 +21,13 @@
 # below point at packaging/common/ and ../../assets/, so this package and the
 # Debian package install byte-identical desktop metadata.
 #
-# Maintainer address is a placeholder until an upstream contact is published.
+# Maintainer contact uses the upstream GitHub noreply address.
 
 pkgname=fgcommit
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="VS Code style Git commit GUI written in Rust with GPUI and libgit2"
+url="https://github.com/Can3299/fgcommit"
 arch=('x86_64')
 license=('Apache-2.0')
 # The vendored libgit2 C sources are built through the `cc` crate, which

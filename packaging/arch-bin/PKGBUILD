@@ -1,4 +1,4 @@
-# Maintainer: FGCommit contributors <maintainer@example.invalid>
+# Maintainer: Can3299 <91083363+Can3299@users.noreply.github.com>
 # Prebuilt binary package for FGCommit, for users who do not want to build
 # from source. The release asset is the pacman package produced by the
 # release CI from packaging/arch/PKGBUILD, re-extracted here.
@@ -13,7 +13,7 @@
 # the shared files from packaging/common/ and assets/. Every package format
 # therefore ships the same /usr/share/applications/fgcommit.desktop.
 #
-# Maintainer address is a placeholder until an upstream contact is published.
+# Maintainer contact uses the upstream GitHub noreply address.
 
 pkgname=fgcommit-bin
 pkgver=0.1.0

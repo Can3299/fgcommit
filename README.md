@@ -45,7 +45,8 @@ not valid UTF-8 work for the current session but are not persisted.
 
 ## Install
 
-Every GitHub Release publishes a `SHA256SUMS` file covering all assets, plus
+Every [GitHub Release](https://github.com/Can3299/fgcommit/releases) publishes
+a `SHA256SUMS` file covering all assets, plus
 `fgcommit-v<version>-linux-x86_64.tar.gz` with the prebuilt binary, desktop
 entry and icons for manual installation.
 
