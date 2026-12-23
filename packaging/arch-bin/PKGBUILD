@@ -4,9 +4,10 @@
 # release CI from packaging/arch/PKGBUILD, re-extracted here.
 #
 # On every upstream release, set pkgver/pkgrel to match the release asset
-# name below and fill sha256sums with the SHA256 hash published on the
-# release page. Replace YOUR-USER with the upstream GitHub account on
-# first publish (in url, _upstream and source).
+# name below. The release workflow regenerates sha256sums with updpkgsums
+# and publishes the finalized PKGBUILD-fgcommit-bin and SRCINFO-fgcommit-bin
+# next to the package; locally, updpkgsums fills sha256sums once the package
+# asset is available on the release page.
 #
 # Desktop entry and icons come from the Arch package payload, which installs
 # the shared files from packaging/common/ and assets/. Every package format
@@ -19,12 +20,12 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="VS Code style Git commit GUI written in Rust with GPUI and libgit2 (prebuilt binary)"
 arch=('x86_64')
-url="https://github.com/YOUR-USER/fgcommit"
+url="https://github.com/Can3299/fgcommit"
 license=('Apache-2.0')
-depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libssh2' 'libxcb' 'libxkbcommon' 'libglvnd' 'openssl' 'vulkan-icd-loader' 'wayland' 'zlib')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libssh2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'libglvnd' 'openssl' 'vulkan-icd-loader' 'wayland' 'zlib' 'freetype2' 'fontconfig')
 provides=('fgcommit')
 conflicts=('fgcommit')
-_upstream="https://github.com/YOUR-USER/fgcommit"
+_upstream="https://github.com/Can3299/fgcommit"
 source=("fgcommit-$pkgver-$pkgrel-x86_64.pkg.tar.zst::$_upstream/releases/download/v$pkgver/fgcommit-$pkgver-$pkgrel-x86_64.pkg.tar.zst")
 sha256sums=('REPLACE_WITH_SHA256_FROM_RELEASE_PAGE')
 

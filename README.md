@@ -11,11 +11,13 @@ never invoked.
   needs the `str::trim_prefix` stabilization from 1.100). Arch's rolling
   cargo satisfies this; on Debian, use a rustup-managed stable toolchain if
   the distro compiler is older.
-- Linux system libraries for building GPUI: `libxcb`, `libxkbcommon` and
-  `libxkbcommon-x11` (headers/`pkg-config`), Wayland and zlib development
-  packages. At runtime the binary links `libxcb`/`libxkbcommon`/`zlib`
-  directly and dlopens `libvulkan.so.1`, `libwayland-client`/`-egl` and
-  `libEGL` (see `packaging/` for the exact package dependencies).
+- Linux system libraries for building GPUI and its system transports:
+  `libxcb`, `libxkbcommon` and `libxkbcommon-x11`, FreeType and fontconfig
+  (headers/`pkg-config`), Wayland, OpenSSL, libssh2 and zlib development
+  packages. At runtime the binary links `libxcb`/`libxkbcommon`/`freetype`/
+  `fontconfig`/`zlib` directly and dlopens `libvulkan.so.1`,
+  `libwayland-client`/`-egl` and `libEGL` (see `packaging/` for the exact
+  package dependencies).
 
 ## Run
 
@@ -42,6 +44,10 @@ is shown first when there is unsaved work). Repositories whose path is
 not valid UTF-8 work for the current session but are not persisted.
 
 ## Install
+
+Every GitHub Release publishes a `SHA256SUMS` file covering all assets, plus
+`fgcommit-v<version>-linux-x86_64.tar.gz` with the prebuilt binary, desktop
+entry and icons for manual installation.
 
 ### Arch Linux
 

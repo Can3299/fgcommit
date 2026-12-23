@@ -1,73 +1,92 @@
-name: Release packages
+name: Release
 
-# Tagged pushes (v0.1.0, ...) build the Arch and Debian packages in clean
-# containers, verify their shared desktop metadata and attach both to the
-# GitHub release. The tag must be `v<version>` matching Cargo.toml,
+# Publishing a GitHub release (v0.1.0, ...) builds the prebuilt binary
+# archive, Arch packages and Debian package, verifies their shared desktop
+# metadata, regenerates the PKGBUILD checksums with updpkgsums, and attaches
+# every artifact plus a SHA256SUMS file to the release. The release tag must
+# be `v<version>` matching Cargo.toml, Cargo.lock,
 # packaging/arch/PKGBUILD, packaging/arch-bin/PKGBUILD and the top entry of
-# packaging/debian/debian/changelog, otherwise the jobs fail.
+# packaging/debian/debian/changelog, otherwise the verify job fails.
 
 on:
-  push:
-    tags:
-      - 'v*'
+  release:
+    types: [published]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  arch:
+  verify:
+    name: Verify release metadata
     runs-on: ubuntu-latest
-    container:
-      image: archlinux:archlinux
     steps:
-      - name: Install build tools
-        run: pacman -Syu --noconfirm --needed base-devel rust git desktop-file-utils
-
-      - uses: actions/checkout@v4
-
-      - name: Check version consistency
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          pkg_ver="$(grep -m1 '^pkgver=' packaging/arch/PKGBUILD | cut -d'=' -f2)"
-          bin_ver="$(grep -m1 '^pkgver=' packaging/arch-bin/PKGBUILD | cut -d'=' -f2)"
-          deb_ver="$(sed -n '1s/^fgcommit (\([^)]*\)).*/\1/p' packaging/debian/debian/changelog)"
-          echo "tag=$tag cargo=$cargo_ver pkgbuild=$pkg_ver bin=$bin_ver debian=$deb_ver"
-          test "$tag" = "$cargo_ver" || { echo "tag does not match Cargo.toml"; exit 1; }
-          test "$tag" = "$pkg_ver" || { echo "tag does not match packaging/arch/PKGBUILD"; exit 1; }
-          test "$tag" = "$bin_ver" || { echo "tag does not match packaging/arch-bin/PKGBUILD"; exit 1; }
-          test "$tag" = "$deb_ver" || { echo "tag does not match packaging/debian/debian/changelog"; exit 1; }
-
-      - name: Validate desktop entry
-        run: desktop-file-validate packaging/common/fgcommit.desktop
-
-      - name: Build package
-        run: |
-          useradd -m builder
-          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' >> /etc/sudoers
-          chown -R builder:builder .
-          su builder -c 'cd packaging/arch && makepkg -s --noconfirm'
-
-      - name: Verify desktop entry and icons
-        run: |
-          pkg="$(ls packaging/arch/*.pkg.tar.zst)"
-          bsdtar -tf "$pkg" > /tmp/pkg-files
-          for file in \
-            usr/share/applications/fgcommit.desktop \
-            usr/share/icons/hicolor/scalable/apps/fgcommit.svg \
-            usr/share/icons/hicolor/256x256/apps/fgcommit.png; do
-            grep -qx "$file" /tmp/pkg-files || { echo "missing $file in $pkg"; exit 1; }
-          done
-          bsdtar -xOf "$pkg" usr/share/applications/fgcommit.desktop \
-            | cmp - packaging/common/fgcommit.desktop
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: arch-package
-          path: packaging/arch/*.pkg.tar.zst
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Verify tag and versions
+        run: ./packaging/check-versions.sh "${{ github.event.release.tag_name }}"
+
+  release-tarball:
+    name: Build prebuilt binary archive
+    needs: verify
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config desktop-file-utils \
+            libfontconfig1-dev libfreetype-dev \
+            libssl-dev libssh2-1-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev wayland-protocols zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build release binary
+        run: |
+          desktop-file-validate packaging/common/fgcommit.desktop
+          cargo build --release --locked
+
+      - name: Create release archive
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          ARCHIVE_DIR="fgcommit-${TAG}-linux-x86_64"
+          mkdir -p "$ARCHIVE_DIR"
+          cp target/release/fgcommit "$ARCHIVE_DIR/"
+          cp packaging/common/fgcommit.desktop "$ARCHIVE_DIR/fgcommit.desktop"
+          cp packaging/common/fgcommit.svg "$ARCHIVE_DIR/fgcommit.svg"
+          cp assets/fgcommit.png "$ARCHIVE_DIR/fgcommit.png"
+          cp LICENSE README.md "$ARCHIVE_DIR/"
+          tar -czf "${ARCHIVE_DIR}.tar.gz" "$ARCHIVE_DIR"
+
+      - name: Upload binary archive to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          gh release upload "$TAG" "fgcommit-${TAG}-linux-x86_64.tar.gz" --clobber
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-tarball
+          path: fgcommit-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
   debian:
+    name: Build Debian package
+    needs: verify
     runs-on: ubuntu-latest
     container:
       image: debian:trixie
@@ -79,8 +98,9 @@ jobs:
             build-essential ca-certificates curl git \
             debhelper devscripts dpkg-dev fakeroot desktop-file-utils \
             pkg-config cargo rustc \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev wayland-protocols \
-            zlib1g-dev
+            libfontconfig1-dev libfreetype-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            wayland-protocols libssl-dev libssh2-1-dev zlib1g-dev
 
       # Cargo.toml requires Rust 1.100+ (see rust-version; gpui-macros 0.3.0
       # needs the str::trim_prefix stabilization from 1.100), which is newer
@@ -93,22 +113,11 @@ jobs:
             | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
-      - name: Check version consistency
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          pkg_ver="$(grep -m1 '^pkgver=' packaging/arch/PKGBUILD | cut -d'=' -f2)"
-          bin_ver="$(grep -m1 '^pkgver=' packaging/arch-bin/PKGBUILD | cut -d'=' -f2)"
-          deb_ver="$(sed -n '1s/^fgcommit (\([^)]*\)).*/\1/p' packaging/debian/debian/changelog)"
-          echo "tag=$tag cargo=$cargo_ver pkgbuild=$pkg_ver bin=$bin_ver debian=$deb_ver"
-          test "$tag" = "$cargo_ver" || { echo "tag does not match Cargo.toml"; exit 1; }
-          test "$tag" = "$pkg_ver" || { echo "tag does not match packaging/arch/PKGBUILD"; exit 1; }
-          test "$tag" = "$bin_ver" || { echo "tag does not match packaging/arch-bin/PKGBUILD"; exit 1; }
-          test "$tag" = "$deb_ver" || { echo "tag does not match packaging/debian/debian/changelog"; exit 1; }
-
-      - name: Build package
+      - name: Build Debian package
         run: ./packaging/debian/build.sh
 
       - name: Verify desktop entry and icons
@@ -125,28 +134,124 @@ jobs:
             | tar -xO ./usr/share/applications/fgcommit.desktop \
             | cmp - packaging/common/fgcommit.desktop
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: debian-package
           path: target/debian-package/*.deb
           if-no-files-found: error
 
-  publish:
-    needs: [arch, debian]
+  arch-source:
+    name: Build Arch source package
+    needs: verify
     runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel rust git curl desktop-file-utils \
+            pacman-contrib github-cli
+          useradd -m builder
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' >> /etc/sudoers
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Build Arch package with verified checksums
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          su builder -c "cd '$GITHUB_WORKSPACE/packaging/arch' && \
+            updpkgsums && \
+            makepkg --printsrcinfo > .SRCINFO && \
+            makepkg -s -f --noconfirm"
+          cp packaging/arch/fgcommit-*.pkg.tar.zst dist/
+          cp packaging/arch/PKGBUILD dist/PKGBUILD-fgcommit
+          cp packaging/arch/.SRCINFO dist/SRCINFO-fgcommit
+
+      # arch-bin repackages this package and computes its checksum from the
+      # release asset URL, so the package must be available before arch-bin
+      # starts. The publish job uploads it again with --clobber together with
+      # the finalized PKGBUILD, SRCINFO and SHA256SUMS files.
+      - name: Upload Arch package to release for binary repackaging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          gh release upload "$TAG" dist/*.pkg.tar.zst --clobber
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arch-package
+          path: dist/*
+          if-no-files-found: error
+
+  arch-bin:
+    name: Build Arch binary package
+    needs: [verify, arch-source]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git curl pacman-contrib libarchive \
+            hicolor-icon-theme libssh2 libxcb libxkbcommon libxkbcommon-x11 libglvnd \
+            openssl vulkan-icd-loader wayland freetype2 fontconfig zlib
+          useradd -m builder
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Build Arch binary package with verified checksums
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          su builder -c "cd '$GITHUB_WORKSPACE/packaging/arch-bin' && \
+            updpkgsums && \
+            makepkg --printsrcinfo > .SRCINFO && \
+            makepkg -f --noconfirm"
+          cp packaging/arch-bin/fgcommit-bin-*.pkg.tar.zst dist/
+          cp packaging/arch-bin/PKGBUILD dist/PKGBUILD-fgcommit-bin
+          cp packaging/arch-bin/.SRCINFO dist/SRCINFO-fgcommit-bin
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arch-bin-package
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Upload packages and checksums to release
+    needs: [release-tarball, debian, arch-source, arch-bin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-tarball
+          path: release-assets
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: "*-package"
           path: dist
           merge-multiple: true
 
-      - name: Publish to release
+      - name: Upload packages, finalized PKGBUILDs and checksums to release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if ! gh release view "$GITHUB_REF_NAME" --json name >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --generate-notes
-          fi
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          sha256sum dist/*
+          TAG="${{ github.event.release.tag_name }}"
+          cp release-assets/*.tar.gz dist/
+          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+            | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+          cat dist/SHA256SUMS
+          gh release upload "$TAG" dist/* --clobber

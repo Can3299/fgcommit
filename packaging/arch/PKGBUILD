@@ -4,18 +4,18 @@
 # libgit2 is built vendored (see the git2 features in Cargo.toml) with
 # its https/ssh transports linked against the system OpenSSL and
 # libssh2, hence those runtime depends.
-# GPUI links libxcb/libxkbcommon directly and dlopens libvulkan,
-# libwayland-client/egl and libEGL at runtime (verified with ldd/strings
-# on the release binary), hence the runtime depends below; there is no
-# libX11 linkage (X11 support is pure-Rust x11rb over libxcb).
+# GPUI links libxcb/libxkbcommon/libxkbcommon-x11, fontconfig and FreeType
+# directly and dlopens libvulkan, libwayland-client/egl and libEGL at runtime
+# (verified with ldd/strings on the release binary), hence the runtime depends
+# below; there is no libX11 linkage (X11 support is pure-Rust x11rb over libxcb).
 # Building requires Rust 1.100+ (the crate's rust-version; gpui-macros
 # 0.3.0 needs the str::trim_prefix stabilization from 1.100). Arch's
 # rolling cargo satisfies this.
-# There is no upstream release URL yet, so there is no `url=` field and no
-# remote `source=` tarball. When an upstream repository is published, add
-# `url=<address>`, switch to a release tarball in `source=` with real
-# checksums, and copy this file plus the resolved files from
-# packaging/common/ to the AUR package root.
+# The release workflow builds this package from a published GitHub release,
+# regenerates sha256sums with updpkgsums and uploads the finalized PKGBUILD
+# and .SRCINFO alongside the package asset. For AUR publishing, use those
+# finalized files with the shared desktop entry and icons from
+# packaging/common/ and assets/.
 #
 # Desktop entry and icons are shared by every package format: the symlinks
 # below point at packaging/common/ and ../../assets/, so this package and the
@@ -33,7 +33,7 @@ license=('Apache-2.0')
 # inherits makepkg CFLAGS. Distro LTO would bake LTO bytecode into those
 # objects and break the final Rust link, so disable it for this package.
 options=('!lto')
-depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libssh2' 'libxcb' 'libxkbcommon' 'libglvnd' 'openssl' 'vulkan-icd-loader' 'wayland' 'zlib')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libssh2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'libglvnd' 'openssl' 'vulkan-icd-loader' 'wayland' 'zlib' 'freetype2' 'fontconfig')
 makedepends=('cargo' 'libssh2' 'openssl' 'pkgconf')
 optdepends=('xdg-desktop-portal: native Open repository picker dialogs')
 source=('fgcommit.desktop'
