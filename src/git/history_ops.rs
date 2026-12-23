@@ -250,7 +250,7 @@ mod tests {
 
     fn fixture_two_commits() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
-        git2::Repository::init(dir.path()).expect("test repo must init");
+        crate::git::init_test_repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write must work");
         crate::git::stage::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(dir.path(), "first", "").expect("commit must work");
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn revert_refuses_root_and_dirty() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
-        git2::Repository::init(dir.path()).expect("test repo must init");
+        crate::git::init_test_repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write must work");
         crate::git::stage::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(dir.path(), "only", "").expect("commit must work");

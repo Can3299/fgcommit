@@ -305,7 +305,7 @@ mod tests {
     fn history_lists_commits_newest_first() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         let repo_path = dir.path();
-        git2::Repository::init(repo_path).expect("test repo must init");
+        crate::git::init_test_repo(repo_path);
 
         std::fs::write(repo_path.join("a.txt"), "one\n").expect("write must work");
         crate::git::stage::stage_file(repo_path, Path::new("a.txt")).expect("stage must work");
@@ -339,7 +339,7 @@ mod tests {
     fn merge_commit_shows_changed_files() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         let repo_path = dir.path();
-        let repo = git2::Repository::init(repo_path).expect("test repo must init");
+        let repo = crate::git::init_test_repo(repo_path);
 
         std::fs::write(repo_path.join("base.txt"), "base\n").expect("write must work");
         crate::git::stage::stage_file(repo_path, Path::new("base.txt")).expect("stage must work");
@@ -422,7 +422,7 @@ mod tests {
     fn rename_file_diff_keeps_modification_against_old_path() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         let repo_path = dir.path();
-        git2::Repository::init(repo_path).expect("test repo must init");
+        crate::git::init_test_repo(repo_path);
 
         std::fs::write(repo_path.join("old.txt"), "one\ntwo\n").expect("write must work");
         crate::git::stage::stage_file(repo_path, Path::new("old.txt")).expect("stage must work");

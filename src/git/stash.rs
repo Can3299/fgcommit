@@ -212,7 +212,7 @@ mod tests {
 
     fn fixture_with_commit() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
-        git2::Repository::init(dir.path()).expect("test repo must init");
+        crate::git::init_test_repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write must work");
         crate::git::stage::stage_file(dir.path(), Path::new("a.txt")).expect("stage must work");
         crate::git::create_commit(dir.path(), "initial subject", "").expect("commit must work");

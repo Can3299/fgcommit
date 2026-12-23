@@ -1971,7 +1971,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir must be creatable");
         let path = dir.path().join("config");
         std::fs::write(&path, "").expect("config file must write");
-        let config = git2::Config::open(&path).expect("config must open");
+        let mut config = git2::Config::open(&path).expect("config must open");
         for (key, value) in entries {
             config.set_str(key, value).expect("config key must set");
         }

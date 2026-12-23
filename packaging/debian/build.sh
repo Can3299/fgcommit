@@ -27,13 +27,14 @@ mkdir -p "$source_dir"
 
 # Copy tracked and untracked-but-not-ignored files from the worktree, so no
 # commit or staging is required before building. Ignored paths such as
-# target/ and .git/ stay out of the source copy.
-(
-  cd "$repo_dir"
-  git ls-files -z --cached --others --exclude-standard \
-    | tar --null -T - -cf - \
-    | tar -C "$source_dir" -xf -
-)
+# target/ and .git/ stay out of the source copy. Git may be run from a
+# container with a different ownership than the checkout, so mark the repo
+# as safe explicitly and fail if the file list cannot be produced.
+file_list="$build_root/files.list"
+git -C "$repo_dir" -c safe.directory="$repo_dir" ls-files -z \
+  --cached --others --exclude-standard > "$file_list"
+tar -C "$repo_dir" --null -T "$file_list" -cf - \
+  | tar -C "$source_dir" -xf -
 
 # dpkg-buildpackage only looks for debian/ in the source root.
 cp -R "$script_dir/debian" "$source_dir/debian"

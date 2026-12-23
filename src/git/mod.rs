@@ -23,6 +23,21 @@ mod remote_tests;
 #[cfg(test)]
 mod workflow_tests;
 
+/// Initialize a test repository with a local commit identity so tests do not
+/// depend on the user's global Git configuration.
+#[cfg(test)]
+pub(crate) fn init_test_repo(path: &std::path::Path) -> git2::Repository {
+    let repo = git2::Repository::init(path).expect("test repo must init");
+    let mut config = repo.config().expect("config must load");
+    config
+        .set_str("user.name", "Test User")
+        .expect("name must set");
+    config
+        .set_str("user.email", "test@example.com")
+        .expect("email must set");
+    repo
+}
+
 pub use commit::{CommitOptions, create_commit, create_commit_with_options};
 pub use diff::{
     DiffLine, DiffLineKind, DiffMode, build_inline_model, diff_covers_base, is_binary_diff,

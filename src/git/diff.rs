@@ -920,7 +920,7 @@ mod tests {
     fn full_context_contains_more_lines_than_minimal() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         let repo_path = dir.path();
-        git2::Repository::init(repo_path).expect("test repo must init");
+        crate::git::init_test_repo(repo_path);
         let body: String = (1..=40).map(|n| format!("line {n}\n")).collect();
         std::fs::write(repo_path.join("big.txt"), &body).expect("write must work");
         crate::git::stage::stage_file(repo_path, std::path::Path::new("big.txt"))
@@ -959,7 +959,7 @@ mod tests {
     fn large_diff_truncates_instead_of_failing() {
         let dir = tempfile::tempdir().expect("test tempdir must be creatable");
         let repo_path = dir.path();
-        git2::Repository::init(repo_path).expect("test repo must init");
+        crate::git::init_test_repo(repo_path);
         let line_count = MAX_DIFF_LINES + 600;
         let body: String = (1..=line_count).map(|n| format!("line {n}\n")).collect();
         std::fs::write(repo_path.join("huge.txt"), &body).expect("write must work");

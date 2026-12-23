@@ -513,7 +513,7 @@ fn push_uses_upstream_remote_branch_from_local_config() {
 
 #[test]
 fn pull_fetches_upstream_branch_from_local_config() {
-    let (_dir, upstream_bare, work, first) = seed_upstream_repo();
+    let (_dir, _upstream_bare, work, first) = seed_upstream_repo();
     let second = commit_file(&work, "a.txt", "two\n", "second");
     // Advance only upstream/develop to the second commit. Pushing from
     // the work repo transfers the object to the bare upstream; setting

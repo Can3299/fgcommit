@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 fn init_repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("test tempdir must be creatable");
     let repo_path = dir.path().to_path_buf();
-    git2::Repository::init(&repo_path).expect("test repo must init");
+    crate::git::init_test_repo(&repo_path);
     (dir, repo_path)
 }
 
